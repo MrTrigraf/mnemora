@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
+// Choose a destination folder inside the vault, in the Plain style.
 Rectangle {
     id: root
 
@@ -16,7 +17,7 @@ Rectangle {
 
     anchors.fill: parent
     z: 210
-    color: "#A0000000"
+    color: theme.tint(Qt.black, 0.55)
     focus: visible
 
     MouseArea {
@@ -27,70 +28,79 @@ Rectangle {
         }
     }
 
-    Rectangle {
-        width: Math.min(parent.width - 64, 560)
-        height: Math.min(parent.height - 96, column.implicitHeight + 48)
+    DialogBackground {
+        width: Math.min(parent.width - 48, 440)
+        height: Math.min(parent.height - 48, column.implicitHeight + 44)
         anchors.centerIn: parent
-        radius: 10
-        color: theme.surface
-        border.width: 1
-        border.color: theme.border
 
         ColumnLayout {
             id: column
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
-            anchors.margins: 24
+            anchors.margins: 22
             spacing: 12
 
             Text {
                 Layout.fillWidth: true
                 text: root.titleText
                 color: theme.brightForeground
-                font.pixelSize: 20
-                font.weight: Font.DemiBold
+                font.pixelSize: Math.round(theme.textSize * 1.333)
+                font.weight: Font.Bold
                 wrapMode: Text.WordWrap
             }
 
             ListView {
                 id: folderList
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(contentHeight, 340)
+                Layout.preferredHeight: Math.min(contentHeight, Math.round(theme.textSize * 14))
                 clip: true
                 model: root.folders
                 boundsBehavior: Flickable.StopAtBounds
+                focus: true
+                KeyNavigation.priority: KeyNavigation.BeforeItem
 
-                ScrollBar.vertical: ScrollBar {
-                    policy: ScrollBar.AsNeeded
-                }
+                ScrollBar.vertical: ThinScrollBar { ratio: folderList.visibleArea.heightRatio }
+
+                Keys.onEscapePressed: root.cancelled()
+                Keys.onReturnPressed: root.accepted(root.selectedRelPath)
+                Keys.onEnterPressed: root.accepted(root.selectedRelPath)
 
                 delegate: Rectangle {
-                    width: folderList.width
-                    height: 30
-                    radius: 4
-                    color: root.selectedRelPath === modelData.relPath ? theme.selection
-                          : (folderMouse.containsMouse ? theme.surfaceAlt : "transparent")
+                    width: folderList.width - (6 * 2)
+                    x: 6
+                    height: Math.round(theme.textSize * 2)
+                    radius: Math.min(3, theme.radius)
+                    color: root.selectedRelPath === modelData.relPath ? theme.tint(theme.accent, 0.22)
+                          : (folderMouse.containsMouse ? theme.tint(theme.foreground, 0.04) : "transparent")
 
-                    RowLayout {
+                    Row {
                         anchors.fill: parent
-                        anchors.leftMargin: 8 + modelData.depth * 16
-                        anchors.rightMargin: 8
-                        spacing: 6
+                        anchors.leftMargin: 6 + modelData.depth * 16
+                        anchors.rightMargin: 6
+                        spacing: 7
 
-                        Text {
-                            text: modelData.depth === 0 ? "\u2302" : "\u25b8"
-                            color: theme.muted
-                            font.pixelSize: 12
-                            Layout.preferredWidth: 14
+                        Item {
+                            width: 15
+                            height: 15
+                            anchors.verticalCenter: parent.verticalCenter
+
+                            LineIcon {
+                                anchors.fill: parent
+                                name: modelData.depth === 0 ? "home" : "folder"
+                                color: theme.secondaryForeground
+                                opacity: 0.8
+                            }
                         }
 
                         Text {
-                            Layout.fillWidth: true
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - 22
                             text: modelData.name
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
                             color: theme.foreground
-                            font.pixelSize: 13
-                            elide: Text.ElideMiddle
+                            font.pixelSize: theme.textSize
                         }
                     }
 
@@ -98,7 +108,10 @@ Rectangle {
                         id: folderMouse
                         anchors.fill: parent
                         hoverEnabled: true
-                        onClicked: root.selectedRelPath = modelData.relPath
+                        onClicked: {
+                            root.selectedRelPath = modelData.relPath
+                            folderList.forceActiveFocus()
+                        }
                         onDoubleClicked: root.accepted(modelData.relPath)
                     }
                 }
@@ -106,25 +119,22 @@ Rectangle {
 
             RowLayout {
                 Layout.fillWidth: true
+                Layout.alignment: Qt.AlignRight
                 Layout.topMargin: 4
-                spacing: 10
+                spacing: 8
 
                 Item {
                     Layout.fillWidth: true
                 }
 
-                ActionButton {
+                DialogButton {
                     text: translator.t("dialog.cancel")
-                    Layout.preferredWidth: 110
-                    Layout.preferredHeight: 38
                     onClicked: root.cancelled()
                 }
 
-                ActionButton {
+                DialogButton {
                     primary: true
                     text: root.confirmText
-                    Layout.preferredWidth: 170
-                    Layout.preferredHeight: 38
                     onClicked: root.accepted(root.selectedRelPath)
                 }
             }
@@ -134,7 +144,7 @@ Rectangle {
     onVisibleChanged: {
         if (visible) {
             selectedRelPath = initialRelPath
-            forceActiveFocus()
+            folderList.forceActiveFocus()
         }
     }
 

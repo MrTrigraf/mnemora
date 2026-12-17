@@ -12,7 +12,7 @@ OBJECTS_DIR = $$OUT_PWD/obj
 MOC_DIR = $$OUT_PWD/moc
 RCC_DIR = $$OUT_PWD/rcc
 
-INCLUDEPATH += $$PWD/../core $$PWD/../text $$PWD/../editor $$PWD/../syntax $$PWD/../vault
+INCLUDEPATH += $$PWD/../core $$PWD/../text $$PWD/../editor $$PWD/../syntax $$PWD/../vault $$PWD/../markdown
 LIBS += -L$$OUT_PWD/../../lib -lmnemora_core
 PRE_TARGETDEPS += $$OUT_PWD/../../lib/libmnemora_core.a
 
@@ -35,4 +35,7 @@ license.files = $$PWD/../../LICENSE
 readme.path = $$PREFIX/share/doc/mnemora
 readme.files = $$PWD/../../README.md
 
-INSTALLS += target desktop icon license readme
+notices.path = $$PREFIX/share/doc/mnemora
+notices.files = $$PWD/../../THIRD_PARTY_NOTICES.md
+
+INSTALLS += target desktop icon license readme notices

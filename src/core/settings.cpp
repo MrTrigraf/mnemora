@@ -42,8 +42,8 @@ void Settings::load()
     m_recentFolders = loaded;
 
     const QJsonObject geometry = root.value(QStringLiteral("window")).toObject();
-    if (geometry.value(QStringLiteral("width")).toInt() >= 400
-        && geometry.value(QStringLiteral("height")).toInt() >= 300) {
+    if (geometry.value(QStringLiteral("width")).toInt() >= 480
+        && geometry.value(QStringLiteral("height")).toInt() >= 320) {
         m_windowX = geometry.value(QStringLiteral("x")).toInt();
         m_windowY = geometry.value(QStringLiteral("y")).toInt();
         m_windowWidth = geometry.value(QStringLiteral("width")).toInt();
@@ -51,7 +51,7 @@ void Settings::load()
     }
 
     const int sidebar = root.value(QStringLiteral("sidebarWidth")).toInt();
-    if (sidebar >= 240 && sidebar <= 800)
+    if (sidebar >= 140 && sidebar <= 800)
         m_sidebarWidth = sidebar;
 }
 
@@ -145,10 +145,10 @@ void Settings::clearRecentFolders()
 
 void Settings::saveWindowGeometry(int x, int y, int width, int height)
 {
-    if (width < 400)
-        width = 400;
-    if (height < 300)
-        height = 300;
+    if (width < 480)
+        width = 480;
+    if (height < 320)
+        height = 320;
     if (m_windowX == x && m_windowY == y && m_windowWidth == width && m_windowHeight == height)
         return;
     m_windowX = x;
@@ -161,7 +161,7 @@ void Settings::saveWindowGeometry(int x, int y, int width, int height)
 
 void Settings::saveSidebarWidth(int width)
 {
-    width = qBound(240, width, 800);
+    width = qBound(140, width, 800);
     if (m_sidebarWidth == width)
         return;
     m_sidebarWidth = width;

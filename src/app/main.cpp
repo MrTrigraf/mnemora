@@ -7,7 +7,9 @@
 #include "translator.h"
 #include "vaultcontroller.h"
 
+#include <QDir>
 #include <QFileInfo>
+#include <QFont>
 #include <QGuiApplication>
 #include <QLocale>
 #include <QQmlApplicationEngine>
@@ -96,7 +98,10 @@ int main(int argc, char **argv)
     QGuiApplication::setApplicationVersion(QStringLiteral(MNEMORA_VERSION));
     QGuiApplication::setDesktopFileName(QStringLiteral("mnemora"));
 
-    QQuickStyle::setStyle(QStringLiteral("Basic"));
+    QFont monospaceFont(QStringLiteral("monospace"));
+    monospaceFont.setStyleHint(QFont::Monospace);
+    QGuiApplication::setFont(monospaceFont);
+    QQuickStyle::setStyle(QStringLiteral("Material"));
 
     qmlRegisterType<EditorItem>("Mnemora", 1, 0, "Editor");
     qmlRegisterUncreatableType<TextDocument>("Mnemora", 1, 0, "TextDocument",
@@ -130,6 +135,7 @@ int main(int argc, char **argv)
     engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
     engine.rootContext()->setContextProperty(QStringLiteral("controller"), &controller);
     engine.rootContext()->setContextProperty(QStringLiteral("appVersion"), QStringLiteral("v") + QStringLiteral(MNEMORA_VERSION));
+    engine.rootContext()->setContextProperty(QStringLiteral("homePath"), QDir::homePath());
 
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,
                      [] { QCoreApplication::exit(1); }, Qt::QueuedConnection);

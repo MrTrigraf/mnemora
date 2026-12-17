@@ -34,6 +34,8 @@ class AppController : public QObject {
     Q_PROPERTY(int externalState READ externalState NOTIFY editorStateChanged)
     Q_PROPERTY(QString languageId READ languageId NOTIFY documentFactsChanged)
     Q_PROPERTY(bool highlightingEnabled READ highlightingEnabled NOTIFY documentFactsChanged)
+    Q_PROPERTY(bool markdownPreviewAvailable READ markdownPreviewAvailable NOTIFY documentFactsChanged)
+    Q_PROPERTY(bool markdownPreview READ markdownPreview NOTIFY previewModeChanged)
     Q_PROPERTY(qint64 fileSizeBytes READ fileSizeBytes NOTIFY documentFactsChanged)
     Q_PROPERTY(SearchController *search READ search CONSTANT)
     Q_PROPERTY(bool encodingChoiceVisible READ encodingChoiceVisible NOTIFY encodingChoiceChanged)
@@ -74,6 +76,13 @@ public:
     int externalState() const { return m_document ? m_document->externalState() : 0; }
     QString languageId() const { return m_languageId; }
     bool highlightingEnabled() const { return m_highlightingEnabled; }
+    bool markdownPreviewAvailable() const
+    {
+        return m_document && !m_document->filePath().isEmpty()
+               && m_languageId == QStringLiteral("markdown")
+               && !m_document->isLargeFileMode();
+    }
+    bool markdownPreview() const { return m_markdownPreview && markdownPreviewAvailable(); }
     qint64 fileSizeBytes() const { return m_fileSizeBytes; }
     SearchController *search() const { return m_search; }
     bool encodingChoiceVisible() const { return !m_pendingEncodingPath.isEmpty(); }
@@ -91,6 +100,7 @@ public:
     Q_INVOKABLE int discardPendingVaultFile();
     Q_INVOKABLE void cancelPendingVaultOpen();
     Q_INVOKABLE void closeVaultFile();
+    Q_INVOKABLE void toggleMarkdownPreview();
 
     Q_INVOKABLE void confirmEncoding(const QString &encodingId);
     Q_INVOKABLE void cancelEncodingChoice();
@@ -110,6 +120,7 @@ signals:
     void documentFactsChanged();
     void encodingChoiceChanged();
     void pendingVaultOpenChanged();
+    void previewModeChanged();
 
 private:
     static QString localPath(const QString &pathOrUrl);
@@ -134,6 +145,7 @@ private:
     QString m_errorDetail;
     QString m_languageId = QStringLiteral("plain");
     bool m_highlightingEnabled = false;
+    bool m_markdownPreview = true;
     qint64 m_fileSizeBytes = 0;
 
     QString m_pendingOpenPath;

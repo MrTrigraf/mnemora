@@ -233,9 +233,9 @@ ThemeData hardcodedDefaults()
     data.hasData = true;
     data.palette = {
         {QStringLiteral("background"), QColor(QStringLiteral("#16161A"))},
-        {QStringLiteral("surface"), QColor(QStringLiteral("#1D1D24"))},
+        {QStringLiteral("surface"), QColor(QStringLiteral("#111114"))},
         {QStringLiteral("surface_alt"), QColor(QStringLiteral("#232329"))},
-        {QStringLiteral("border"), QColor(QStringLiteral("#30303A"))},
+        {QStringLiteral("border"), QColor(QStringLiteral("#2A2A31"))},
         {QStringLiteral("foreground"), QColor(QStringLiteral("#C8C8D0"))},
         {QStringLiteral("bright_foreground"), QColor(QStringLiteral("#ECECF1"))},
         {QStringLiteral("muted"), QColor(QStringLiteral("#8E8E9A"))},
@@ -328,6 +328,20 @@ QColor Theme::role(const QString &key) const
     return m_roles.value(key, QColor(QStringLiteral("#888888")));
 }
 
+QColor Theme::secondaryForeground() const
+{
+    const QColor fg = foreground(), bg = background();
+    const double keep = 0.68;
+    return QColor::fromRgbF(fg.redF() * keep + bg.redF() * (1.0 - keep),
+                            fg.greenF() * keep + bg.greenF() * (1.0 - keep),
+                            fg.blueF() * keep + bg.blueF() * (1.0 - keep));
+}
+
+QColor Theme::tint(const QColor &color, qreal alpha) const
+{
+    return QColor::fromRgbF(color.redF(), color.greenF(), color.blueF(), alpha);
+}
+
 QVariantMap Theme::syntaxColors() const
 {
     static const QStringList keys{
@@ -340,6 +354,23 @@ QVariantMap Theme::syntaxColors() const
     QVariantMap colors;
     for (const QString &key : keys)
         colors.insert(key, m_roles.value(QStringLiteral("syntax.") + key));
+    return colors;
+}
+
+QVariantMap Theme::paletteColors() const
+{
+    static const QStringList keys{
+        QStringLiteral("background"), QStringLiteral("surface"), QStringLiteral("surface_alt"),
+        QStringLiteral("border"), QStringLiteral("foreground"), QStringLiteral("bright_foreground"),
+        QStringLiteral("muted"), QStringLiteral("accent"), QStringLiteral("accent_foreground"),
+        QStringLiteral("selection"), QStringLiteral("selection_foreground"),
+        QStringLiteral("red"), QStringLiteral("yellow"), QStringLiteral("orange"),
+        QStringLiteral("green"), QStringLiteral("cyan"), QStringLiteral("blue"),
+        QStringLiteral("magenta")
+    };
+    QVariantMap colors;
+    for (const QString &key : keys)
+        colors.insert(key, m_roles.value(key));
     return colors;
 }
 

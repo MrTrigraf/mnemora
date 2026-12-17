@@ -1,6 +1,7 @@
 TEMPLATE = lib
 TARGET = mnemora_core
 CONFIG += staticlib
+QMAKE_CFLAGS += -w -std=c99
 
 include($$PWD/../../common.pri)
 
@@ -11,7 +12,7 @@ OBJECTS_DIR = $$OUT_PWD/obj
 MOC_DIR = $$OUT_PWD/moc
 RCC_DIR = $$OUT_PWD/rcc
 
-INCLUDEPATH += $$PWD $$PWD/../text $$PWD/../editor $$PWD/../syntax $$PWD/../vault
+INCLUDEPATH += $$PWD $$PWD/../text $$PWD/../editor $$PWD/../syntax $$PWD/../vault $$PWD/../markdown $$PWD/../markdown/cmark-gfm
 
 HEADERS += \
     appcontroller.h \
@@ -32,7 +33,8 @@ HEADERS += \
     ../syntax/lexer.h \
     ../vault/vaultcontroller.h \
     ../vault/vaulttreemodel.h \
-    ../vault/vaultutils.h
+    ../vault/vaultutils.h \
+    ../markdown/markdownpreview.h
 
 SOURCES += \
     appcontroller.cpp \
@@ -57,4 +59,39 @@ SOURCES += \
     ../syntax/lexers_sql.cpp \
     ../vault/vaultcontroller.cpp \
     ../vault/vaulttreemodel.cpp \
+    ../markdown/markdownpreview.cpp \
+    ../markdown/cmark-gfm/arena.c \
+    ../markdown/cmark-gfm/autolink.c \
+    ../markdown/cmark-gfm/blocks.c \
+    ../markdown/cmark-gfm/buffer.c \
+    ../markdown/cmark-gfm/cmark.c \
+    ../markdown/cmark-gfm/cmark_ctype.c \
+    ../markdown/cmark-gfm/commonmark.c \
+    ../markdown/cmark-gfm/core-extensions.c \
+    ../markdown/cmark-gfm/ext_scanners.c \
+    ../markdown/cmark-gfm/footnotes.c \
+    ../markdown/cmark-gfm/houdini_href_e.c \
+    ../markdown/cmark-gfm/houdini_html_e.c \
+    ../markdown/cmark-gfm/houdini_html_u.c \
+    ../markdown/cmark-gfm/html.c \
+    ../markdown/cmark-gfm/inlines.c \
+    ../markdown/cmark-gfm/iterator.c \
+    ../markdown/cmark-gfm/latex.c \
+    ../markdown/cmark-gfm/linked_list.c \
+    ../markdown/cmark-gfm/man.c \
+    ../markdown/cmark-gfm/map.c \
+    ../markdown/cmark-gfm/node.c \
+    ../markdown/cmark-gfm/plaintext.c \
+    ../markdown/cmark-gfm/plugin.c \
+    ../markdown/cmark-gfm/references.c \
+    ../markdown/cmark-gfm/registry.c \
+    ../markdown/cmark-gfm/render.c \
+    ../markdown/cmark-gfm/scanners.c \
+    ../markdown/cmark-gfm/strikethrough.c \
+    ../markdown/cmark-gfm/syntax_extension.c \
+    ../markdown/cmark-gfm/table.c \
+    ../markdown/cmark-gfm/tagfilter.c \
+    ../markdown/cmark-gfm/tasklist.c \
+    ../markdown/cmark-gfm/utf8.c \
+    ../markdown/cmark-gfm/xml.c \
     ../vault/vaultutils.cpp

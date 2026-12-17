@@ -6,6 +6,7 @@
 #include "language.h"
 #include "lexer.h"
 #include "literalsearch.h"
+#include "markdownpreview.h"
 #include "piecetable.h"
 #include "searchcontroller.h"
 #include "settings.h"
@@ -20,7 +21,9 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QInputMethodEvent>
+#include <QPainter>
 #include <QKeyEvent>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -178,6 +181,10 @@ private slots:
     void vaultImportAndFolderChoices();
     void vaultRenameMoveUpdatesOpenDocument();
     void vaultWatcherAndDeleteBehavior();
+    void markdownPreviewGfmAndExtensions();
+    void markdownPreviewSafetyAndFrontmatter();
+    void markdownPreviewEditorAndModes();
+    void markdownPreviewPaintAndAsync();
 };
 
 void TestMnemora::defaultThemeLoads()
@@ -1725,7 +1732,7 @@ void TestMnemora::settingsGeometryPersist()
     QCOMPARE(reloaded.sidebarWidth(), 310);
 
     reloaded.saveSidebarWidth(10);
-    QCOMPARE(reloaded.sidebarWidth(), 240);
+    QCOMPARE(reloaded.sidebarWidth(), 140);
     reloaded.saveSidebarWidth(2000);
     QCOMPARE(reloaded.sidebarWidth(), 800);
 }
@@ -2028,6 +2035,336 @@ void TestMnemora::vaultWatcherAndDeleteBehavior()
     QVERIFY(!QFileInfo::exists(root + QStringLiteral("/other.md")));
     QVERIFY(!controller.editorOpen());
     qunsetenv("MNEMORA_TRASH_DISABLED");
+}
+
+namespace {
+
+bool hasRunStyle(const QVector<MarkdownRun> &runs, const QString &text, quint32 styleMask)
+{
+    for (const MarkdownRun &run : runs) {
+        if (run.text.contains(text) && (run.style & styleMask) == styleMask)
+            return true;
+    }
+    return false;
+}
+
+const MarkdownRun *findRun(const QVector<MarkdownRun> &runs, const QString &text)
+{
+    for (const MarkdownRun &run : runs) {
+        if (run.text == text || run.text.contains(text))
+            return &run;
+    }
+    return nullptr;
+}
+
+const MarkdownBlock *findBlock(const MarkdownPreview &preview, MarkdownBlockKind kind)
+{
+    for (int i = 0; i < preview.blockCount(); ++i) {
+        if (preview.block(i).kind == kind)
+            return &preview.block(i);
+    }
+    return nullptr;
+}
+
+} // namespace
+
+void TestMnemora::markdownPreviewGfmAndExtensions()
+{
+    const QString markdown = QStringLiteral(
+        "---\n"
+        "title: Test\n"
+        "tags: [a, b]\n"
+        "---\n"
+        "\n"
+        "# Heading\n"
+        "\n"
+        "Hello **bold** *it* ~~del~~ `code` [link](https://x.y) ![alt](img.png) [[Note|Alias]] #tag\n"
+        "\n"
+        "> [!warning] Careful\n"
+        "> quoted **text**\n"
+        "\n"
+        "- [x] done\n"
+        "- [ ] todo\n"
+        "  1. one\n"
+        "  2. two\n"
+        "\n"
+        "| A | B |\n"
+        "| :- | -: |\n"
+        "| x | y |\n"
+        "\n"
+        "```cpp\n"
+        "int x = 1;\n"
+        "```\n"
+        "\n"
+        "<div class=\"x\">hi <b>bold</b> <a href=\"https://example.com\">link</a></div>\n");
+
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(markdown));
+    MarkdownPreview preview;
+    preview.setDocument(&document);
+    preview.setActive(true);
+    QVERIFY(preview.hasData());
+
+    const MarkdownBlock *front = findBlock(preview, MarkdownBlockKind::Frontmatter);
+    QVERIFY(front);
+    QCOMPARE(front->startLine, 0);
+    QCOMPARE(front->endLine, 3);
+    QVERIFY(!front->alwaysRaw);
+    QVERIFY(preview.line(0).runs.isEmpty());
+    QVERIFY(hasRunStyle(preview.line(1).runs, QStringLiteral("title"), MdStyleMuted));
+    QVERIFY(hasRunStyle(preview.line(1).runs, QStringLiteral("Test"), 0));
+
+    QCOMPARE(preview.line(5).headingLevel, 1);
+    QVERIFY(hasRunStyle(preview.line(5).runs, QStringLiteral("Heading"), 0));
+    QVERIFY(!findRun(preview.line(5).runs, QStringLiteral("#")));
+
+    const QVector<MarkdownRun> &inlineRuns = preview.line(7).runs;
+    QVERIFY(hasRunStyle(inlineRuns, QStringLiteral("bold"), MdStyleBold));
+    QVERIFY(hasRunStyle(inlineRuns, QStringLiteral("it"), MdStyleItalic));
+    QVERIFY(hasRunStyle(inlineRuns, QStringLiteral("del"), MdStyleStrike));
+    QVERIFY(hasRunStyle(inlineRuns, QStringLiteral("code"), MdStyleCode));
+    const MarkdownRun *link = findRun(inlineRuns, QStringLiteral("link"));
+    QVERIFY(link);
+    QVERIFY(link->style & MdStyleLink);
+    QCOMPARE(link->url, QStringLiteral("https://x.y"));
+    QVERIFY(hasRunStyle(inlineRuns, QStringLiteral("alt"), MdStyleImage));
+    QVERIFY(hasRunStyle(inlineRuns, QStringLiteral("Alias"), MdStyleWiki));
+    QVERIFY(hasRunStyle(inlineRuns, QStringLiteral("#tag"), MdStyleTag));
+
+    const MarkdownBlock *callout = findBlock(preview, MarkdownBlockKind::Callout);
+    QVERIFY(callout);
+    QCOMPARE(callout->calloutType, QStringLiteral("warning"));
+    QCOMPARE(callout->calloutTitle, QStringLiteral("Careful"));
+    QCOMPARE(callout->calloutColor, int(MdColorYellow));
+    QCOMPARE(preview.line(9).runs.size(), 1);
+    QCOMPARE(preview.line(9).runs.first().text, QStringLiteral("Careful"));
+    QVERIFY(hasRunStyle(preview.line(10).runs, QStringLiteral("text"), MdStyleBold));
+
+    QVERIFY(preview.line(12).task);
+    QVERIFY(preview.line(12).taskChecked);
+    QCOMPARE(preview.line(12).checkboxColumn, 2);
+    QVERIFY(hasRunStyle(preview.line(12).runs, QStringLiteral("done"), 0));
+    QVERIFY(preview.line(13).task);
+    QVERIFY(!preview.line(13).taskChecked);
+    QCOMPARE(preview.line(13).checkboxColumn, 2);
+    QCOMPARE(preview.line(13).indentChars, 0);
+    QVERIFY(preview.line(14).indentChars >= 2);
+    QVERIFY(hasRunStyle(preview.line(14).runs, QStringLiteral("1."), MdStyleMuted));
+    QVERIFY(hasRunStyle(preview.line(14).runs, QStringLiteral("one"), 0));
+    QVERIFY(preview.line(15).runs.first().text.startsWith(QStringLiteral("2.")));
+
+    const MarkdownBlock *table = findBlock(preview, MarkdownBlockKind::Table);
+    QVERIFY(table);
+    QCOMPARE(table->tableAligns.size(), 2);
+    QCOMPARE(table->tableAligns.at(0), 0);
+    QCOMPARE(table->tableAligns.at(1), 2);
+    QVERIFY(preview.line(17).tableHeader);
+    QCOMPARE(preview.line(17).tableCells.size(), 2);
+    QCOMPARE(preview.line(17).tableCells.at(0).first().text, QStringLiteral("A"));
+    QVERIFY(preview.line(18).tableSeparator);
+    QCOMPARE(preview.line(19).tableCells.at(1).first().text, QStringLiteral("y"));
+    QVERIFY(table->tableWidths.at(0) >= 1);
+
+    const MarkdownBlock *code = findBlock(preview, MarkdownBlockKind::CodeBlock);
+    QVERIFY(code);
+    QCOMPARE(code->codeLanguage, QStringLiteral("cpp"));
+    QCOMPARE(code->startLine, 21);
+    QCOMPARE(code->endLine, 23);
+    QCOMPARE(preview.line(21).runs.first().text, QStringLiteral("cpp"));
+    bool typeFound = false;
+    for (const MarkdownRun &run : preview.line(22).runs) {
+        if (run.text.contains(QStringLiteral("int")) && run.tokenKind == int(TokenKind::Type))
+            typeFound = true;
+    }
+    QVERIFY(typeFound);
+
+    const MarkdownBlock *html = findBlock(preview, MarkdownBlockKind::HtmlBlock);
+    QVERIFY(html);
+    const QVector<MarkdownRun> &htmlRuns = preview.line(25).runs;
+    QVERIFY(hasRunStyle(htmlRuns, QStringLiteral("bold"), MdStyleBold));
+    const MarkdownRun *htmlLink = findRun(htmlRuns, QStringLiteral("link"));
+    QVERIFY(htmlLink);
+    QVERIFY(htmlLink->style & MdStyleLink);
+    QCOMPARE(htmlLink->url, QStringLiteral("https://example.com"));
+    QVERIFY(!findRun(htmlRuns, QStringLiteral("<div")));
+
+    QSet<int> active = preview.activeBlocks(7, 7, 7, false);
+    QVERIFY(active.contains(preview.blockForLine(7)));
+    QVERIFY(!active.contains(preview.blockForLine(5)));
+    active = preview.activeBlocks(7, 5, 7, true);
+    QVERIFY(active.contains(preview.blockForLine(7)));
+    QVERIFY(active.contains(preview.blockForLine(5)));
+    bool checked = false;
+    QCOMPARE(preview.taskToggleColumn(12, &checked), 3);
+    QVERIFY(checked);
+}
+
+void TestMnemora::markdownPreviewSafetyAndFrontmatter()
+{
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(QStringLiteral(
+        "<script>alert(1)</script>after <img src=x>\n"
+        "<span style=\"color: #ff0000; background-color: #000000; font-weight: bold; text-decoration: underline\">red</span> "
+        "<a href=\"javascript:alert(1)\">bad</a> <a href=\"https://ok\">good</a>\n"
+        "<div style=\"text-align: center\">center</div>\n")));
+    MarkdownPreview preview;
+    preview.setDocument(&document);
+    preview.setActive(true);
+    const QVector<MarkdownRun> &line0 = preview.line(0).runs;
+    QVERIFY(!findRun(line0, QStringLiteral("alert")));
+    QVERIFY(hasRunStyle(line0, QStringLiteral("after"), 0));
+    const QVector<MarkdownRun> &line1 = preview.line(1).runs;
+    const MarkdownRun *red = findRun(line1, QStringLiteral("red"));
+    QVERIFY(red);
+    QVERIFY(red->style & MdStyleBold);
+    QVERIFY(red->style & MdStyleUnderline);
+    QCOMPARE(red->customColor, QColor(QStringLiteral("#ff0000")));
+    QCOMPARE(red->background, QColor(QStringLiteral("#000000")));
+    const MarkdownRun *bad = findRun(line1, QStringLiteral("bad"));
+    QVERIFY(bad);
+    QVERIFY(!(bad->style & MdStyleLink));
+    QVERIFY(bad->url.isEmpty());
+    const MarkdownRun *good = findRun(line1, QStringLiteral("good"));
+    QVERIFY(good);
+    QVERIFY(good->style & MdStyleLink);
+    QCOMPARE(good->url, QStringLiteral("https://ok"));
+    QCOMPARE(preview.line(2).align, 1);
+
+    QVERIFY(document.loadSynthetic(QStringLiteral("---\nnot yaml\n---\nafter\n")));
+    preview.parse();
+    const MarkdownBlock *front = findBlock(preview, MarkdownBlockKind::Frontmatter);
+    QVERIFY(front);
+    QVERIFY(front->alwaysRaw);
+    QVERIFY(preview.line(1).runs.isEmpty());
+
+    QVERIFY(document.loadSynthetic(QStringLiteral("---\nkey: value\nmore: yes")));
+    preview.parse();
+    front = findBlock(preview, MarkdownBlockKind::Frontmatter);
+    QVERIFY(front);
+    QVERIFY(front->alwaysRaw);
+    QCOMPARE(preview.blockForLine(1), preview.blockForLine(2));
+}
+
+void TestMnemora::markdownPreviewEditorAndModes()
+{
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(QStringLiteral("- [ ] task\n\nsecond\n")));
+    MarkdownPreview preview;
+    preview.setDocument(&document);
+    preview.setActive(true);
+    QVERIFY(preview.hasData());
+    QVERIFY(preview.line(0).task);
+
+    EditorItem editor;
+    editor.setDocument(&document);
+    editor.setSize(QSizeF(600, 300));
+    editor.setFontPixelSize(12);
+    editor.setLanguageId(QStringLiteral("markdown"));
+    editor.setPreviewEnabled(true);
+    QKeyEvent toEnd(QEvent::KeyPress, Qt::Key_End, Qt::ControlModifier);
+    QCoreApplication::sendEvent(&editor, &toEnd);
+
+    const QPointF checkPoint(60.0, 26.0);
+    const auto clickAt = [&editor](const QPointF &point) {
+        QMouseEvent press(QEvent::MouseButtonPress, point, point, point, Qt::LeftButton,
+                          Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&editor, &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, point, point, point, Qt::LeftButton,
+                            Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&editor, &release);
+    };
+    clickAt(checkPoint);
+    QCOMPARE(document.text(), QStringLiteral("- [x] task\n\nsecond\n"));
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), QStringLiteral("- [ ] task\n\nsecond\n"));
+
+    QKeyEvent toEnd2(QEvent::KeyPress, Qt::Key_End, Qt::ControlModifier);
+    QCoreApplication::sendEvent(&editor, &toEnd2);
+    editor.setPreviewEnabled(false);
+    clickAt(checkPoint);
+    QCOMPARE(document.text(), QStringLiteral("- [ ] task\n\nsecond\n"));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    Settings settings(dir.filePath(QStringLiteral("config/settings.json")));
+    AppController controller(&settings);
+    const QString mdPath = dir.filePath(QStringLiteral("note.md"));
+    QVERIFY(writeTextFile(mdPath, QByteArray("# Title\n\nBody\n")));
+    controller.selectFile(mdPath);
+    QVERIFY(controller.markdownPreviewAvailable());
+    QVERIFY(controller.markdownPreview());
+    controller.toggleMarkdownPreview();
+    QVERIFY(!controller.markdownPreview());
+    controller.selectFile(mdPath);
+    QVERIFY(controller.markdownPreview());
+
+    const QString txtPath = dir.filePath(QStringLiteral("note.txt"));
+    QVERIFY(writeTextFile(txtPath, QByteArray("plain\n")));
+    controller.selectFile(txtPath);
+    QVERIFY(!controller.markdownPreviewAvailable());
+    QVERIFY(!controller.markdownPreview());
+    controller.toggleMarkdownPreview();
+    QVERIFY(!controller.markdownPreview());
+
+    const QString largePath = dir.filePath(QStringLiteral("large.md"));
+    QByteArray largeData(static_cast<qsizetype>(TextDocument::LargeFileThresholdBytes) + 1, 'a');
+    QVERIFY(writeBytes(largePath, largeData));
+    controller.selectFile(largePath);
+    QVERIFY(controller.document()->isLargeFileMode());
+    QVERIFY(!controller.markdownPreviewAvailable());
+    QVERIFY(!controller.markdownPreview());
+}
+
+void TestMnemora::markdownPreviewPaintAndAsync()
+{
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(QStringLiteral(
+        "# Heading\n\n"
+        "Some **bold** and [link](https://example.com) text.\n\n"
+        "- [ ] task one\n"
+        "- [x] task two\n\n"
+        "| A | B |\n"
+        "| :- | -: |\n"
+        "| 1 | 2 |\n\n"
+        "> [!note] Note title\n"
+        "> quoted text\n\n"
+        "```cpp\n"
+        "int x = 1;\n"
+        "```\n\n"
+        "<div style=\"text-align: center\">html <b>bold</b></div>\n")));
+    EditorItem editor;
+    editor.setDocument(&document);
+    editor.setSize(QSizeF(800, 600));
+    editor.setFontPixelSize(12);
+    editor.setLanguageId(QStringLiteral("markdown"));
+    editor.setPreviewEnabled(true);
+    QImage image(800, 600, QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+    {
+        QPainter painter(&image);
+        editor.paint(&painter);
+    }
+    QVERIFY(!image.isNull());
+    QKeyEvent toEnd(QEvent::KeyPress, Qt::Key_End, Qt::ControlModifier);
+    QCoreApplication::sendEvent(&editor, &toEnd);
+    image.fill(Qt::transparent);
+    {
+        QPainter painter(&image);
+        editor.paint(&painter);
+    }
+    QVERIFY(!image.isNull());
+
+    QString big;
+    for (int i = 0; i < 4000; ++i)
+        big += QStringLiteral("Line %1 with **bold** and *italic* text.\n").arg(i);
+    QVERIFY(document.loadSynthetic(big));
+    MarkdownPreview preview;
+    preview.setDocument(&document);
+    preview.setActive(true);
+    QTRY_VERIFY_WITH_TIMEOUT(preview.hasData(), 5000);
+    QCOMPARE(preview.lineCount(), document.lineCount());
+    document.edit(0, 1, QStringLiteral("X"));
+    QTRY_VERIFY_WITH_TIMEOUT(preview.line(0).runs.value(0).text.startsWith(QStringLiteral("X")), 5000);
 }
 
 QTEST_MAIN(TestMnemora)

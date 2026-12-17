@@ -503,6 +503,16 @@ bool VaultController::isExpanded(const QString &relPath) const
     return it != m_nodes.constEnd() && it->isDir && it->expanded;
 }
 
+bool VaultController::isDir(const QString &relPath) const
+{
+    bool ok = false;
+    const QString clean = VaultUtils::cleanRelPath(relPath, &ok);
+    if (!ok || clean.isEmpty())
+        return false;
+    const auto it = m_nodes.constFind(clean);
+    return it != m_nodes.constEnd() && it->isDir;
+}
+
 void VaultController::refresh()
 {
     if (!isOpen())

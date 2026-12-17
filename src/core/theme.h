@@ -15,9 +15,14 @@ class Theme : public QObject {
     Q_PROPERTY(QString warning READ warning NOTIFY changed)
     Q_PROPERTY(bool usingFallback READ usingFallback NOTIFY changed)
     Q_PROPERTY(bool light READ light NOTIFY changed)
+    Q_PROPERTY(int textSize READ textSize NOTIFY changed)
+    Q_PROPERTY(int radius READ radius NOTIFY changed)
     Q_PROPERTY(QVariantMap syntaxColors READ syntaxColors NOTIFY changed)
+    Q_PROPERTY(QVariantMap paletteColors READ paletteColors NOTIFY changed)
 
     Q_PROPERTY(QColor background READ background NOTIFY changed)
+    Q_PROPERTY(QColor darkBackground READ darkBackground NOTIFY changed)
+    Q_PROPERTY(QColor secondaryForeground READ secondaryForeground NOTIFY changed)
     Q_PROPERTY(QColor surface READ surface NOTIFY changed)
     Q_PROPERTY(QColor surfaceAlt READ surfaceAlt NOTIFY changed)
     Q_PROPERTY(QColor border READ border NOTIFY changed)
@@ -49,9 +54,14 @@ public:
     QString warning() const { return m_warning; }
     bool usingFallback() const { return m_usingFallback; }
     bool light() const { return m_light; }
+    int textSize() const { return 12; }
+    int radius() const { return 0; }
     QVariantMap syntaxColors() const;
+    QVariantMap paletteColors() const;
 
     QColor background() const { return role(QStringLiteral("background")); }
+    QColor darkBackground() const { return role(QStringLiteral("surface")); }
+    QColor secondaryForeground() const;
     QColor surface() const { return role(QStringLiteral("surface")); }
     QColor surfaceAlt() const { return role(QStringLiteral("surface_alt")); }
     QColor border() const { return role(QStringLiteral("border")); }
@@ -76,6 +86,7 @@ public:
     QColor untracked() const { return role(QStringLiteral("git.untracked")); }
 
     Q_INVOKABLE QColor role(const QString &key) const;
+    Q_INVOKABLE QColor tint(const QColor &color, qreal alpha) const;
     Q_INVOKABLE void reload();
 
 signals:

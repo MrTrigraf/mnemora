@@ -2,6 +2,8 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
+// A modal question panel in the Plain style: background, quiet border,
+// title, message and square buttons on the right.
 Rectangle {
     id: root
 
@@ -11,7 +13,19 @@ Rectangle {
 
     anchors.fill: parent
     z: 200
-    color: "#A0000000"
+    color: theme.tint(Qt.black, 0.55)
+    focus: visible
+
+    onVisibleChanged: if (visible) forceActiveFocus()
+
+    Keys.onEscapePressed: function(event) {
+        if (root.actions.length > 0) {
+            const cancel = root.actions[root.actions.length - 1]
+            if (cancel && cancel.action)
+                cancel.action()
+        }
+        event.accepted = true
+    }
 
     MouseArea {
         anchors.fill: parent
@@ -21,45 +35,42 @@ Rectangle {
         }
     }
 
-    Rectangle {
-        width: Math.min(root.width - 64, 640)
-        height: panelColumn.implicitHeight + 48
+    DialogBackground {
+        width: Math.min(root.width - 48, 440)
+        height: panelColumn.implicitHeight + 44
         anchors.centerIn: parent
-        radius: 10
-        color: theme.surface
-        border.width: 1
-        border.color: theme.border
 
         ColumnLayout {
             id: panelColumn
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
-            anchors.margins: 24
-            spacing: 14
+            anchors.margins: 22
+            spacing: 12
 
             Text {
                 Layout.fillWidth: true
                 text: root.titleText
                 color: theme.brightForeground
-                font.pixelSize: 20
-                font.weight: Font.DemiBold
+                font.pixelSize: Math.round(theme.textSize * 1.333)
+                font.weight: Font.Bold
                 wrapMode: Text.WordWrap
             }
 
             Text {
                 Layout.fillWidth: true
                 text: root.messageText
+                textFormat: Text.PlainText
                 color: theme.foreground
-                font.pixelSize: 14
-                wrapMode: Text.WordWrap
-                lineHeight: 1.25
+                font.pixelSize: theme.textSize
+                wrapMode: Text.Wrap
             }
 
             RowLayout {
                 Layout.fillWidth: true
-                Layout.topMargin: 6
-                spacing: 10
+                Layout.alignment: Qt.AlignRight
+                Layout.topMargin: 4
+                spacing: 8
 
                 Item {
                     Layout.fillWidth: true
@@ -68,11 +79,11 @@ Rectangle {
                 Repeater {
                     model: root.actions
 
-                    delegate: ActionButton {
+                    delegate: DialogButton {
                         text: modelData.label || ""
                         primary: !!modelData.primary
-                        Layout.preferredWidth: modelData.width || 140
-                        Layout.preferredHeight: 38
+                        visible: modelData.visible === undefined ? true : !!modelData.visible
+                        enabled: modelData.enabled === undefined ? true : !!modelData.enabled
                         onClicked: {
                             if (modelData.action)
                                 modelData.action()

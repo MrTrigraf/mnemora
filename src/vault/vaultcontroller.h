@@ -62,6 +62,7 @@ public:
     Q_INVOKABLE void clearSelection();
     Q_INVOKABLE void toggleDir(const QString &relPath);
     Q_INVOKABLE bool isExpanded(const QString &relPath) const;
+    Q_INVOKABLE bool isDir(const QString &relPath) const;
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void toggleHidden();
     Q_INVOKABLE bool nameTaken(const QString &destDirRel, const QString &name) const;

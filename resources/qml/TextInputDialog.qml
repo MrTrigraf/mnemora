@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
+// Name prompt in the Plain style: title, place, field, error and buttons.
 Rectangle {
     id: root
 
@@ -11,14 +12,14 @@ Rectangle {
     property string placeholderText: ""
     property string errorText: ""
     property string confirmText: translator.t("dialog.ok")
-    property bool selectAllOnOpen: true
+    property bool selectBaseName: true
 
     signal accepted(string text)
     signal cancelled()
 
     anchors.fill: parent
     z: 220
-    color: "#A0000000"
+    color: theme.tint(Qt.black, 0.55)
 
     MouseArea {
         anchors.fill: parent
@@ -28,29 +29,25 @@ Rectangle {
         }
     }
 
-    Rectangle {
-        width: Math.min(parent.width - 64, 560)
-        height: column.implicitHeight + 48
+    DialogBackground {
+        width: Math.min(parent.width - 48, 440)
+        height: column.implicitHeight + 44
         anchors.centerIn: parent
-        radius: 10
-        color: theme.surface
-        border.width: 1
-        border.color: theme.border
 
         ColumnLayout {
             id: column
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
-            anchors.margins: 24
+            anchors.margins: 22
             spacing: 12
 
             Text {
                 Layout.fillWidth: true
                 text: root.titleText
                 color: theme.brightForeground
-                font.pixelSize: 20
-                font.weight: Font.DemiBold
+                font.pixelSize: Math.round(theme.textSize * 1.333)
+                font.weight: Font.Bold
                 wrapMode: Text.WordWrap
             }
 
@@ -58,32 +55,19 @@ Rectangle {
                 Layout.fillWidth: true
                 visible: root.messageText.length > 0
                 text: root.messageText
-                color: theme.foreground
-                font.pixelSize: 13
-                wrapMode: Text.WordWrap
-                lineHeight: 1.25
+                textFormat: Text.PlainText
+                color: theme.secondaryForeground
+                font.pixelSize: theme.textSize
+                elide: Text.ElideMiddle
             }
 
-            TextField {
+            FindField {
                 id: field
                 Layout.fillWidth: true
-                Layout.preferredHeight: 38
-                color: theme.foreground
-                placeholderText: root.placeholderText
-                placeholderTextColor: theme.muted
-                selectionColor: theme.selection
-                selectedTextColor: theme.selectionForeground
-                font.pixelSize: 14
-                selectByMouse: true
+                placeholder: root.placeholderText
 
-                background: Rectangle {
-                    color: theme.background
-                    radius: 6
-                    border.width: 1
-                    border.color: field.activeFocus ? theme.accent : theme.border
-                }
-
-                onAccepted: root.accepted(field.text)
+                Keys.onReturnPressed: root.accepted(field.text)
+                Keys.onEnterPressed: root.accepted(field.text)
                 Keys.onEscapePressed: root.cancelled()
             }
 
@@ -91,32 +75,30 @@ Rectangle {
                 Layout.fillWidth: true
                 visible: root.errorText.length > 0
                 text: root.errorText
+                textFormat: Text.PlainText
                 color: theme.red
-                font.pixelSize: 12
-                wrapMode: Text.WordWrap
+                font.pixelSize: theme.textSize
+                wrapMode: Text.Wrap
             }
 
             RowLayout {
                 Layout.fillWidth: true
+                Layout.alignment: Qt.AlignRight
                 Layout.topMargin: 4
-                spacing: 10
+                spacing: 8
 
                 Item {
                     Layout.fillWidth: true
                 }
 
-                ActionButton {
+                DialogButton {
                     text: translator.t("dialog.cancel")
-                    Layout.preferredWidth: 110
-                    Layout.preferredHeight: 38
                     onClicked: root.cancelled()
                 }
 
-                ActionButton {
+                DialogButton {
                     primary: true
                     text: root.confirmText
-                    Layout.preferredWidth: 160
-                    Layout.preferredHeight: 38
                     onClicked: root.accepted(field.text)
                 }
             }
@@ -127,8 +109,12 @@ Rectangle {
         if (visible) {
             Qt.callLater(function() {
                 field.forceActiveFocus()
-                if (root.selectAllOnOpen)
+                if (root.selectBaseName) {
+                    const dot = field.text.lastIndexOf(".")
+                    field.select(0, dot > 0 ? dot : field.text.length)
+                } else {
                     field.selectAll()
+                }
             })
         }
     }

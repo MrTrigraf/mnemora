@@ -1,6 +1,7 @@
 #pragma once
 
 #include "language.h"
+#include "markdownpreview.h"
 #include "searchcontroller.h"
 #include "textdocument.h"
 
@@ -19,6 +20,8 @@ class EditorItem : public QQuickPaintedItem {
     Q_PROPERTY(TextDocument *document READ document WRITE setDocument NOTIFY documentChanged)
     Q_PROPERTY(QColor backgroundColor READ backgroundColor WRITE setBackgroundColor NOTIFY colorsChanged)
     Q_PROPERTY(QColor foregroundColor READ foregroundColor WRITE setForegroundColor NOTIFY colorsChanged)
+    Q_PROPERTY(QColor lineNumberColor READ lineNumberColor WRITE setLineNumberColor NOTIFY colorsChanged)
+    Q_PROPERTY(bool previewEnabled READ previewEnabled WRITE setPreviewEnabled NOTIFY previewEnabledChanged)
     Q_PROPERTY(QColor selectionColor READ selectionColor WRITE setSelectionColor NOTIFY colorsChanged)
     Q_PROPERTY(QColor caretColor READ caretColor WRITE setCaretColor NOTIFY colorsChanged)
     Q_PROPERTY(QColor currentLineColor READ currentLineColor WRITE setCurrentLineColor NOTIFY colorsChanged)
@@ -26,6 +29,7 @@ class EditorItem : public QQuickPaintedItem {
     Q_PROPERTY(QColor currentMatchColor READ currentMatchColor WRITE setCurrentMatchColor NOTIFY colorsChanged)
     Q_PROPERTY(QString languageId READ languageId WRITE setLanguageId NOTIFY languageChanged)
     Q_PROPERTY(QVariantMap syntaxColors READ syntaxColors WRITE setSyntaxColors NOTIFY syntaxColorsChanged)
+    Q_PROPERTY(QVariantMap paletteColors READ paletteColors WRITE setPaletteColors NOTIFY colorsChanged)
     Q_PROPERTY(SearchController *search READ search WRITE setSearch NOTIFY searchChanged)
     Q_PROPERTY(QString fontFamily READ fontFamily WRITE setFontFamily NOTIFY fontChanged)
     Q_PROPERTY(int fontPixelSize READ fontPixelSize WRITE setFontPixelSize NOTIFY fontChanged)
@@ -45,6 +49,10 @@ public:
 
     QColor backgroundColor() const { return m_backgroundColor; }
     QColor foregroundColor() const { return m_foregroundColor; }
+    QColor lineNumberColor() const { return m_lineNumberColor; }
+    bool previewEnabled() const { return m_previewEnabled; }
+    void setLineNumberColor(const QColor &color);
+    void setPreviewEnabled(bool enabled);
     QColor selectionColor() const { return m_selectionColor; }
     QColor caretColor() const { return m_caretColor; }
     QColor currentLineColor() const { return m_currentLineColor; }
@@ -63,6 +71,8 @@ public:
     void setLanguage(LanguageId language);
     QVariantMap syntaxColors() const;
     void setSyntaxColors(const QVariantMap &colors);
+    QVariantMap paletteColors() const;
+    void setPaletteColors(const QVariantMap &colors);
 
     SearchController *search() const { return m_search; }
     void setSearch(SearchController *search);
@@ -96,6 +106,7 @@ signals:
     void syntaxColorsChanged();
     void searchChanged();
     void fontChanged();
+    void previewEnabledChanged();
     void scrollChanged();
     void layoutChanged();
     void cursorChanged();
@@ -116,9 +127,11 @@ protected:
 
 private:
     qreal lineHeight() const { return m_lineHeight; }
-    qreal leftPadding() const { return 18.0; }
-    qreal topPadding() const { return 14.0; }
-    qreal rightPadding() const { return 18.0; }
+    qreal leftPadding() const { return 4.0; }
+    qreal topPadding() const { return 16.0; }
+    qreal rightPadding() const { return 24.0; }
+    qreal gutterWidth() const;
+    qreal textLeft() const { return gutterWidth() + leftPadding(); }
 
     void recomputeFont();
     void clampScroll();
@@ -150,11 +163,47 @@ private:
     QColor colorForToken(int kind) const;
     void drawLine(QPainter *painter, int line, qint64 selStart, qint64 selEnd);
 
+    bool previewActive() const;
+    bool markdownUsable() const;
+    void updateMarkdownPreviewState();
+    bool lineRenderedNow(int line, const QSet<int> &activeBlocks) const;
+    QSet<int> activeMarkdownBlocks() const;
+    QFont markdownFont(const MarkdownRun &run, int headingLevel, bool forceBold = false) const;
+    QColor markdownColor(const MarkdownRun &run, int headingLevel) const;
+    QColor paletteRole(const QString &key, const QColor &fallback) const;
+    QColor previewRoleColor(int role) const;
+    qreal markdownCharWidth() const;
+    struct MarkdownRunLayout {
+        int runIndex = -1;
+        qreal x = 0.0;
+        qreal width = 0.0;
+        QFont font;
+    };
+    QVector<MarkdownRunLayout> layoutMarkdownRuns(const MarkdownLine &line,
+                                                  qreal startX, bool forceBold = false) const;
+    void paintMarkdownRuns(QPainter *painter, int lineIndex, const MarkdownLine &line,
+                           const QVector<MarkdownRun> &runs,
+                           const QVector<MarkdownRunLayout> &layouts,
+                           qreal y, bool forceBold = false) const;
+    void drawMarkdownLine(QPainter *painter, int lineIndex, qreal y,
+                          const QSet<int> &activeBlocks) const;
+    void drawMarkdownTable(QPainter *painter, int lineIndex, const MarkdownLine &line,
+                           const MarkdownBlock &block, qreal y) const;
+    void drawCheckbox(QPainter *painter, qreal x, qreal y, bool checked) const;
+    qint64 renderedPositionAt(int lineIndex, const QPointF &point) const;
+    bool tryOpenMarkdownLink(int lineIndex, const QPointF &point) const;
+    bool tryToggleMarkdownTask(int lineIndex, const QPointF &point);
+
     QPointer<TextDocument> m_document;
     QPointer<SearchController> m_search;
     Highlighter *m_highlighter = nullptr;
+    MarkdownPreview *m_markdownPreview = nullptr;
+    QHash<QString, QColor> m_paletteColors;
+    QVariantMap m_paletteColorsMap;
     QColor m_backgroundColor{QStringLiteral("#16161A")};
     QColor m_foregroundColor{QStringLiteral("#C8C8D0")};
+    QColor m_lineNumberColor{QStringLiteral("#8E8E9A")};
+    bool m_previewEnabled = false;
     QColor m_selectionColor{QStringLiteral("#343441")};
     QColor m_caretColor{QStringLiteral("#FFD60A")};
     QColor m_currentLineColor{QStringLiteral("#1D1D24")};

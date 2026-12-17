@@ -4,13 +4,21 @@
         <file>i18n/en.json</file>
         <file>i18n/ru.json</file>
         <file>qml/Main.qml</file>
-        <file>qml/ActionButton.qml</file>
-        <file>qml/DialogPanel.qml</file>
-        <file>qml/SearchBar.qml</file>
         <file>qml/EditorPane.qml</file>
         <file>qml/VaultTree.qml</file>
-        <file>qml/VaultView.qml</file>
+        <file>qml/SearchBar.qml</file>
         <file>qml/TextInputDialog.qml</file>
         <file>qml/FolderPicker.qml</file>
+        <file>qml/DialogPanel.qml</file>
+        <file>qml/DialogBackground.qml</file>
+        <file>qml/DialogButton.qml</file>
+        <file>qml/BarButton.qml</file>
+        <file>qml/FindField.qml</file>
+        <file>qml/Footer.qml</file>
+        <file>qml/FooterIconButton.qml</file>
+        <file>qml/HelpOverlay.qml</file>
+        <file>qml/LineIcon.qml</file>
+        <file>qml/ThinScrollBar.qml</file>
+        <file>qml/Tip.qml</file>
     </qresource>
 </RCC>

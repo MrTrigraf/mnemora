@@ -2,208 +2,164 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
+// Find, and with Ctrl+H replace. Literal text, styled like Plain's FindBar.
 Rectangle {
     id: root
 
     signal closeRequested()
 
-    implicitHeight: column.implicitHeight + 16
-    color: theme.surfaceAlt
+    implicitHeight: column.implicitHeight + 12
+    color: theme.darkBackground
 
     function focusSearchField() {
         searchField.forceActiveFocus()
         searchField.selectAll()
     }
 
+    readonly property bool busy: controller.search.replaceAllRunning
+    readonly property bool hasQuery: controller.search.query.length > 0
+    readonly property string matchHint: {
+        if (controller.search.scanning)
+            return translator.t("search.scanning")
+        if (!hasQuery)
+            return ""
+        if (controller.search.matchCount === 0)
+            return translator.t("search.no_matches")
+        return translator.t("search.matches").replace("%1", String(controller.search.matchCount))
+    }
+
     ColumnLayout {
         id: column
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        anchors.margins: 8
+        anchors.fill: parent
+        anchors.margins: 6
+        anchors.leftMargin: 12
+        anchors.rightMargin: 12
         spacing: 6
 
-        RowLayout {
+        GridLayout {
             Layout.fillWidth: true
-            spacing: 6
+            columns: 2
+            rowSpacing: 6
+            columnSpacing: 8
 
-            TextField {
+            FindField {
                 id: searchField
                 Layout.fillWidth: true
-                Layout.preferredHeight: 30
-                enabled: !controller.search.replaceAllRunning
+                enabled: !root.busy
                 text: controller.search.query
-                placeholderText: translator.t("search.placeholder")
-                color: theme.foreground
-                placeholderTextColor: theme.muted
-                selectionColor: theme.selection
-                selectedTextColor: theme.selectionForeground
-                font.pixelSize: 13
-                selectByMouse: true
-                leftPadding: 10
-                rightPadding: 10
-                verticalAlignment: TextInput.AlignVCenter
+                placeholder: translator.t("search.placeholder")
+                hint: root.matchHint
+                hintColor: !controller.search.scanning && root.hasQuery
+                           && controller.search.matchCount === 0
+                           ? theme.red : theme.secondaryForeground
                 onTextEdited: controller.search.setQuery(text)
-                background: Rectangle {
-                    radius: 6
-                    color: theme.surface
-                    border.width: 1
-                    border.color: searchField.activeFocus ? theme.accent : theme.border
+                Keys.onReturnPressed: function(event) {
+                    if (event.modifiers & Qt.ShiftModifier)
+                        controller.search.findPrevious()
+                    else
+                        controller.search.findNext()
+                    event.accepted = true
                 }
-                Keys.onPressed: function(event) {
-                    if (event.key === Qt.Key_Escape) {
-                        root.closeRequested()
-                        event.accepted = true
-                    } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                        if (event.modifiers & Qt.ShiftModifier)
-                            controller.search.findPrevious()
-                        else
-                            controller.search.findNext()
-                        event.accepted = true
-                    }
+                Keys.onEnterPressed: function(event) {
+                    if (event.modifiers & Qt.ShiftModifier)
+                        controller.search.findPrevious()
+                    else
+                        controller.search.findNext()
+                    event.accepted = true
+                }
+                Keys.onEscapePressed: root.closeRequested()
+                Keys.onTabPressed: if (controller.search.replaceMode) replaceField.forceActiveFocus()
+                Keys.onBacktabPressed: if (controller.search.replaceMode) replaceField.forceActiveFocus()
+            }
+
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                spacing: 4
+
+                BarButton {
+                    text: "Aa"
+                    checkable: true
+                    checked: controller.search.caseSensitive
+                    enabled: !root.busy
+                    tooltip: translator.t("search.case_sensitive")
+                    onClicked: controller.search.setCaseSensitive(!controller.search.caseSensitive)
+                }
+                BarButton {
+                    text: translator.t("search.whole_word")
+                    checkable: true
+                    checked: controller.search.wholeWord
+                    enabled: !root.busy
+                    tooltip: translator.t("search.whole_word")
+                    onClicked: controller.search.setWholeWord(!controller.search.wholeWord)
+                }
+                BarButton {
+                    text: "\u2191"
+                    enabled: !root.busy
+                    tooltip: translator.t("search.previous")
+                    onClicked: controller.search.findPrevious()
+                }
+                BarButton {
+                    text: "\u2193"
+                    enabled: !root.busy
+                    tooltip: translator.t("search.next")
+                    onClicked: controller.search.findNext()
+                }
+                BarButton {
+                    text: "\u2715"
+                    enabled: !root.busy
+                    tooltip: translator.t("search.close")
+                    onClicked: root.closeRequested()
                 }
             }
 
-            ActionButton {
-                compact: true
-                quiet: true
-                checkable: true
-                text: "Aa"
-                Accessible.name: translator.t("search.case_sensitive")
-                checked: controller.search.caseSensitive
-                enabled: !controller.search.replaceAllRunning
-                Layout.preferredWidth: 38
-                Layout.preferredHeight: 30
-                onClicked: controller.search.setCaseSensitive(!controller.search.caseSensitive)
-            }
-
-            ActionButton {
-                compact: true
-                quiet: true
-                checkable: true
-                text: translator.t("search.whole_word")
-                checked: controller.search.wholeWord
-                enabled: !controller.search.replaceAllRunning
-                Layout.preferredWidth: 70
-                Layout.preferredHeight: 30
-                onClicked: controller.search.setWholeWord(!controller.search.wholeWord)
-            }
-
-            Text {
-                Layout.preferredWidth: 64
-                horizontalAlignment: Text.AlignRight
-                text: controller.search.scanning
-                      ? translator.t("search.scanning")
-                      : String(controller.search.matchCount)
-                color: controller.search.scanning ? theme.muted : theme.foreground
-                font.pixelSize: 12
-                elide: Text.ElideRight
-            }
-
-            ActionButton {
-                compact: true
-                quiet: true
-                text: "\u2191"
-                Accessible.name: translator.t("search.previous")
-                enabled: !controller.search.replaceAllRunning
-                Layout.preferredWidth: 30
-                Layout.preferredHeight: 30
-                onClicked: controller.search.findPrevious()
-            }
-
-            ActionButton {
-                compact: true
-                quiet: true
-                text: "\u2193"
-                Accessible.name: translator.t("search.next")
-                enabled: !controller.search.replaceAllRunning
-                Layout.preferredWidth: 30
-                Layout.preferredHeight: 30
-                onClicked: controller.search.findNext()
-            }
-
-            ActionButton {
-                compact: true
-                quiet: true
-                text: "\u00d7"
-                Accessible.name: translator.t("search.close")
-                enabled: !controller.search.replaceAllRunning
-                Layout.preferredWidth: 30
-                Layout.preferredHeight: 30
-                onClicked: root.closeRequested()
-            }
-        }
-
-        RowLayout {
-            visible: controller.search.replaceMode
-            Layout.fillWidth: true
-            spacing: 6
-
-            TextField {
+            FindField {
                 id: replaceField
+                visible: controller.search.replaceMode
                 Layout.fillWidth: true
-                Layout.preferredHeight: 30
-                enabled: !controller.search.replaceAllRunning
+                enabled: !root.busy
                 text: controller.search.replacement
-                placeholderText: translator.t("search.replace_placeholder")
-                color: theme.foreground
-                placeholderTextColor: theme.muted
-                selectionColor: theme.selection
-                selectedTextColor: theme.selectionForeground
-                font.pixelSize: 13
-                selectByMouse: true
-                leftPadding: 10
-                rightPadding: 10
-                verticalAlignment: TextInput.AlignVCenter
+                placeholder: translator.t("search.replace_placeholder")
                 onTextEdited: controller.search.setReplacement(text)
-                background: Rectangle {
-                    radius: 6
-                    color: theme.surface
-                    border.width: 1
-                    border.color: replaceField.activeFocus ? theme.accent : theme.border
+                Keys.onReturnPressed: function(event) {
+                    controller.search.replaceCurrent()
+                    event.accepted = true
                 }
-                Keys.onPressed: function(event) {
-                    if (event.key === Qt.Key_Escape) {
-                        root.closeRequested()
-                        event.accepted = true
-                    } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                        controller.search.replaceCurrent()
-                        event.accepted = true
-                    }
+                Keys.onEnterPressed: function(event) {
+                    controller.search.replaceCurrent()
+                    event.accepted = true
                 }
+                Keys.onEscapePressed: root.closeRequested()
+                Keys.onTabPressed: searchField.forceActiveFocus()
+                Keys.onBacktabPressed: searchField.forceActiveFocus()
             }
 
-            ActionButton {
-                compact: true
-                text: translator.t("search.replace")
-                enabled: !controller.search.replaceAllRunning
-                         && controller.search.query.length > 0
-                Layout.preferredWidth: 92
-                Layout.preferredHeight: 30
-                onClicked: controller.search.replaceCurrent()
-            }
+            RowLayout {
+                visible: controller.search.replaceMode
+                Layout.alignment: Qt.AlignRight
+                spacing: 4
 
-            ActionButton {
-                compact: true
-                text: translator.t("search.replace_all")
-                enabled: !controller.search.replaceAllRunning
-                         && controller.search.query.length > 0
-                Layout.preferredWidth: 112
-                Layout.preferredHeight: 30
-                onClicked: controller.search.requestReplaceAll()
+                BarButton {
+                    text: translator.t("search.replace")
+                    enabled: !root.busy && root.hasQuery
+                    onClicked: controller.search.replaceCurrent()
+                }
+                BarButton {
+                    text: translator.t("search.replace_all")
+                    enabled: !root.busy && root.hasQuery
+                    onClicked: controller.search.requestReplaceAll()
+                }
             }
         }
 
         RowLayout {
-            visible: controller.search.replaceAllRunning
+            visible: root.busy
             Layout.fillWidth: true
             spacing: 8
 
             Text {
                 text: translator.t("search.replacing")
                 color: theme.foreground
-                font.pixelSize: 12
+                font.pixelSize: theme.textSize
             }
 
             ProgressBar {
@@ -213,21 +169,10 @@ Rectangle {
                 Layout.alignment: Qt.AlignVCenter
             }
 
-            ActionButton {
-                compact: true
+            BarButton {
                 text: translator.t("search.cancel")
-                Layout.preferredWidth: 84
-                Layout.preferredHeight: 28
                 onClicked: controller.search.cancelReplaceAllRun()
             }
         }
-    }
-
-    Rectangle {
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        height: 1
-        color: theme.border
     }
 }

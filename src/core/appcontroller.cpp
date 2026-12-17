@@ -105,6 +105,7 @@ void AppController::refreshDocumentFacts()
     m_highlightingEnabled = highlightingEnabled;
     m_fileSizeBytes = fileSizeBytes;
     emit documentFactsChanged();
+    emit previewModeChanged();
 }
 
 QStringList AppController::recentFolders() const
@@ -182,6 +183,8 @@ int AppController::openFileWithEncoding(const QString &path,
         m_encodingChoices.clear();
         emit encodingChoiceChanged();
         clearErrorInternal();
+        m_markdownPreview = true;
+        emit previewModeChanged();
         if (vaultMode) {
             if (m_selectedKind != QStringLiteral("folder"))
                 setSelection(QStringLiteral("folder"), m_vault->rootPath());
@@ -296,6 +299,14 @@ void AppController::closeVaultFile()
     if (!vaultOpen())
         return;
     closeDocumentInternal();
+}
+
+void AppController::toggleMarkdownPreview()
+{
+    if (!markdownPreviewAvailable())
+        return;
+    m_markdownPreview = !m_markdownPreview;
+    emit previewModeChanged();
 }
 
 void AppController::buildEncodingChoices()

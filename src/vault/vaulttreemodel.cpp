@@ -58,6 +58,18 @@ QString VaultTreeModel::relPathAt(int row) const
     return m_rows.at(row).relPath;
 }
 
+QString VaultTreeModel::nameAt(int row) const
+{
+    if (row < 0 || row >= m_rows.size())
+        return {};
+    return m_rows.at(row).name;
+}
+
+int VaultTreeModel::rowOfRelPath(const QString &relPath) const
+{
+    return rowForRelPath(relPath);
+}
+
 int VaultTreeModel::rowForRelPath(const QString &relPath) const
 {
     for (int i = 0; i < m_rows.size(); ++i) {

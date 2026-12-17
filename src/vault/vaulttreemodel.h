@@ -36,7 +36,9 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     void setRows(const QVector<VaultRow> &rows);
-    QString relPathAt(int row) const;
+    Q_INVOKABLE QString relPathAt(int row) const;
+    Q_INVOKABLE QString nameAt(int row) const;
+    Q_INVOKABLE int rowOfRelPath(const QString &relPath) const;
     void setSelected(const QString &relPath);
     void setCutPath(const QString &relPath, bool active);
 

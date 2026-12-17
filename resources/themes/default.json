@@ -4,9 +4,9 @@
   "mode": "dark",
   "palette": {
     "background": "#16161A",
-    "surface": "#1D1D24",
+    "surface": "#111114",
     "surface_alt": "#232329",
-    "border": "#30303A",
+    "border": "#2A2A31",
     "foreground": "#C8C8D0",
     "bright_foreground": "#ECECF1",
     "muted": "#8E8E9A",
