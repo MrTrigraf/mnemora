@@ -1,0 +1,10 @@
+<RCC>
+    <qresource prefix="/">
+        <file>themes/default.json</file>
+        <file>i18n/en.json</file>
+        <file>i18n/ru.json</file>
+        <file>qml/Main.qml</file>
+        <file>qml/ActionButton.qml</file>
+        <file>qml/DialogPanel.qml</file>
+    </qresource>
+</RCC>

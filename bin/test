@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+"$root/bin/build"
+build="${MNEMORA_BUILD_DIR:-$root/build}"
+
+export MNEMORA_BIN="$build/mnemora"
+export QT_QPA_PLATFORM=offscreen
+
+"$build/mnemora_tests" "$@"
+
+smoke_dir="$(mktemp -d)"
+trap 'rm -rf -- "$smoke_dir"' EXIT
+
+check_smoke_log() {
+    local log="$1"
+    if grep -qE 'QQmlApplicationEngine failed|qrc:/qml/.*:[0-9]+:[0-9]+: (error|Error)|ReferenceError|TypeError|is not a type|Cannot assign' "$log"; then
+        cat "$log" >&2
+        exit 1
+    fi
+}
+
+MNEMORA_SMOKE_TEST=1 MNEMORA_CONFIG_DIR="$smoke_dir/config-welcome" "$build/mnemora" >"$smoke_dir/welcome.log" 2>&1
+check_smoke_log "$smoke_dir/welcome.log"
+
+printf '# Sample\n\nHello, Mnemora!\nSecond line.\n' >"$smoke_dir/sample.md"
+MNEMORA_SMOKE_TEST=1 MNEMORA_CONFIG_DIR="$smoke_dir/config-editor" "$build/mnemora" "$smoke_dir/sample.md" >"$smoke_dir/editor.log" 2>&1
+check_smoke_log "$smoke_dir/editor.log"

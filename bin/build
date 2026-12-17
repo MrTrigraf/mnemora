@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+build="${MNEMORA_BUILD_DIR:-$root/build}"
+prefix="${PREFIX:-/usr}"
+
+mkdir -p "$build"
+cd "$build"
+qmake6 "$root/mnemora.pro" CONFIG+=release CONFIG-=debug "PREFIX=$prefix"
+make -j"$(nproc)"

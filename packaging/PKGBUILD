@@ -1,0 +1,40 @@
+# Maintainer: Velora project
+
+pkgname=mnemora
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Lightweight local Markdown vault, notes and code editor"
+arch=('x86_64')
+url='https://github.com/MrTrigraf/mnemora'
+license=('MIT')
+options=('!debug')
+install="$pkgname.install"
+depends=(
+  'hicolor-icon-theme'
+  'qt6-base'
+  'qt6-declarative'
+  'qt6-wayland'
+)
+optdepends=(
+  'git: Git integration'
+  'glib2: trash via gio'
+)
+makedepends=('gcc' 'make')
+_tag="v$pkgver"
+source=("$pkgname::git+$url.git#tag=$_tag")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/$pkgname"
+  ./bin/build
+}
+
+check() {
+  cd "$srcdir/$pkgname"
+  ./bin/test
+}
+
+package() {
+  cd "$srcdir/$pkgname"
+  make -C build INSTALL_ROOT="$pkgdir" install
+}

@@ -1,0 +1,6 @@
+MNEMORA_VERSION = 0.1.0
+
+isEmpty(PREFIX): PREFIX = /usr
+
+CONFIG += c++17 warn_on
+QMAKE_CXXFLAGS += -Wall -Wextra

@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Mnemora
+Name[ru]=Mnemora
+GenericName=Markdown notes and code editor
+GenericName[ru]=Заметки Markdown и редактор кода
+Comment=Local Markdown vaults, notes and code
+Comment[ru]=Локальные Markdown-vault, заметки и код
+Keywords=notes;markdown;vault;editor;code;git;
+Keywords[ru]=заметки;markdown;хранилище;редактор;код;git;
+Exec=mnemora %F
+Icon=mnemora
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/markdown;text/x-markdown;text/plain;inode/directory;
+StartupNotify=true
+StartupWMClass=mnemora

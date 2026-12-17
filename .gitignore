@@ -1,0 +1,9 @@
+/build/
+/compile_commands.json
+*.user
+*.pro.user*
+packaging/src/
+packaging/pkg/
+packaging/*.pkg.tar.zst
+packaging/*.pkg.tar.zst.sig
+packaging/SHA256SUMS

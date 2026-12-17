@@ -1,0 +1,481 @@
+#include "textdocument.h"
+#include "pathwatch.h"
+
+#include <QDir>
+#include <QFileInfo>
+#include <QSignalBlocker>
+#include <algorithm>
+
+namespace {
+
+QString normalizeNewlines(const QString &input)
+{
+    if (!input.contains(QLatin1Char('\r')))
+        return input;
+
+    QString out;
+    out.reserve(input.size());
+    for (qsizetype i = 0; i < input.size(); ++i) {
+        const QChar c = input.at(i);
+        if (c == QLatin1Char('\r')) {
+            if (i + 1 < input.size() && input.at(i + 1) == QLatin1Char('\n'))
+                ++i;
+            out.append(QLatin1Char('\n'));
+        } else {
+            out.append(c);
+        }
+    }
+    return out;
+}
+
+struct LineStats {
+    qint64 lf = 0;
+    qint64 crlf = 0;
+    qint64 cr = 0;
+    bool endsWithNewline = false;
+};
+
+LineStats scanLineStats(const QString &text)
+{
+    LineStats stats;
+    for (qsizetype i = 0; i < text.size(); ++i) {
+        const QChar c = text.at(i);
+        if (c == QLatin1Char('\r')) {
+            if (i + 1 < text.size() && text.at(i + 1) == QLatin1Char('\n')) {
+                ++stats.crlf;
+                ++i;
+            } else {
+                ++stats.cr;
+            }
+        } else if (c == QLatin1Char('\n')) {
+            ++stats.lf;
+        }
+    }
+    if (!text.isEmpty()) {
+        const QChar last = text.back();
+        stats.endsWithNewline = last == QLatin1Char('\n') || last == QLatin1Char('\r');
+    }
+    return stats;
+}
+
+} // namespace
+
+TextDocument::TextDocument(QObject *parent)
+    : QObject(parent)
+{
+    m_watchDebounce.setSingleShot(true);
+    m_watchDebounce.setInterval(150);
+    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this] { m_watchDebounce.start(); });
+    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_watchDebounce.start(); });
+    connect(&m_watchDebounce, &QTimer::timeout, this, [this] {
+        refreshExternalState();
+        rearmWatch();
+    });
+}
+
+QString TextDocument::fileName() const
+{
+    return m_path.isEmpty() ? QString() : QFileInfo(m_path).fileName();
+}
+
+QString TextDocument::lineEndingName() const
+{
+    switch (m_lineEnding) {
+    case LineEnding::Lf: return QStringLiteral("LF");
+    case LineEnding::CrLf: return QStringLiteral("CRLF");
+    case LineEnding::Cr: return QStringLiteral("CR");
+    }
+    return QStringLiteral("LF");
+}
+
+void TextDocument::analyzeAndNormalize(const QString &decodedText, QString *normalized)
+{
+    const LineStats stats = scanLineStats(decodedText);
+    const int styles = (stats.lf > 0 ? 1 : 0) + (stats.crlf > 0 ? 1 : 0) + (stats.cr > 0 ? 1 : 0);
+    m_mixedLineEndings = styles > 1;
+
+    // Dominant ending; ties prefer LF, then CRLF, then CR.
+    qint64 best = stats.lf;
+    m_lineEnding = LineEnding::Lf;
+    if (stats.crlf > best) {
+        best = stats.crlf;
+        m_lineEnding = LineEnding::CrLf;
+    }
+    if (stats.cr > best) {
+        m_lineEnding = LineEnding::Cr;
+    }
+
+    *normalized = normalizeNewlines(decodedText);
+}
+
+void TextDocument::resetFromDecoded(const QByteArray &originalBytes,
+                                    const FileIO::FileIdentity &identity,
+                                    const QString &decodedText,
+                                    TextCodec::Encoding encoding, bool bom)
+{
+    m_path = identity.requestedPath;
+    m_encoding = encoding;
+    m_bom = bom;
+    m_originalBytes = originalBytes;
+    m_identity = identity;
+    m_externalState = FileIO::ExternalState::Unchanged;
+
+    QString normalized;
+    analyzeAndNormalize(decodedText, &normalized);
+    m_largeFileMode = originalBytes.size() > LargeFileThresholdBytes
+                      || normalized.size() > LargeFileThresholdBytes;
+    m_buffer.setText(normalized);
+    m_undo.clear();
+    m_undoIndex = 0;
+    m_savedIndex = 0;
+    m_watching = !m_path.isEmpty();
+
+    rearmWatch();
+    emit metadataChanged();
+    emit externalStateChanged();
+    emit contentChanged();
+    emit documentReset();
+    emit undoStateChanged();
+    emit modifiedChanged();
+}
+
+TextDocument::OpenOutcome TextDocument::openFile(const QString &path,
+                                                 std::optional<TextCodec::Encoding> forcedEncoding)
+{
+    OpenOutcome outcome;
+    const FileIO::ReadResult read = FileIO::readFile(path);
+    if (read.status == FileIO::ReadStatus::NotFound) {
+        outcome.status = OpenStatus::NotFound;
+        outcome.error = read.error;
+        return outcome;
+    }
+    if (read.status != FileIO::ReadStatus::Ok) {
+        outcome.status = OpenStatus::IoError;
+        outcome.error = read.error;
+        return outcome;
+    }
+
+    TextCodec::DecodeResult decoded;
+    if (forcedEncoding) {
+        decoded = TextCodec::decode(read.bytes, *forcedEncoding);
+        if (!decoded.ok) {
+            outcome.status = decoded.binary ? OpenStatus::Binary : OpenStatus::DecodeError;
+            outcome.error = decoded.error;
+            return outcome;
+        }
+        if (decoded.text.contains(QChar(0))) {
+            outcome.status = OpenStatus::Binary;
+            outcome.error = QStringLiteral("File contains NUL characters and looks binary.");
+            return outcome;
+        }
+    } else {
+        decoded = TextCodec::detect(read.bytes);
+        if (decoded.binary) {
+            outcome.status = OpenStatus::Binary;
+            outcome.error = decoded.error;
+            return outcome;
+        }
+        if (decoded.ambiguous) {
+            outcome.status = OpenStatus::EncodingChoiceRequired;
+            outcome.suggested = decoded.suggested;
+            outcome.error = decoded.error;
+            return outcome;
+        }
+        if (!decoded.ok) {
+            outcome.status = OpenStatus::DecodeError;
+            outcome.error = decoded.error;
+            return outcome;
+        }
+    }
+
+    resetFromDecoded(read.bytes, read.identity, decoded.text, decoded.encoding, decoded.bom);
+    outcome.status = OpenStatus::Ok;
+    return outcome;
+}
+
+bool TextDocument::loadSynthetic(const QString &text)
+{
+    FileIO::FileIdentity identity;
+    const QByteArray noOriginalBytes;
+    m_path.clear();
+    m_watching = false;
+    const QStringList armed = m_watcher.files() + m_watcher.directories();
+    if (!armed.isEmpty())
+        m_watcher.removePaths(armed);
+    resetFromDecoded(noOriginalBytes, identity, text, TextCodec::Encoding::Utf8, false);
+    return true;
+}
+
+void TextDocument::applyPieceEdit(qint64 pos, qint64 removeLength, const QString &insertText)
+{
+    m_buffer.replace(pos, removeLength, insertText);
+}
+
+void TextDocument::notifyAfterBufferChange()
+{
+    emit contentChanged();
+    emit undoStateChanged();
+    emit modifiedChanged();
+}
+
+void TextDocument::edit(qint64 pos, qint64 removeLength, const QString &insertText)
+{
+    if (pos < 0)
+        pos = 0;
+    if (pos > m_buffer.length())
+        pos = m_buffer.length();
+    if (removeLength < 0)
+        removeLength = 0;
+    if (removeLength > m_buffer.length() - pos)
+        removeLength = m_buffer.length() - pos;
+
+    const QString normalizedInsert = normalizeNewlines(insertText);
+    if (removeLength == 0 && normalizedInsert.isEmpty())
+        return;
+
+    const QString removed = m_buffer.slice(pos, removeLength);
+    applyPieceEdit(pos, removeLength, normalizedInsert);
+
+    if (m_undoIndex < m_undo.size()) {
+        if (m_savedIndex > m_undoIndex)
+            m_savedIndex = -1;
+        m_undo.resize(m_undoIndex);
+    }
+    m_undo.append(Change{pos, removed, normalizedInsert});
+    ++m_undoIndex;
+
+    if (m_undo.size() > MaxUndoEntries) {
+        const int drop = m_undo.size() - MaxUndoEntries;
+        m_undo.remove(0, drop);
+        m_undoIndex -= drop;
+        if (m_savedIndex >= 0) {
+            m_savedIndex -= drop;
+            if (m_savedIndex < 0)
+                m_savedIndex = -1;
+        }
+    }
+
+    notifyAfterBufferChange();
+}
+
+bool TextDocument::undo()
+{
+    if (!canUndo())
+        return false;
+    const Change &change = m_undo.at(--m_undoIndex);
+    applyPieceEdit(change.pos, change.inserted.size(), change.removed);
+    notifyAfterBufferChange();
+    return true;
+}
+
+bool TextDocument::redo()
+{
+    if (!canRedo())
+        return false;
+    const Change &change = m_undo.at(m_undoIndex++);
+    applyPieceEdit(change.pos, change.removed.size(), change.inserted);
+    notifyAfterBufferChange();
+    return true;
+}
+
+TextDocument::SaveOutcome TextDocument::serializeBytes(QByteArray *out, bool allowNormalizeMixed) const
+{
+    SaveOutcome outcome;
+    if (!out) {
+        outcome.status = SaveStatus::Error;
+        outcome.error = QStringLiteral("No output buffer.");
+        return outcome;
+    }
+
+    if (!isModified()) {
+        *out = m_originalBytes;
+        outcome.status = SaveStatus::Ok;
+        return outcome;
+    }
+
+    if (m_mixedLineEndings && !allowNormalizeMixed) {
+        outcome.status = SaveStatus::MixedLineEndings;
+        outcome.error = QStringLiteral("File has mixed line endings; explicit normalization is required.");
+        return outcome;
+    }
+
+    QString text = m_buffer.toText();
+    if (m_lineEnding == LineEnding::CrLf || m_lineEnding == LineEnding::Cr) {
+        const QString replacement = m_lineEnding == LineEnding::CrLf ? QStringLiteral("\r\n")
+                                                                     : QStringLiteral("\r");
+        text.replace(QLatin1Char('\n'), replacement);
+    }
+
+    bool encoded = false;
+    QString encodeError;
+    const QByteArray bytes = TextCodec::encode(text, m_encoding, m_bom, &encoded, &encodeError);
+    if (!encoded) {
+        outcome.status = SaveStatus::Error;
+        outcome.error = encodeError;
+        return outcome;
+    }
+
+    *out = bytes;
+    outcome.status = SaveStatus::Ok;
+    return outcome;
+}
+
+TextDocument::SaveOutcome TextDocument::save(const FileIO::SaveOptions &options,
+                                             bool allowNormalizeMixed)
+{
+    SaveOutcome outcome;
+    if (m_path.isEmpty() || !m_identity.exists) {
+        if (m_path.isEmpty()) {
+            outcome.status = SaveStatus::Error;
+            outcome.error = QStringLiteral("Document has no file path.");
+            return outcome;
+        }
+    }
+
+    QByteArray bytes;
+    const SaveOutcome serialized = serializeBytes(&bytes, allowNormalizeMixed);
+    if (serialized.status != SaveStatus::Ok)
+        return serialized;
+
+    if (!isModified()) {
+        const FileIO::ExternalState state = FileIO::checkExternal(m_identity);
+        setExternalState(state);
+        if (state != FileIO::ExternalState::Unchanged && !options.forceOverwrite) {
+            outcome.status = SaveStatus::Conflict;
+            outcome.error = state == FileIO::ExternalState::Deleted
+                                ? QStringLiteral("File was deleted outside Mnemora.")
+                                : QStringLiteral("File changed outside Mnemora.");
+            return outcome;
+        }
+        if (state == FileIO::ExternalState::Unchanged) {
+            outcome.status = SaveStatus::Ok;
+            return outcome;
+        }
+    }
+
+    const FileIO::SaveResult saved = FileIO::saveFile(m_path, m_identity, bytes, options);
+    switch (saved.status) {
+    case FileIO::SaveStatus::Ok:
+        m_identity = saved.identity;
+        m_originalBytes = bytes;
+        m_mixedLineEndings = false;
+        m_savedIndex = m_undoIndex;
+        setExternalState(FileIO::ExternalState::Unchanged);
+        rearmWatch();
+        emit metadataChanged();
+        emit modifiedChanged();
+        emit undoStateChanged();
+        outcome.status = SaveStatus::Ok;
+        return outcome;
+    case FileIO::SaveStatus::Conflict:
+        refreshExternalState();
+        outcome.status = SaveStatus::Conflict;
+        outcome.error = saved.error;
+        return outcome;
+    case FileIO::SaveStatus::NeedsInPlace:
+        outcome.status = SaveStatus::NeedsInPlace;
+        outcome.error = saved.error;
+        return outcome;
+    case FileIO::SaveStatus::IoError:
+        outcome.status = SaveStatus::Error;
+        outcome.error = saved.error;
+        return outcome;
+    }
+    outcome.status = SaveStatus::Error;
+    outcome.error = QStringLiteral("Unknown save error.");
+    return outcome;
+}
+
+bool TextDocument::reloadFromDisk()
+{
+    if (m_path.isEmpty())
+        return false;
+
+    const FileIO::ReadResult read = FileIO::readFile(m_path);
+    if (read.status != FileIO::ReadStatus::Ok) {
+        if (read.status == FileIO::ReadStatus::NotFound)
+            setExternalState(FileIO::ExternalState::Deleted);
+        return false;
+    }
+
+    TextCodec::DecodeResult decoded = TextCodec::decode(read.bytes, m_encoding);
+    if (!decoded.ok) {
+        decoded = TextCodec::detect(read.bytes);
+        if (decoded.ambiguous) {
+            const TextCodec::DecodeResult forced = TextCodec::decode(read.bytes, m_encoding);
+            if (forced.ok)
+                decoded = forced;
+        }
+    }
+    if (!decoded.ok || decoded.binary)
+        return false;
+
+    resetFromDecoded(read.bytes, read.identity, decoded.text, decoded.encoding, decoded.bom);
+    return true;
+}
+
+void TextDocument::setExternalState(FileIO::ExternalState state)
+{
+    if (m_externalState == state)
+        return;
+    m_externalState = state;
+    emit externalStateChanged();
+}
+
+void TextDocument::refreshExternalState()
+{
+    if (m_path.isEmpty() || !m_watching)
+        return;
+    setExternalState(FileIO::checkExternal(m_identity));
+}
+
+void TextDocument::rearmWatch()
+{
+    QStringList wanted;
+    const auto addExisting = [&wanted](const QString &path) {
+        if (path.isEmpty())
+            return;
+        const QFileInfo info(path);
+        if (info.exists())
+            wanted.append(QDir::cleanPath(info.absoluteFilePath()));
+    };
+
+    if (m_watching) {
+        const QFileInfo info(m_path);
+        addExisting(m_path);
+        addExisting(info.absolutePath());
+        const QString canonical = info.canonicalFilePath();
+        if (!canonical.isEmpty()) {
+            addExisting(canonical);
+            addExisting(QFileInfo(canonical).absolutePath());
+        }
+        const QString ancestor = nearestExistingAncestor(m_path);
+        if (!ancestor.isEmpty()) {
+            addExisting(ancestor);
+            addExisting(QFileInfo(ancestor).absolutePath());
+        }
+        const QString parentAncestor = nearestExistingAncestor(info.absolutePath());
+        if (!parentAncestor.isEmpty()) {
+            addExisting(parentAncestor);
+            addExisting(QFileInfo(parentAncestor).absolutePath());
+        }
+    }
+
+    wanted.removeDuplicates();
+    wanted.removeAll(QStringLiteral("/"));
+
+    const QStringList armed = m_watcher.files() + m_watcher.directories();
+    QStringList toRemove;
+    for (const QString &path : armed) {
+        if (!wanted.contains(path))
+            toRemove.append(path);
+    }
+    if (!toRemove.isEmpty())
+        m_watcher.removePaths(toRemove);
+
+    const QStringList stillArmed = m_watcher.files() + m_watcher.directories();
+    for (const QString &path : wanted) {
+        if (!stillArmed.contains(path) && QFileInfo::exists(path))
+            m_watcher.addPath(path);
+    }
+}

@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "name": "mnemora-default",
+  "mode": "dark",
+  "palette": {
+    "background": "#16161A",
+    "surface": "#1D1D24",
+    "surface_alt": "#232329",
+    "border": "#30303A",
+    "foreground": "#C8C8D0",
+    "bright_foreground": "#ECECF1",
+    "muted": "#8E8E9A",
+    "accent": "#FFD60A",
+    "selection": "#343441",
+    "selection_foreground": "#F5F5F8",
+    "red": "#F7768E",
+    "yellow": "#E0AF68",
+    "orange": "#FF9E64",
+    "green": "#9ECE6A",
+    "cyan": "#7DCFFF",
+    "blue": "#7AA2F7",
+    "magenta": "#BB9AF7"
+  },
+  "syntax": {
+    "keyword": "#BB9AF7",
+    "string": "#9ECE6A",
+    "comment": "#7A7A88",
+    "number": "#FF9E64",
+    "function": "#7AA2F7",
+    "type": "#7DCFFF",
+    "operator": "#C8C8D0",
+    "heading": "#FFD60A",
+    "link": "#7AA2F7",
+    "code": "#9ECE6A",
+    "quote": "#7DCFFF",
+    "tag": "#F7768E",
+    "markup": "#8E8E9A",
+    "invalid": "#F7768E"
+  },
+  "git": {
+    "added": "#9ECE6A",
+    "modified": "#E0AF68",
+    "deleted": "#F7768E",
+    "conflict": "#BB9AF7",
+    "untracked": "#7DCFFF"
+  }
+}
