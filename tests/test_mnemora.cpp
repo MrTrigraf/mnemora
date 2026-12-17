@@ -12,6 +12,9 @@
 #include "textdocument.h"
 #include "theme.h"
 #include "translator.h"
+#include "vaultcontroller.h"
+#include "vaulttreemodel.h"
+#include "vaultutils.h"
 
 #include <QDir>
 #include <QElapsedTimer>
@@ -169,6 +172,12 @@ private slots:
     void searchControllerAsyncScanAndCancel();
     void appControllerDocumentFacts();
     void editorItemRevealSelectionAndCharacters();
+    void settingsGeometryPersist();
+    void vaultTreeFilteringAndExpanding();
+    void vaultOperationsAndConflicts();
+    void vaultImportAndFolderChoices();
+    void vaultRenameMoveUpdatesOpenDocument();
+    void vaultWatcherAndDeleteBehavior();
 };
 
 void TestMnemora::defaultThemeLoads()
@@ -1687,6 +1696,338 @@ void TestMnemora::editorItemRevealSelectionAndCharacters()
     SearchController search(&document);
     editor.setSearch(&search);
     QCOMPARE(editor.search(), &search);
+}
+
+void TestMnemora::settingsGeometryPersist()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("config/settings.json"));
+
+    Settings settings(path);
+    QCOMPARE(settings.windowWidth(), 0);
+    QCOMPARE(settings.windowHeight(), 0);
+    QCOMPARE(settings.sidebarWidth(), 0);
+
+    settings.saveWindowGeometry(120, 80, 1024, 700);
+    settings.saveSidebarWidth(310);
+    QCOMPARE(settings.windowX(), 120);
+    QCOMPARE(settings.windowY(), 80);
+    QCOMPARE(settings.windowWidth(), 1024);
+    QCOMPARE(settings.windowHeight(), 700);
+    QCOMPARE(settings.sidebarWidth(), 310);
+
+    Settings reloaded(path);
+    QCOMPARE(reloaded.windowX(), 120);
+    QCOMPARE(reloaded.windowY(), 80);
+    QCOMPARE(reloaded.windowWidth(), 1024);
+    QCOMPARE(reloaded.windowHeight(), 700);
+    QCOMPARE(reloaded.sidebarWidth(), 310);
+
+    reloaded.saveSidebarWidth(10);
+    QCOMPARE(reloaded.sidebarWidth(), 240);
+    reloaded.saveSidebarWidth(2000);
+    QCOMPARE(reloaded.sidebarWidth(), 800);
+}
+
+void TestMnemora::vaultTreeFilteringAndExpanding()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/sub")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/.git")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/.obsidian")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/.mnemora")));
+    QVERIFY(writeBytes(root + QStringLiteral("/b.md"), QByteArray("b\n")));
+    QVERIFY(writeBytes(root + QStringLiteral("/a.cpp"), QByteArray("int a;\n")));
+    QVERIFY(writeBytes(root + QStringLiteral("/pic.png"), QByteArray("png")));
+    QVERIFY(writeBytes(root + QStringLiteral("/.hidden"), QByteArray("h\n")));
+    QVERIFY(writeBytes(root + QStringLiteral("/sub/z.txt"), QByteArray("z\n")));
+    QVERIFY(writeBytes(root + QStringLiteral("/.git/config"), QByteArray("git")));
+    QVERIFY(writeBytes(dir.filePath(QStringLiteral("outside.txt")), QByteArray("out\n")));
+    QVERIFY(QFile::link(dir.filePath(QStringLiteral("outside.txt")),
+                        root + QStringLiteral("/link-out.txt")));
+    QVERIFY(QFile::link(root + QStringLiteral("/a.cpp"), root + QStringLiteral("/link-in.txt")));
+
+    VaultController vault;
+    QVERIFY(vault.open(root));
+    QCOMPARE(vault.rootName(), QStringLiteral("vault"));
+    VaultTreeModel *model = vault.tree();
+
+    QCOMPARE(model->rowCount(), 4);
+    QCOMPARE(model->index(0).data(VaultTreeModel::NameRole).toString(), QStringLiteral("sub"));
+    QVERIFY(model->index(0).data(VaultTreeModel::IsDirRole).toBool());
+    QCOMPARE(model->index(1).data(VaultTreeModel::NameRole).toString(), QStringLiteral("a.cpp"));
+    QCOMPARE(model->index(2).data(VaultTreeModel::NameRole).toString(), QStringLiteral("b.md"));
+    QCOMPARE(model->index(3).data(VaultTreeModel::NameRole).toString(), QStringLiteral("link-in.txt"));
+    QVERIFY(model->index(3).data(VaultTreeModel::SymlinkRole).toBool());
+    QCOMPARE(model->index(0).data(VaultTreeModel::DepthRole).toInt(), 0);
+
+    vault.toggleDir(QStringLiteral("sub"));
+    QCOMPARE(model->rowCount(), 5);
+    QCOMPARE(model->index(1).data(VaultTreeModel::NameRole).toString(), QStringLiteral("z.txt"));
+    QCOMPARE(model->index(1).data(VaultTreeModel::DepthRole).toInt(), 1);
+    QVERIFY(model->index(0).data(VaultTreeModel::ExpandedRole).toBool());
+
+    vault.toggleHidden();
+    QVERIFY(vault.showHidden());
+    bool foundHidden = false;
+    for (int row = 0; row < model->rowCount(); ++row) {
+        const QString name = model->index(row).data(VaultTreeModel::NameRole).toString();
+        if (name == QStringLiteral(".hidden"))
+            foundHidden = true;
+        QVERIFY(name != QStringLiteral(".git"));
+        QVERIFY(name != QStringLiteral(".obsidian"));
+        QVERIFY(name != QStringLiteral(".mnemora"));
+        QVERIFY(name != QStringLiteral("pic.png"));
+        QVERIFY(name != QStringLiteral("link-out.txt"));
+    }
+    QVERIFY(foundHidden);
+
+    vault.toggleDir(QStringLiteral("sub"));
+    QCOMPARE(model->rowCount(), 5);
+    QVERIFY(!model->index(0).data(VaultTreeModel::ExpandedRole).toBool());
+}
+
+void TestMnemora::vaultOperationsAndConflicts()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/docs/inner")));
+    QVERIFY(writeBytes(root + QStringLiteral("/note.md"), QByteArray("note\n")));
+
+    VaultController vault;
+    QVERIFY(vault.open(root));
+    QSignalSpy errorSpy(&vault, &VaultController::errorOccurred);
+
+    QCOMPARE(vault.createFile(QString(), QStringLiteral("new.txt")), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/new.txt")));
+    QCOMPARE(vault.selectedRelPath(), QStringLiteral("new.txt"));
+    QCOMPARE(vault.createFolder(QString(), QStringLiteral("extra")), 0);
+    QVERIFY(QDir(root + QStringLiteral("/extra")).exists());
+    QCOMPARE(vault.createFile(QStringLiteral("extra"), QStringLiteral("empty.txt")), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/extra/empty.txt")));
+
+    QCOMPARE(vault.createFile(QString(), QStringLiteral("new.txt")), 2);
+    QVERIFY(errorSpy.count() > 0);
+    QCOMPARE(vault.createFile(QString(), QStringLiteral("bad/name")), 2);
+    QCOMPARE(vault.createFile(QString(), QStringLiteral("..")), 2);
+    QCOMPARE(vault.createFile(QString(), QStringLiteral("  ")), 2);
+
+    QCOMPARE(vault.renameItem(QStringLiteral("new.txt"), QStringLiteral("renamed.txt")), 0);
+    QVERIFY(!QFileInfo::exists(root + QStringLiteral("/new.txt")));
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/renamed.txt")));
+    QCOMPARE(vault.renameItem(QStringLiteral("note.md"), QStringLiteral("renamed.txt")), 2);
+
+    QCOMPARE(vault.duplicateItem(QStringLiteral("renamed.txt")), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/renamed copy.txt")));
+    QCOMPARE(vault.duplicateItem(QStringLiteral("renamed.txt")), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/renamed copy 2.txt")));
+
+    vault.copyItem(QStringLiteral("renamed.txt"));
+    QVERIFY(vault.hasClipboard());
+    QVERIFY(!vault.clipboardIsCut());
+    QCOMPARE(vault.pasteInto(QStringLiteral("docs")), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/docs/renamed.txt")));
+
+    QCOMPARE(vault.pasteInto(QStringLiteral("docs")), 1);
+    QVERIFY(vault.conflictActive());
+    QCOMPARE(vault.conflictName(), QStringLiteral("renamed.txt"));
+    QCOMPARE(vault.conflictSuggestedName(), QStringLiteral("renamed (2).txt"));
+    QCOMPARE(vault.resolveConflict(2, QStringLiteral("custom.txt")), 0);
+    QVERIFY(!vault.conflictActive());
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/docs/custom.txt")));
+
+    vault.cutItem(QStringLiteral("renamed.txt"));
+    QVERIFY(vault.clipboardIsCut());
+    QCOMPARE(vault.pasteInto(QStringLiteral("docs")), 1);
+    QVERIFY(vault.conflictActive());
+    QCOMPARE(vault.resolveConflict(1), 0);
+    QVERIFY(!QFileInfo::exists(root + QStringLiteral("/renamed.txt")));
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/docs/renamed.txt")));
+    QVERIFY(!vault.hasClipboard());
+
+    QCOMPARE(vault.moveItem(QStringLiteral("docs"), QStringLiteral("docs/inner")), 2);
+    QCOMPARE(vault.moveItem(QStringLiteral("docs"), QStringLiteral("docs")), 2);
+    QCOMPARE(vault.moveItem(QStringLiteral("renamed copy.txt"), QStringLiteral("docs")), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/docs/renamed copy.txt")));
+    QCOMPARE(vault.moveItem(QStringLiteral("renamed copy 2.txt"), QString()), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/renamed copy 2.txt")));
+
+    QCOMPARE(vault.createFolder(QString(), QStringLiteral("extra")), 2);
+}
+
+void TestMnemora::vaultImportAndFolderChoices()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/docs/inner")));
+    QVERIFY(writeBytes(root + QStringLiteral("/existing.md"), QByteArray("old\n")));
+
+    const QString outside = dir.filePath(QStringLiteral("outside"));
+    QVERIFY(QDir().mkpath(outside + QStringLiteral("/folder/sub")));
+    QVERIFY(writeBytes(outside + QStringLiteral("/src.md"), QByteArray("new-src\n")));
+    QVERIFY(writeBytes(outside + QStringLiteral("/existing.md"), QByteArray("new-existing\n")));
+    QVERIFY(writeBytes(outside + QStringLiteral("/folder/child.txt"), QByteArray("child\n")));
+    QVERIFY(writeBytes(outside + QStringLiteral("/folder/sub/deep.txt"), QByteArray("deep\n")));
+
+    VaultController vault;
+    QVERIFY(vault.open(root));
+
+    QVariantList urls;
+    urls << QUrl::fromLocalFile(outside + QStringLiteral("/src.md"))
+         << QUrl::fromLocalFile(outside + QStringLiteral("/existing.md"))
+         << QUrl::fromLocalFile(outside + QStringLiteral("/folder"));
+    QCOMPARE(vault.importUrls(urls, QString()), 1);
+    QVERIFY(vault.conflictActive());
+    QCOMPARE(vault.conflictName(), QStringLiteral("existing.md"));
+
+    QCOMPARE(vault.resolveConflict(2, QStringLiteral("existing-copy.md")), 0);
+    QVERIFY(!vault.conflictActive());
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/src.md")));
+    QCOMPARE(readBytes(root + QStringLiteral("/existing.md")), QByteArray("old\n"));
+    QCOMPARE(readBytes(root + QStringLiteral("/existing-copy.md")), QByteArray("new-existing\n"));
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/folder/child.txt")));
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/folder/sub/deep.txt")));
+
+    QVariantList sameFolder;
+    sameFolder << QUrl::fromLocalFile(root + QStringLiteral("/src.md"));
+    QCOMPARE(vault.importUrls(sameFolder, QString()), 0);
+    QVERIFY(!QFileInfo::exists(root + QStringLiteral("/src (2).md")));
+
+    QVariantList inner;
+    inner << QUrl::fromLocalFile(outside + QStringLiteral("/src.md"));
+    QCOMPARE(vault.importUrls(inner, QStringLiteral("docs")), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/docs/src.md")));
+
+    const QVariantList choices = vault.folderChoices(QStringLiteral("docs"));
+    QStringList rels;
+    for (const QVariant &choice : choices)
+        rels << choice.toMap().value(QStringLiteral("relPath")).toString();
+    QVERIFY(rels.contains(QString()));
+    QVERIFY(rels.contains(QStringLiteral("folder")));
+    QVERIFY(rels.contains(QStringLiteral("folder/sub")));
+    QVERIFY(!rels.contains(QStringLiteral("docs")));
+    QVERIFY(!rels.contains(QStringLiteral("docs/inner")));
+}
+
+void TestMnemora::vaultRenameMoveUpdatesOpenDocument()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/sub")));
+    QVERIFY(writeBytes(root + QStringLiteral("/sub/note.md"), QByteArray("one\n")));
+    QVERIFY(writeBytes(root + QStringLiteral("/other.md"), QByteArray("two\n")));
+
+    Settings settings(dir.filePath(QStringLiteral("config/settings.json")));
+    AppController controller(&settings);
+    controller.selectFolder(root);
+    QVERIFY(controller.vaultOpen());
+    QVERIFY(!controller.editorOpen());
+    VaultController *vault = controller.vault();
+    QCOMPARE(controller.openVaultFile(QStringLiteral("sub/note.md")), 0);
+    QVERIFY(controller.editorOpen());
+    QCOMPARE(controller.selectedKind(), QStringLiteral("folder"));
+
+    const QString oldPath = QDir::cleanPath(controller.document()->filePath());
+    QCOMPARE(oldPath, QDir::cleanPath(root + QStringLiteral("/sub/note.md")));
+    vault->selectItem(QStringLiteral("sub/note.md"));
+    QCOMPARE(vault->renameItem(QStringLiteral("sub"), QStringLiteral("top")), 0);
+    const QString newPath = QDir::cleanPath(controller.document()->filePath());
+    QCOMPARE(newPath, QDir::cleanPath(root + QStringLiteral("/top/note.md")));
+    QVERIFY(controller.editorOpen());
+
+    controller.document()->edit(controller.document()->length(), 0, QStringLiteral("saved\n"));
+    QCOMPARE(controller.saveDocument(), 0);
+    QCOMPARE(readBytes(root + QStringLiteral("/top/note.md")), QByteArray("one\nsaved\n"));
+
+    QCOMPARE(vault->createFolder(QString(), QStringLiteral("dest")), 0);
+    QCOMPARE(vault->moveItem(QStringLiteral("top/note.md"), QStringLiteral("dest")), 0);
+    QCOMPARE(QDir::cleanPath(controller.document()->filePath()),
+             QDir::cleanPath(root + QStringLiteral("/dest/note.md")));
+    QVERIFY(controller.editorOpen());
+
+    controller.document()->edit(controller.document()->length(), 0, QStringLiteral("dirty\n"));
+    QCOMPARE(controller.openVaultFile(QStringLiteral("other.md")), 1);
+    QVERIFY(controller.pendingVaultOpen());
+    QCOMPARE(controller.discardPendingVaultFile(), 0);
+    QVERIFY(!controller.pendingVaultOpen());
+    QCOMPARE(QDir::cleanPath(controller.document()->filePath()),
+             QDir::cleanPath(root + QStringLiteral("/other.md")));
+    QCOMPARE(controller.document()->text(), QStringLiteral("two\n"));
+
+    controller.goHome();
+    QVERIFY(!controller.vaultOpen());
+    QVERIFY(!controller.vault()->isOpen());
+    QVERIFY(!controller.editorOpen());
+    QVERIFY(!controller.hasSelection());
+}
+
+void TestMnemora::vaultWatcherAndDeleteBehavior()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root));
+    QVERIFY(writeBytes(root + QStringLiteral("/file.md"), QByteArray("main\n")));
+
+    Settings settings(dir.filePath(QStringLiteral("config/settings.json")));
+    AppController controller(&settings);
+    controller.selectFolder(root);
+    VaultController *vault = controller.vault();
+
+    QVERIFY(writeBytes(root + QStringLiteral("/fresh.md"), QByteArray("fresh\n")));
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+        for (int row = 0; row < vault->tree()->rowCount(); ++row) {
+            if (vault->tree()->relPathAt(row) == QStringLiteral("fresh.md"))
+                return true;
+        }
+        return false;
+    }(), 4000);
+
+    QVERIFY(QFile::remove(root + QStringLiteral("/fresh.md")));
+    QTRY_VERIFY_WITH_TIMEOUT([&] {
+        for (int row = 0; row < vault->tree()->rowCount(); ++row) {
+            if (vault->tree()->relPathAt(row) == QStringLiteral("fresh.md"))
+                return false;
+        }
+        return true;
+    }(), 4000);
+
+    QCOMPARE(controller.openVaultFile(QStringLiteral("file.md")), 0);
+    controller.document()->edit(0, 0, QStringLiteral("x"));
+    QVERIFY(controller.editorModified());
+
+    qputenv("MNEMORA_TRASH_DISABLED", "1");
+    QCOMPARE(vault->removeItem(QStringLiteral("file.md")), 1);
+    QVERIFY(vault->pendingDeleteActive());
+    QCOMPARE(vault->pendingDeleteName(), QStringLiteral("file.md"));
+    QCOMPARE(vault->confirmPermanentDelete(), 0);
+    QVERIFY(!QFileInfo::exists(root + QStringLiteral("/file.md")));
+    QVERIFY(controller.editorOpen());
+    QVERIFY(controller.editorModified());
+    QCOMPARE(controller.externalState(), 2);
+
+    controller.closeVaultFile();
+    QVERIFY(!controller.editorOpen());
+
+    QVERIFY(writeBytes(root + QStringLiteral("/other.md"), QByteArray("other\n")));
+    vault->refresh();
+    QCOMPARE(controller.openVaultFile(QStringLiteral("other.md")), 0);
+    QVERIFY(controller.editorOpen());
+    QCOMPARE(vault->removeItem(QStringLiteral("other.md")), 1);
+    vault->cancelDelete();
+    QVERIFY(!vault->pendingDeleteActive());
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/other.md")));
+    QCOMPARE(vault->removeItem(QStringLiteral("other.md")), 1);
+    QCOMPARE(vault->confirmPermanentDelete(), 0);
+    QVERIFY(!QFileInfo::exists(root + QStringLiteral("/other.md")));
+    QVERIFY(!controller.editorOpen());
+    qunsetenv("MNEMORA_TRASH_DISABLED");
 }
 
 QTEST_MAIN(TestMnemora)

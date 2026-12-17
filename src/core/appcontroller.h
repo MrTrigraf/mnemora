@@ -2,6 +2,7 @@
 
 #include "searchcontroller.h"
 #include "textdocument.h"
+#include "vaultcontroller.h"
 
 #include <QObject>
 #include <QString>
@@ -20,6 +21,9 @@ class AppController : public QObject {
     Q_PROPERTY(QString errorKey READ errorKey NOTIFY errorKeyChanged)
     Q_PROPERTY(QString errorDetail READ errorDetail NOTIFY errorKeyChanged)
     Q_PROPERTY(TextDocument *document READ document NOTIFY documentChanged)
+    Q_PROPERTY(VaultController *vault READ vault CONSTANT)
+    Q_PROPERTY(bool vaultOpen READ vaultOpen NOTIFY selectionChanged)
+    Q_PROPERTY(bool pendingVaultOpen READ pendingVaultOpen NOTIFY pendingVaultOpenChanged)
     Q_PROPERTY(bool editorOpen READ editorOpen NOTIFY editorChanged)
     Q_PROPERTY(bool editorModified READ editorModified NOTIFY editorStateChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY editorStateChanged)
@@ -53,7 +57,14 @@ public:
     QString errorDetail() const { return m_errorDetail; }
 
     TextDocument *document() const { return m_document; }
-    bool editorOpen() const { return m_selectedKind == QStringLiteral("file") && m_document; }
+    VaultController *vault() const { return m_vault; }
+    bool vaultOpen() const { return m_selectedKind == QStringLiteral("folder") && m_vault && m_vault->isOpen(); }
+    bool pendingVaultOpen() const { return !m_pendingOpenPath.isEmpty(); }
+    bool editorOpen() const
+    {
+        return m_document && !m_document->filePath().isEmpty()
+               && (m_selectedKind == QStringLiteral("file") || m_selectedKind == QStringLiteral("folder"));
+    }
     bool editorModified() const { return m_document && m_document->isModified(); }
     bool canUndo() const { return m_document && m_document->canUndo(); }
     bool canRedo() const { return m_document && m_document->canRedo(); }
@@ -75,6 +86,12 @@ public:
     Q_INVOKABLE void removeRecentFolder(const QString &path);
     Q_INVOKABLE void goHome();
 
+    Q_INVOKABLE int openVaultFile(const QString &relPath);
+    Q_INVOKABLE int openPendingVaultFile();
+    Q_INVOKABLE int discardPendingVaultFile();
+    Q_INVOKABLE void cancelPendingVaultOpen();
+    Q_INVOKABLE void closeVaultFile();
+
     Q_INVOKABLE void confirmEncoding(const QString &encodingId);
     Q_INVOKABLE void cancelEncodingChoice();
     Q_INVOKABLE int saveDocument(int flags = 0);
@@ -92,20 +109,25 @@ signals:
     void editorStateChanged();
     void documentFactsChanged();
     void encodingChoiceChanged();
+    void pendingVaultOpenChanged();
 
 private:
     static QString localPath(const QString &pathOrUrl);
     void setError(const QString &key, const QString &detail = QString());
     void clearErrorInternal();
     void setSelection(const QString &kind, const QString &path);
-    void openFileWithEncoding(const QString &path,
-                              std::optional<TextCodec::Encoding> forcedEncoding);
+    int openFileWithEncoding(const QString &path,
+                             std::optional<TextCodec::Encoding> forcedEncoding,
+                             bool vaultMode);
+    int openInVault(const QString &absPath);
+    void closeDocumentInternal();
     void buildEncodingChoices();
     void refreshDocumentFacts();
 
     Settings *m_settings = nullptr;
     TextDocument *m_document = nullptr;
     SearchController *m_search = nullptr;
+    VaultController *m_vault = nullptr;
     QString m_selectedKind;
     QString m_selectedPath;
     QString m_errorKey;
@@ -114,6 +136,7 @@ private:
     bool m_highlightingEnabled = false;
     qint64 m_fileSizeBytes = 0;
 
+    QString m_pendingOpenPath;
     QString m_pendingEncodingPath;
     TextCodec::Encoding m_suggestedEncoding = TextCodec::Encoding::Utf8;
     QVariantList m_encodingChoices;

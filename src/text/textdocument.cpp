@@ -499,6 +499,23 @@ bool TextDocument::reloadFromDisk()
     return true;
 }
 
+void TextDocument::retargetFile(const QString &newPath)
+{
+    if (m_path.isEmpty() || newPath.isEmpty())
+        return;
+
+    const QFileInfo info(newPath);
+    m_path = info.absoluteFilePath();
+    m_identity.requestedPath = m_path;
+    const QString canonical = info.canonicalFilePath();
+    if (!canonical.isEmpty())
+        m_identity.resolvedPath = canonical;
+    m_watching = true;
+    rearmWatch();
+    refreshExternalState();
+    emit documentReset();
+}
+
 void TextDocument::setExternalState(FileIO::ExternalState state)
 {
     if (m_externalState == state)

@@ -11,7 +11,7 @@ OBJECTS_DIR = $$OUT_PWD/obj
 MOC_DIR = $$OUT_PWD/moc
 RCC_DIR = $$OUT_PWD/rcc
 
-INCLUDEPATH += $$PWD $$PWD/../text $$PWD/../editor $$PWD/../syntax
+INCLUDEPATH += $$PWD $$PWD/../text $$PWD/../editor $$PWD/../syntax $$PWD/../vault
 
 HEADERS += \
     appcontroller.h \
@@ -29,7 +29,10 @@ HEADERS += \
     ../editor/searchcontroller.h \
     ../syntax/highlighter.h \
     ../syntax/language.h \
-    ../syntax/lexer.h
+    ../syntax/lexer.h \
+    ../vault/vaultcontroller.h \
+    ../vault/vaulttreemodel.h \
+    ../vault/vaultutils.h
 
 SOURCES += \
     appcontroller.cpp \
@@ -51,4 +54,7 @@ SOURCES += \
     ../syntax/lexers_data.cpp \
     ../syntax/lexers_markup.cpp \
     ../syntax/lexers_script.cpp \
-    ../syntax/lexers_sql.cpp
+    ../syntax/lexers_sql.cpp \
+    ../vault/vaultcontroller.cpp \
+    ../vault/vaulttreemodel.cpp \
+    ../vault/vaultutils.cpp

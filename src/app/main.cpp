@@ -5,6 +5,7 @@
 #include "textdocument.h"
 #include "theme.h"
 #include "translator.h"
+#include "vaultcontroller.h"
 
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -103,6 +104,12 @@ int main(int argc, char **argv)
     qmlRegisterUncreatableType<SearchController>(
         "Mnemora", 1, 0, "SearchController",
         QStringLiteral("SearchController is owned by AppController"));
+    qmlRegisterUncreatableType<VaultTreeModel>(
+        "Mnemora", 1, 0, "VaultTreeModel",
+        QStringLiteral("VaultTreeModel is owned by VaultController"));
+    qmlRegisterUncreatableType<VaultController>(
+        "Mnemora", 1, 0, "VaultController",
+        QStringLiteral("VaultController is owned by AppController"));
 
     Settings settings;
     Translator translator(QLocale::system().name());

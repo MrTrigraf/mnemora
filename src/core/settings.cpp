@@ -26,7 +26,8 @@ void Settings::load()
     if (!document.isObject())
         return;
 
-    const QJsonArray folders = document.object().value(QStringLiteral("recentFolders")).toArray();
+    const QJsonObject root = document.object();
+    const QJsonArray folders = root.value(QStringLiteral("recentFolders")).toArray();
     QStringList loaded;
     for (const QJsonValue &value : folders) {
         if (!value.isString())
@@ -39,6 +40,19 @@ void Settings::load()
             break;
     }
     m_recentFolders = loaded;
+
+    const QJsonObject geometry = root.value(QStringLiteral("window")).toObject();
+    if (geometry.value(QStringLiteral("width")).toInt() >= 400
+        && geometry.value(QStringLiteral("height")).toInt() >= 300) {
+        m_windowX = geometry.value(QStringLiteral("x")).toInt();
+        m_windowY = geometry.value(QStringLiteral("y")).toInt();
+        m_windowWidth = geometry.value(QStringLiteral("width")).toInt();
+        m_windowHeight = geometry.value(QStringLiteral("height")).toInt();
+    }
+
+    const int sidebar = root.value(QStringLiteral("sidebarWidth")).toInt();
+    if (sidebar >= 240 && sidebar <= 800)
+        m_sidebarWidth = sidebar;
 }
 
 bool Settings::save(QString *error) const
@@ -57,6 +71,16 @@ bool Settings::save(QString *error) const
     QJsonObject root;
     root.insert(QStringLiteral("version"), 1);
     root.insert(QStringLiteral("recentFolders"), folders);
+    if (m_windowWidth > 0 && m_windowHeight > 0) {
+        QJsonObject geometry;
+        geometry.insert(QStringLiteral("x"), m_windowX);
+        geometry.insert(QStringLiteral("y"), m_windowY);
+        geometry.insert(QStringLiteral("width"), m_windowWidth);
+        geometry.insert(QStringLiteral("height"), m_windowHeight);
+        root.insert(QStringLiteral("window"), geometry);
+    }
+    if (m_sidebarWidth > 0)
+        root.insert(QStringLiteral("sidebarWidth"), m_sidebarWidth);
 
     QSaveFile file(m_filePath);
     if (!file.open(QIODevice::WriteOnly)) {
@@ -117,4 +141,30 @@ void Settings::clearRecentFolders()
     m_recentFolders.clear();
     save();
     emit recentFoldersChanged();
+}
+
+void Settings::saveWindowGeometry(int x, int y, int width, int height)
+{
+    if (width < 400)
+        width = 400;
+    if (height < 300)
+        height = 300;
+    if (m_windowX == x && m_windowY == y && m_windowWidth == width && m_windowHeight == height)
+        return;
+    m_windowX = x;
+    m_windowY = y;
+    m_windowWidth = width;
+    m_windowHeight = height;
+    save();
+    emit geometryChanged();
+}
+
+void Settings::saveSidebarWidth(int width)
+{
+    width = qBound(240, width, 800);
+    if (m_sidebarWidth == width)
+        return;
+    m_sidebarWidth = width;
+    save();
+    emit sidebarWidthChanged();
 }

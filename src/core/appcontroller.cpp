@@ -2,13 +2,14 @@
 #include "language.h"
 #include "settings.h"
 
+#include <QDir>
 #include <QFileInfo>
 #include <QUrl>
 #include <QVariantMap>
 
 AppController::AppController(Settings *settings, QObject *parent)
     : QObject(parent), m_settings(settings), m_document(new TextDocument(this)),
-      m_search(new SearchController(m_document, this))
+      m_search(new SearchController(m_document, this)), m_vault(new VaultController(this))
 {
     if (m_settings) {
         connect(m_settings, &Settings::recentFoldersChanged,
@@ -29,7 +30,51 @@ AppController::AppController(Settings *settings, QObject *parent)
         refreshDocumentFacts();
         emit documentChanged();
         emit editorStateChanged();
+        emit editorChanged();
     });
+
+    connect(m_vault, &VaultController::errorOccurred, this,
+            [this](const QString &key, const QString &detail) { setError(key, detail); });
+    connect(m_vault, &VaultController::pathMoved, this,
+            [this](const QString &oldAbsPath, const QString &newAbsPath) {
+                if (!m_document || m_document->filePath().isEmpty())
+                    return;
+                const QString current = QDir::cleanPath(
+                    QFileInfo(m_document->filePath()).absoluteFilePath());
+                const QString oldPath = QDir::cleanPath(
+                    QFileInfo(oldAbsPath).absoluteFilePath());
+                const QString newPath = QDir::cleanPath(
+                    QFileInfo(newAbsPath).absoluteFilePath());
+                QString target;
+                if (current == oldPath) {
+                    target = newPath;
+                } else if (current.startsWith(oldPath + QLatin1Char('/'))) {
+                    target = newPath + current.mid(oldPath.size());
+                } else {
+                    return;
+                }
+                m_document->retargetFile(target);
+                if (m_selectedKind == QStringLiteral("file"))
+                    setSelection(QStringLiteral("file"), target);
+                refreshDocumentFacts();
+                emit editorStateChanged();
+            });
+    connect(m_vault, &VaultController::pathRemoved, this,
+            [this](const QString &absPath) {
+                if (!m_document || m_document->filePath().isEmpty())
+                    return;
+                const QString current = QDir::cleanPath(
+                    QFileInfo(m_document->filePath()).absoluteFilePath());
+                const QString removed = QDir::cleanPath(QFileInfo(absPath).absoluteFilePath());
+                if (current != removed && !current.startsWith(removed + QLatin1Char('/')))
+                    return;
+                if (!m_document->isModified()) {
+                    closeDocumentInternal();
+                } else {
+                    m_document->refreshExternalState();
+                    emit editorStateChanged();
+                }
+            });
 }
 
 void AppController::refreshDocumentFacts()
@@ -115,6 +160,65 @@ void AppController::setSelection(const QString &kind, const QString &path)
         emit editorChanged();
 }
 
+void AppController::closeDocumentInternal()
+{
+    if (!m_document || m_document->filePath().isEmpty())
+        return;
+    if (!m_pendingOpenPath.isEmpty()) {
+        m_pendingOpenPath.clear();
+        emit pendingVaultOpenChanged();
+    }
+    m_document->loadSynthetic(QString());
+}
+
+int AppController::openFileWithEncoding(const QString &path,
+                                        std::optional<TextCodec::Encoding> forcedEncoding,
+                                        bool vaultMode)
+{
+    const TextDocument::OpenOutcome outcome = m_document->openFile(path, forcedEncoding);
+    switch (outcome.status) {
+    case TextDocument::OpenStatus::Ok:
+        m_pendingEncodingPath.clear();
+        m_encodingChoices.clear();
+        emit encodingChoiceChanged();
+        clearErrorInternal();
+        if (vaultMode) {
+            if (m_selectedKind != QStringLiteral("folder"))
+                setSelection(QStringLiteral("folder"), m_vault->rootPath());
+        } else {
+            if (m_vault && m_vault->isOpen())
+                m_vault->close();
+            setSelection(QStringLiteral("file"), m_document->filePath());
+        }
+        emit editorStateChanged();
+        return 0;
+    case TextDocument::OpenStatus::EncodingChoiceRequired:
+        m_pendingEncodingPath = QFileInfo(path).absoluteFilePath();
+        m_suggestedEncoding = outcome.suggested;
+        buildEncodingChoices();
+        clearErrorInternal();
+        emit encodingChoiceChanged();
+        return 0;
+    case TextDocument::OpenStatus::Binary:
+        m_pendingEncodingPath.clear();
+        emit encodingChoiceChanged();
+        setError(QStringLiteral("error.binary_file"), outcome.error);
+        return 2;
+    case TextDocument::OpenStatus::DecodeError:
+        m_pendingEncodingPath.clear();
+        emit encodingChoiceChanged();
+        setError(QStringLiteral("error.decode_failed"), outcome.error);
+        return 2;
+    case TextDocument::OpenStatus::NotFound:
+        setError(QStringLiteral("error.file_not_found"), outcome.error);
+        return 2;
+    case TextDocument::OpenStatus::IoError:
+        setError(QStringLiteral("error.open_failed"), outcome.error);
+        return 2;
+    }
+    return 2;
+}
+
 void AppController::selectFile(const QString &pathOrUrl)
 {
     const QString path = localPath(pathOrUrl);
@@ -123,7 +227,75 @@ void AppController::selectFile(const QString &pathOrUrl)
         setError(QStringLiteral("error.file_not_found"));
         return;
     }
-    openFileWithEncoding(info.absoluteFilePath(), std::nullopt);
+    openFileWithEncoding(info.absoluteFilePath(), std::nullopt, false);
+}
+
+int AppController::openInVault(const QString &absPath)
+{
+    if (!vaultOpen())
+        return 2;
+    return openFileWithEncoding(absPath, std::nullopt, true);
+}
+
+int AppController::openVaultFile(const QString &relPath)
+{
+    if (!vaultOpen() || !m_vault)
+        return 2;
+    const QString abs = m_vault->absolutePath(relPath);
+    if (abs.isEmpty()) {
+        setError(QStringLiteral("error.vault.outside_root"));
+        return 2;
+    }
+    const QFileInfo info(abs);
+    if (!info.exists() || !info.isFile()) {
+        setError(QStringLiteral("error.file_not_found"));
+        return 2;
+    }
+    const QString cleanAbs = QDir::cleanPath(info.absoluteFilePath());
+    if (editorOpen() && !m_document->filePath().isEmpty()
+        && QDir::cleanPath(QFileInfo(m_document->filePath()).absoluteFilePath()) == cleanAbs)
+        return 0;
+    if (editorOpen() && m_document->isModified()) {
+        m_pendingOpenPath = cleanAbs;
+        emit pendingVaultOpenChanged();
+        return 1;
+    }
+    return openInVault(cleanAbs);
+}
+
+int AppController::openPendingVaultFile()
+{
+    if (m_pendingOpenPath.isEmpty())
+        return 0;
+    const QString path = m_pendingOpenPath;
+    m_pendingOpenPath.clear();
+    emit pendingVaultOpenChanged();
+    return openInVault(path);
+}
+
+int AppController::discardPendingVaultFile()
+{
+    if (m_pendingOpenPath.isEmpty())
+        return 0;
+    const QString path = m_pendingOpenPath;
+    m_pendingOpenPath.clear();
+    emit pendingVaultOpenChanged();
+    return openInVault(path);
+}
+
+void AppController::cancelPendingVaultOpen()
+{
+    if (m_pendingOpenPath.isEmpty())
+        return;
+    m_pendingOpenPath.clear();
+    emit pendingVaultOpenChanged();
+}
+
+void AppController::closeVaultFile()
+{
+    if (!vaultOpen())
+        return;
+    closeDocumentInternal();
 }
 
 void AppController::buildEncodingChoices()
@@ -144,47 +316,6 @@ void AppController::buildEncodingChoices()
     }
 }
 
-void AppController::openFileWithEncoding(const QString &path,
-                                         std::optional<TextCodec::Encoding> forcedEncoding)
-{
-    const TextDocument::OpenOutcome outcome = m_document->openFile(path, forcedEncoding);
-    switch (outcome.status) {
-    case TextDocument::OpenStatus::Ok:
-        m_pendingEncodingPath.clear();
-        m_encodingChoices.clear();
-        emit encodingChoiceChanged();
-        clearErrorInternal();
-        setSelection(QStringLiteral("file"), m_document->filePath());
-        emit documentChanged();
-        emit editorStateChanged();
-        emit editorChanged();
-        return;
-    case TextDocument::OpenStatus::EncodingChoiceRequired:
-        m_pendingEncodingPath = QFileInfo(path).absoluteFilePath();
-        m_suggestedEncoding = outcome.suggested;
-        buildEncodingChoices();
-        clearErrorInternal();
-        emit encodingChoiceChanged();
-        return;
-    case TextDocument::OpenStatus::Binary:
-        m_pendingEncodingPath.clear();
-        emit encodingChoiceChanged();
-        setError(QStringLiteral("error.binary_file"), outcome.error);
-        return;
-    case TextDocument::OpenStatus::DecodeError:
-        m_pendingEncodingPath.clear();
-        emit encodingChoiceChanged();
-        setError(QStringLiteral("error.decode_failed"), outcome.error);
-        return;
-    case TextDocument::OpenStatus::NotFound:
-        setError(QStringLiteral("error.file_not_found"), outcome.error);
-        return;
-    case TextDocument::OpenStatus::IoError:
-        setError(QStringLiteral("error.open_failed"), outcome.error);
-        return;
-    }
-}
-
 void AppController::confirmEncoding(const QString &encodingId)
 {
     if (m_pendingEncodingPath.isEmpty())
@@ -196,7 +327,7 @@ void AppController::confirmEncoding(const QString &encodingId)
         return;
     }
     const QString path = m_pendingEncodingPath;
-    openFileWithEncoding(path, encoding);
+    openFileWithEncoding(path, encoding, vaultOpen());
 }
 
 void AppController::cancelEncodingChoice()
@@ -219,6 +350,11 @@ void AppController::selectFolder(const QString &pathOrUrl)
 
     const QString canonical = info.canonicalFilePath().isEmpty() ? info.absoluteFilePath()
                                                                  : info.canonicalFilePath();
+    closeDocumentInternal();
+    if (!m_vault->open(canonical)) {
+        setError(QStringLiteral("error.folder_not_found"));
+        return;
+    }
     if (m_settings)
         m_settings->addRecentFolder(canonical);
     clearErrorInternal();
@@ -240,6 +376,9 @@ void AppController::openRecentFolder(const QString &pathOrUrl)
 
 void AppController::selectClone()
 {
+    closeDocumentInternal();
+    if (m_vault && m_vault->isOpen())
+        m_vault->close();
     clearErrorInternal();
     setSelection(QStringLiteral("clone"), QString());
 }
@@ -252,6 +391,9 @@ void AppController::removeRecentFolder(const QString &path)
 
 void AppController::goHome()
 {
+    closeDocumentInternal();
+    if (m_vault && m_vault->isOpen())
+        m_vault->close();
     clearErrorInternal();
     setSelection(QString(), QString());
 }
@@ -278,6 +420,8 @@ int AppController::saveDocument(int flags)
         clearErrorInternal();
         refreshDocumentFacts();
         emit editorStateChanged();
+        if (m_vault && m_vault->isOpen())
+            m_vault->refresh();
         return 0;
     case TextDocument::SaveStatus::Conflict:
         setError(QStringLiteral("error.save_conflict"), outcome.error);

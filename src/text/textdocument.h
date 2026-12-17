@@ -69,6 +69,7 @@ public:
                      bool allowNormalizeMixed = false);
 
     bool reloadFromDisk();
+    void retargetFile(const QString &newPath);
 
     void edit(qint64 pos, qint64 removeLength, const QString &insertText);
     bool undo();

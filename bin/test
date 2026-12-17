@@ -31,3 +31,9 @@ check_smoke_log "$smoke_dir/editor.log"
 printf 'int main() {\n    return 0; // smoke test\n}\n' >"$smoke_dir/sample.cpp"
 MNEMORA_SMOKE_TEST=1 MNEMORA_CONFIG_DIR="$smoke_dir/config-cpp" "$build/mnemora" "$smoke_dir/sample.cpp" >"$smoke_dir/cpp.log" 2>&1
 check_smoke_log "$smoke_dir/cpp.log"
+
+mkdir -p "$smoke_dir/vault/sub"
+printf '# Vault note\n\nBody.\n' >"$smoke_dir/vault/note.md"
+printf 'int x = 1;\n' >"$smoke_dir/vault/sub/code.cpp"
+MNEMORA_SMOKE_TEST=1 MNEMORA_CONFIG_DIR="$smoke_dir/config-vault" "$build/mnemora" "$smoke_dir/vault" >"$smoke_dir/vault.log" 2>&1
+check_smoke_log "$smoke_dir/vault.log"

@@ -14,13 +14,23 @@ ApplicationWindow {
     minimumWidth: 760
     minimumHeight: 520
     color: theme.background
-    title: translator.t("app.title")
+    title: window.windowTitleText()
 
     property string activeDialog: ""
     property int pendingSaveFlags: 0
     property bool pendingBack: false
     property bool pendingClose: false
+    property bool pendingCloseFile: false
     property bool forceClose: false
+    property bool initialized: false
+
+    property string nameDialogMode: ""
+    property string nameDialogTarget: ""
+    property string nameDialogError: ""
+
+    property string moveDialogRel: ""
+    property string moveDialogInitial: ""
+    property var moveDialogFolders: []
 
     function folderName(path) {
         var trimmed = String(path).replace(/\/+$/, "")
@@ -30,38 +40,42 @@ ApplicationWindow {
         return parts[parts.length - 1]
     }
 
-    function placeholderTitle() {
-        if (controller.selectedKind === "file")
-            return translator.t("placeholder.file_title")
-        if (controller.selectedKind === "folder")
-            return translator.t("placeholder.folder_title")
-        return translator.t("placeholder.clone_title")
+    function windowTitleText() {
+        if (controller.vaultOpen) {
+            var base = controller.vault.rootName
+            if (controller.editorOpen && controller.document)
+                return controller.document.fileName + " \u2014 " + base + " \u2014 Mnemora"
+            return base + " \u2014 Mnemora"
+        }
+        if (controller.editorOpen && controller.document)
+            return controller.document.fileName + " \u2014 Mnemora"
+        return translator.t("app.title")
     }
 
-    function placeholderStage() {
-        if (controller.selectedKind === "file")
-            return translator.t("placeholder.stage_editor")
-        if (controller.selectedKind === "folder")
-            return translator.t("placeholder.stage_vault")
-        return translator.t("placeholder.stage_clone")
+    function editorBlocked() {
+        return activeDialog.length > 0 || controller.encodingChoiceVisible
+                || controller.search.replaceAllRunning || controller.search.replaceAllConfirmVisible
+    }
+
+    function activeEditorPane() {
+        return controller.vaultOpen ? vaultView.editorPane : singleEditorPane
     }
 
     function refocusEditor() {
         if (controller.editorOpen && activeDialog.length === 0 && !controller.encodingChoiceVisible
                 && !controller.search.active && !controller.search.replaceAllRunning
-                && !controller.search.replaceAllConfirmVisible)
-            editor.forceActiveFocus()
+                && !controller.search.replaceAllConfirmVisible) {
+            var pane = activeEditorPane()
+            if (pane)
+                pane.focusEditor()
+        }
     }
 
-    function formatFileSize(bytes) {
-        var value = Number(bytes)
-        if (!isFinite(value) || value < 0)
-            value = 0
-        if (value < 1024)
-            return String(value) + " B"
-        if (value < 1024 * 1024)
-            return (value / 1024).toFixed(1) + " KiB"
-        return (value / (1024 * 1024)).toFixed(1) + " MiB"
+    function restoreFocus() {
+        if (controller.vaultOpen && !controller.editorOpen)
+            vaultView.focusTree()
+        else
+            refocusEditor()
     }
 
     function openSearch(replaceMode) {
@@ -70,14 +84,21 @@ ApplicationWindow {
             return
         if (window.activeDialog.length > 0 || controller.encodingChoiceVisible)
             return
-        var selected = editor.selectedText()
-        if (selected.length > 0 && selected.indexOf("\n") < 0 && selected.indexOf("\r") < 0)
-            controller.search.setQuery(selected)
+        var pane = window.activeEditorPane()
+        if (pane) {
+            var selected = pane.selectedText()
+            if (selected.length > 0 && selected.indexOf("\n") < 0 && selected.indexOf("\r") < 0)
+                controller.search.setQuery(selected)
+        }
         if (replaceMode)
             controller.search.openReplace()
         else
             controller.search.openFind()
-        Qt.callLater(function() { searchBar.focusSearchField() })
+        Qt.callLater(function() {
+            var p = window.activeEditorPane()
+            if (p)
+                p.focusSearchField()
+        })
     }
 
     function closeSearch() {
@@ -89,14 +110,30 @@ ApplicationWindow {
         activeDialog = ""
         pendingBack = false
         pendingClose = false
+        pendingCloseFile = false
+        controller.cancelPendingVaultOpen()
         controller.clearError()
-        refocusEditor()
+        window.restoreFocus()
+    }
+
+    function saveGeometry() {
+        settings.saveWindowGeometry(window.x, window.y, window.width, window.height)
     }
 
     function afterLeavingEditor() {
+        if (controller.pendingVaultOpen) {
+            controller.openPendingVaultFile()
+            return true
+        }
+        if (pendingCloseFile) {
+            pendingCloseFile = false
+            controller.closeVaultFile()
+            return true
+        }
         if (pendingClose) {
             pendingClose = false
             pendingBack = false
+            window.saveGeometry()
             forceClose = true
             Qt.quit()
             return true
@@ -115,7 +152,7 @@ ApplicationWindow {
         var result = controller.saveDocument(flags)
         if (result === 0) {
             if (!afterLeavingEditor())
-                refocusEditor()
+                window.refocusEditor()
         } else if (result === 1) {
             pendingSaveFlags = flags
             activeDialog = "conflict"
@@ -128,6 +165,8 @@ ApplicationWindow {
         } else {
             pendingBack = false
             pendingClose = false
+            pendingCloseFile = false
+            controller.cancelPendingVaultOpen()
         }
     }
 
@@ -137,20 +176,146 @@ ApplicationWindow {
         if (controller.editorModified) {
             pendingBack = true
             pendingClose = false
+            pendingCloseFile = false
             activeDialog = "discard"
         } else {
             controller.goHome()
         }
     }
 
+    function requestCloseFile() {
+        if (!controller.vaultOpen || !controller.editorOpen)
+            return
+        if (controller.search.replaceAllRunning || controller.search.replaceAllConfirmVisible)
+            return
+        if (controller.editorModified) {
+            pendingCloseFile = true
+            pendingBack = false
+            pendingClose = false
+            activeDialog = "discard"
+        } else {
+            controller.closeVaultFile()
+        }
+    }
+
+    function nameDialogTitle() {
+        if (nameDialogMode === "createFile")
+            return translator.t("vault.dialog.new_file")
+        if (nameDialogMode === "createFolder")
+            return translator.t("vault.dialog.new_folder")
+        if (nameDialogMode === "conflictRename")
+            return translator.t("vault.dialog.conflict_rename_title")
+        return translator.t("vault.dialog.rename")
+    }
+
+    function nameDialogMessage() {
+        if (nameDialogMode === "createFile" || nameDialogMode === "createFolder") {
+            var where = nameDialogTarget.length > 0 ? nameDialogTarget : controller.vault.rootName
+            return translator.t("vault.dialog.where").replace("%1", where)
+        }
+        if (nameDialogMode === "conflictRename")
+            return translator.t("vault.dialog.conflict_rename").replace("%1", controller.vault.conflictName)
+        return translator.t("vault.dialog.rename_message").replace("%1", nameDialogTarget)
+    }
+
+    function openNameDialog(mode, targetRel, initialText) {
+        nameDialogMode = mode
+        nameDialogTarget = targetRel
+        nameDialogError = ""
+        nameDialog.text = initialText
+        activeDialog = "vaultName"
+    }
+
+    function submitNameDialog(text) {
+        var mode = nameDialogMode
+        var code = 2
+        if (mode === "createFile")
+            code = controller.vault.createFile(nameDialogTarget, text)
+        else if (mode === "createFolder")
+            code = controller.vault.createFolder(nameDialogTarget, text)
+        else if (mode === "rename")
+            code = controller.vault.renameItem(nameDialogTarget, text)
+        else if (mode === "conflictRename")
+            code = controller.vault.resolveConflict(2, text)
+
+        if (code === 0 || code === 1) {
+            nameDialogError = ""
+            if (controller.vault.conflictActive)
+                activeDialog = "vaultConflict"
+            else {
+                activeDialog = ""
+                window.restoreFocus()
+            }
+        } else {
+            nameDialogError = translator.t(controller.errorKey)
+                    + (controller.errorDetail.length > 0 ? " " + controller.errorDetail : "")
+        }
+    }
+
+    function cancelNameDialog() {
+        var mode = nameDialogMode
+        nameDialogError = ""
+        activeDialog = ""
+        if (mode === "conflictRename")
+            controller.vault.resolveConflict(0, "")
+        window.restoreFocus()
+    }
+
+    function openMoveDialog(targetRel) {
+        moveDialogRel = targetRel
+        moveDialogInitial = controller.vault.parentRel(targetRel)
+        moveDialogFolders = controller.vault.folderChoices(targetRel)
+        activeDialog = "vaultMove"
+    }
+
+    function submitMoveDialog(destRel) {
+        activeDialog = ""
+        controller.vault.moveItem(moveDialogRel, destRel)
+        if (controller.vault.conflictActive)
+            activeDialog = "vaultConflict"
+        else
+            window.restoreFocus()
+    }
+
+    function cancelMoveDialog() {
+        activeDialog = ""
+        window.restoreFocus()
+    }
+
+    Component.onCompleted: {
+        if (settings.windowWidth >= minimumWidth && settings.windowHeight >= minimumHeight) {
+            width = settings.windowWidth
+            height = settings.windowHeight
+            if (settings.windowX !== 0 || settings.windowY !== 0) {
+                x = settings.windowX
+                y = settings.windowY
+            }
+        }
+        window.initialized = true
+    }
+
+    Timer {
+        id: geometryTimer
+        interval: 400
+        repeat: false
+        onTriggered: window.saveGeometry()
+    }
+
+    onXChanged: if (window.initialized) geometryTimer.restart()
+    onYChanged: if (window.initialized) geometryTimer.restart()
+    onWidthChanged: if (window.initialized) geometryTimer.restart()
+    onHeightChanged: if (window.initialized) geometryTimer.restart()
+
     onClosing: function(close) {
         if (forceClose || !controller.editorOpen || !controller.editorModified) {
+            window.saveGeometry()
             close.accepted = true
             return
         }
         close.accepted = false
         pendingClose = true
         pendingBack = false
+        pendingCloseFile = false
         activeDialog = "discard"
     }
 
@@ -183,6 +348,15 @@ ApplicationWindow {
     }
 
     Shortcut {
+        sequence: "Ctrl+W"
+        enabled: controller.vaultOpen && controller.editorOpen && window.activeDialog.length === 0
+                 && !controller.encodingChoiceVisible
+                 && !controller.search.replaceAllRunning
+                 && !controller.search.replaceAllConfirmVisible
+        onActivated: window.requestCloseFile()
+    }
+
+    Shortcut {
         sequence: "Escape"
         enabled: controller.editorOpen && controller.search.active
                  && window.activeDialog.length === 0 && !controller.encodingChoiceVisible
@@ -200,6 +374,12 @@ ApplicationWindow {
     FolderDialog {
         id: openFolderDialog
         title: translator.t("dialog.open_folder")
+        onAccepted: controller.selectFolder(selectedFolder.toString())
+    }
+
+    FolderDialog {
+        id: newVaultDialog
+        title: translator.t("dialog.new_vault")
         onAccepted: controller.selectFolder(selectedFolder.toString())
     }
 
@@ -264,26 +444,33 @@ ApplicationWindow {
             RowLayout {
                 Layout.alignment: Qt.AlignHCenter
                 Layout.topMargin: 28
-                spacing: 12
+                spacing: 10
 
                 ActionButton {
                     primary: true
                     text: translator.t("welcome.open_folder")
-                    Layout.preferredWidth: 196
+                    Layout.preferredWidth: 152
                     Layout.preferredHeight: 44
                     onClicked: openFolderDialog.open()
                 }
 
                 ActionButton {
+                    text: translator.t("welcome.new_vault")
+                    Layout.preferredWidth: 146
+                    Layout.preferredHeight: 44
+                    onClicked: newVaultDialog.open()
+                }
+
+                ActionButton {
                     text: translator.t("welcome.open_file")
-                    Layout.preferredWidth: 170
+                    Layout.preferredWidth: 132
                     Layout.preferredHeight: 44
                     onClicked: openFileDialog.open()
                 }
 
                 ActionButton {
                     text: translator.t("welcome.clone")
-                    Layout.preferredWidth: 196
+                    Layout.preferredWidth: 186
                     Layout.preferredHeight: 44
                     onClicked: controller.selectClone()
                 }
@@ -431,7 +618,7 @@ ApplicationWindow {
 
     Item {
         anchors.fill: parent
-        visible: controller.hasSelection && !controller.editorOpen
+        visible: controller.selectedKind === "clone"
 
         ColumnLayout {
             anchors.fill: parent
@@ -474,7 +661,7 @@ ApplicationWindow {
 
                 Text {
                     Layout.fillWidth: true
-                    text: window.placeholderTitle()
+                    text: translator.t("placeholder.clone_title")
                     color: theme.brightForeground
                     font.pixelSize: 30
                     font.weight: Font.DemiBold
@@ -484,17 +671,7 @@ ApplicationWindow {
 
                 Text {
                     Layout.fillWidth: true
-                    visible: controller.selectedPath.length > 0
-                    text: controller.selectedPath
-                    color: theme.foreground
-                    font.pixelSize: 15
-                    horizontalAlignment: Text.AlignHCenter
-                    wrapMode: Text.WrapAnywhere
-                }
-
-                Text {
-                    Layout.fillWidth: true
-                    text: window.placeholderStage()
+                    text: translator.t("placeholder.stage_clone")
                     color: theme.muted
                     font.pixelSize: 14
                     horizontalAlignment: Text.AlignHCenter
@@ -519,317 +696,35 @@ ApplicationWindow {
     }
 
     Item {
-        id: editorScreen
+        id: singleEditorScreen
         anchors.fill: parent
-        visible: controller.editorOpen
+        visible: controller.editorOpen && !controller.vaultOpen
 
-        ColumnLayout {
+        EditorPane {
+            id: singleEditorPane
             anchors.fill: parent
-            spacing: 0
+            showBack: true
+            showCloseFile: false
+            blocked: window.editorBlocked()
+            onBackRequested: window.requestBack()
+            onCloseFileRequested: window.requestCloseFile()
+            onSaveRequested: function(flags) { window.trySave(flags) }
+        }
+    }
 
-            Rectangle {
-                Layout.fillWidth: true
-                Layout.preferredHeight: 48
-                color: theme.surface
-
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: 12
-                    anchors.rightMargin: 12
-                    spacing: 8
-
-                    ActionButton {
-                        compact: true
-                        quiet: true
-                        text: "\u2190"
-                        Accessible.name: translator.t("editor.back")
-                        Layout.preferredWidth: 32
-                        Layout.preferredHeight: 32
-                        onClicked: window.requestBack()
-                    }
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: controller.document ? controller.document.fileName : ""
-                        color: theme.brightForeground
-                        font.pixelSize: 14
-                        font.weight: Font.Medium
-                        elide: Text.ElideMiddle
-                    }
-
-                    Text {
-                        visible: controller.editorModified
-                        text: "*"
-                        color: theme.accent
-                        font.pixelSize: 16
-                        font.weight: Font.Bold
-                    }
-
-                    ActionButton {
-                        compact: true
-                        quiet: true
-                        text: translator.t("editor.undo")
-                        enabled: controller.canUndo && !controller.search.replaceAllRunning
-                                 && !controller.search.replaceAllConfirmVisible
-                        Layout.preferredWidth: 92
-                        Layout.preferredHeight: 32
-                        onClicked: controller.undoDocument()
-                    }
-
-                    ActionButton {
-                        compact: true
-                        quiet: true
-                        text: translator.t("editor.redo")
-                        enabled: controller.canRedo && !controller.search.replaceAllRunning
-                                 && !controller.search.replaceAllConfirmVisible
-                        Layout.preferredWidth: 92
-                        Layout.preferredHeight: 32
-                        onClicked: controller.redoDocument()
-                    }
-
-                    ActionButton {
-                        compact: true
-                        primary: controller.editorModified
-                        text: translator.t("editor.save")
-                        enabled: !controller.search.replaceAllRunning
-                                 && !controller.search.replaceAllConfirmVisible
-                        Layout.preferredWidth: 104
-                        Layout.preferredHeight: 32
-                        onClicked: window.trySave(0)
-                    }
-                }
-            }
-
-            SearchBar {
-                id: searchBar
-                visible: controller.search.active
-                enabled: !controller.search.replaceAllConfirmVisible
-                Layout.fillWidth: true
-                Layout.preferredHeight: visible ? implicitHeight : 0
-                onCloseRequested: window.closeSearch()
-            }
-
-            Rectangle {
-                visible: controller.document ? controller.document.largeFileMode : false
-                Layout.fillWidth: true
-                Layout.preferredHeight: visible ? 36 : 0
-                color: theme.surfaceAlt
-
-                Text {
-                    anchors.fill: parent
-                    anchors.leftMargin: 14
-                    anchors.rightMargin: 14
-                    verticalAlignment: Text.AlignVCenter
-                    text: translator.t("editor.big_file_banner")
-                    color: theme.yellow
-                    font.pixelSize: 12
-                    elide: Text.ElideRight
-                }
-            }
-
-            Rectangle {
-                visible: controller.externalState > 0
-                Layout.fillWidth: true
-                Layout.preferredHeight: visible ? 42 : 0
-                color: theme.surfaceAlt
-
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: 14
-                    anchors.rightMargin: 12
-                    spacing: 8
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: controller.externalState === 2
-                              ? translator.t("editor.external_deleted")
-                              : translator.t("editor.external_changed")
-                        color: theme.yellow
-                        font.pixelSize: 13
-                        elide: Text.ElideRight
-                    }
-
-                    ActionButton {
-                        compact: true
-                        text: translator.t("editor.reload")
-                        Layout.preferredWidth: 116
-                        Layout.preferredHeight: 30
-                        onClicked: {
-                            window.pendingBack = false
-                            window.pendingClose = false
-                            controller.reloadDocument()
-                            window.refocusEditor()
-                        }
-                    }
-
-                    ActionButton {
-                        compact: true
-                        text: translator.t("editor.overwrite")
-                        Layout.preferredWidth: 116
-                        Layout.preferredHeight: 30
-                        onClicked: window.trySave(2)
-                    }
-                }
-            }
-
-            Rectangle {
-                visible: controller.mixedLineEndings
-                Layout.fillWidth: true
-                Layout.preferredHeight: visible ? 34 : 0
-                color: theme.surfaceAlt
-
-                Text {
-                    anchors.fill: parent
-                    anchors.leftMargin: 14
-                    anchors.rightMargin: 14
-                    verticalAlignment: Text.AlignVCenter
-                    text: translator.t("editor.mixed_eol").replace("%1", controller.lineEndingLabel)
-                    color: theme.yellow
-                    font.pixelSize: 12
-                    elide: Text.ElideRight
-                }
-            }
-
-            Rectangle {
-                visible: controller.errorKey.length > 0
-                Layout.fillWidth: true
-                Layout.preferredHeight: visible ? 38 : 0
-                color: theme.surfaceAlt
-
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: 14
-                    anchors.rightMargin: 8
-                    spacing: 8
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: controller.errorKey.length > 0
-                              ? translator.t(controller.errorKey) + (controller.errorDetail.length > 0 ? " " + controller.errorDetail : "")
-                              : ""
-                        color: theme.red
-                        font.pixelSize: 12
-                        elide: Text.ElideRight
-                    }
-
-                    ActionButton {
-                        compact: true
-                        quiet: true
-                        text: "\u00d7"
-                        Layout.preferredWidth: 30
-                        Layout.preferredHeight: 28
-                        onClicked: controller.clearError()
-                    }
-                }
-            }
-
-            Editor {
-                id: editor
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                enabled: window.activeDialog.length === 0 && !controller.encodingChoiceVisible
-                         && !controller.search.replaceAllRunning
-                         && !controller.search.replaceAllConfirmVisible
-                focus: enabled
-                document: controller.document
-                languageId: controller.languageId
-                syntaxColors: theme.syntaxColors
-                search: controller.search
-                backgroundColor: theme.background
-                foregroundColor: theme.foreground
-                selectionColor: theme.selection
-                caretColor: theme.accent
-                currentLineColor: theme.surface
-                matchColor: Qt.rgba(theme.yellow.r, theme.yellow.g, theme.yellow.b, 0.30)
-                currentMatchColor: Qt.rgba(theme.yellow.r, theme.yellow.g, theme.yellow.b, 0.75)
-                onSaveRequested: window.trySave(0)
-                Component.onCompleted: forceActiveFocus()
-            }
-
-            Rectangle {
-                Layout.fillWidth: true
-                Layout.preferredHeight: 28
-                color: theme.surface
-
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: 14
-                    anchors.rightMargin: 14
-                    spacing: 10
-
-                    Text {
-                        text: translator.t("editor.cursor")
-                              .replace("%1", String(editor.cursorLine))
-                              .replace("%2", String(editor.cursorColumn))
-                        color: theme.muted
-                        font.pixelSize: 11
-                    }
-
-                    Text {
-                        visible: editor.selectionCharacters > 0
-                        text: translator.t("editor.selected").replace("%1", String(editor.selectionCharacters))
-                        color: theme.muted
-                        font.pixelSize: 11
-                    }
-
-                    Text {
-                        text: translator.t("editor.lines")
-                              .replace("%1", String(controller.document ? controller.document.lineCount : 0))
-                        color: theme.muted
-                        font.pixelSize: 11
-                    }
-
-                    Text {
-                        text: translator.t("editor.size")
-                              .replace("%1", window.formatFileSize(controller.fileSizeBytes))
-                        color: theme.muted
-                        font.pixelSize: 11
-                    }
-
-                    Item {
-                        Layout.fillWidth: true
-                    }
-
-                    Text {
-                        text: controller.languageId
-                        color: theme.foreground
-                        font.pixelSize: 11
-                    }
-
-                    Text {
-                        text: controller.highlightingEnabled
-                              ? translator.t("editor.highlighting_on")
-                              : (controller.document && controller.document.largeFileMode
-                                 ? translator.t("editor.highlighting_disabled")
-                                 : translator.t("editor.highlighting_off"))
-                        color: controller.highlightingEnabled ? theme.muted
-                                                              : (controller.document && controller.document.largeFileMode
-                                                                 ? theme.yellow : theme.muted)
-                        font.pixelSize: 11
-                    }
-
-                    Text {
-                        visible: controller.document ? controller.document.largeFileMode : false
-                        text: translator.t("editor.large_mode")
-                        color: theme.yellow
-                        font.pixelSize: 11
-                    }
-
-                    Text {
-                        text: controller.mixedLineEndings
-                              ? controller.lineEndingLabel + " / mixed"
-                              : controller.lineEndingLabel
-                        color: controller.mixedLineEndings ? theme.yellow : theme.muted
-                        font.pixelSize: 11
-                    }
-
-                    Text {
-                        text: controller.encodingLabel + (controller.document && controller.document.hasBom ? " BOM" : "")
-                        color: theme.muted
-                        font.pixelSize: 11
-                    }
-                }
-            }
+    VaultView {
+        id: vaultView
+        anchors.fill: parent
+        visible: controller.vaultOpen
+        blocked: window.editorBlocked()
+        onBackRequested: window.requestBack()
+        onCloseFileRequested: window.requestCloseFile()
+        onSaveRequested: function(flags) { window.trySave(flags) }
+        onNameDialogRequested: function(mode, targetRel, initialText) {
+            window.openNameDialog(mode, targetRel, initialText)
+        }
+        onMoveDialogRequested: function(targetRel) {
+            window.openMoveDialog(targetRel)
         }
     }
 
@@ -838,6 +733,7 @@ ApplicationWindow {
         visible: window.activeDialog === "discard"
         titleText: translator.t("dialog.discard.title")
         messageText: translator.t("dialog.discard.message")
+                     .replace("%1", controller.document ? controller.document.fileName : "")
         actions: [
             {
                 label: translator.t("dialog.discard.save"),
@@ -856,8 +752,16 @@ ApplicationWindow {
                     if (window.pendingClose) {
                         window.pendingClose = false
                         window.pendingBack = false
+                        window.saveGeometry()
                         window.forceClose = true
                         Qt.quit()
+                    } else if (window.pendingCloseFile) {
+                        window.pendingCloseFile = false
+                        controller.closeVaultFile()
+                        window.restoreFocus()
+                    } else if (controller.pendingVaultOpen) {
+                        window.pendingBack = false
+                        controller.discardPendingVaultFile()
                     } else {
                         window.pendingBack = false
                         controller.goHome()
@@ -892,6 +796,8 @@ ApplicationWindow {
                     } else {
                         window.pendingBack = false
                         window.pendingClose = false
+                        window.pendingCloseFile = false
+                        controller.cancelPendingVaultOpen()
                     }
                 }
             },
@@ -983,10 +889,97 @@ ApplicationWindow {
                 width: 110,
                 action: function() {
                     controller.search.cancelReplaceAll()
-                    Qt.callLater(function() { searchBar.focusSearchField() })
+                    Qt.callLater(function() {
+                        var pane = window.activeEditorPane()
+                        if (pane)
+                            pane.focusSearchField()
+                    })
                 }
             }
         ]
+    }
+
+    DialogPanel {
+        id: vaultConflictDialog
+        visible: window.activeDialog === "vaultConflict"
+        titleText: translator.t("dialog.vault_conflict.title")
+        messageText: translator.t("dialog.vault_conflict.message")
+                     .replace("%1", controller.vault.conflictName)
+        actions: [
+            {
+                label: translator.t("dialog.vault_conflict.replace"),
+                primary: true,
+                width: 130,
+                action: function() {
+                    controller.vault.resolveConflict(1)
+                }
+            },
+            {
+                label: translator.t("dialog.vault_conflict.rename"),
+                width: 140,
+                action: function() {
+                    window.openNameDialog("conflictRename", "",
+                                          controller.vault.conflictSuggestedName)
+                }
+            },
+            {
+                label: translator.t("dialog.cancel"),
+                width: 110,
+                action: function() {
+                    controller.vault.resolveConflict(0)
+                }
+            }
+        ]
+    }
+
+    DialogPanel {
+        id: vaultDeleteDialog
+        visible: window.activeDialog === "vaultDelete"
+        titleText: translator.t("dialog.vault_delete.title")
+        messageText: translator.t("dialog.vault_delete.message")
+                     .replace("%1", controller.vault.pendingDeleteName)
+        actions: [
+            {
+                label: translator.t("dialog.vault_delete.confirm"),
+                primary: true,
+                width: 170,
+                action: function() {
+                    controller.vault.confirmPermanentDelete()
+                }
+            },
+            {
+                label: translator.t("dialog.cancel"),
+                width: 110,
+                action: function() {
+                    controller.vault.cancelDelete()
+                }
+            }
+        ]
+    }
+
+    TextInputDialog {
+        id: nameDialog
+        visible: window.activeDialog === "vaultName"
+        titleText: window.nameDialogTitle()
+        messageText: window.nameDialogMessage()
+        placeholderText: translator.t("vault.dialog.name_placeholder")
+        errorText: window.nameDialogError
+        confirmText: window.nameDialogMode === "rename" || window.nameDialogMode === "conflictRename"
+                     ? translator.t("vault.dialog.rename_confirm")
+                     : translator.t("vault.dialog.create")
+        onAccepted: function(text) { window.submitNameDialog(text) }
+        onCancelled: window.cancelNameDialog()
+    }
+
+    FolderPicker {
+        id: moveDialog
+        visible: window.activeDialog === "vaultMove"
+        titleText: translator.t("dialog.move.title")
+        confirmText: translator.t("dialog.move.confirm")
+        folders: window.moveDialogFolders
+        initialRelPath: window.moveDialogInitial
+        onAccepted: function(relPath) { window.submitMoveDialog(relPath) }
+        onCancelled: window.cancelMoveDialog()
     }
 
     Rectangle {
@@ -1062,10 +1055,49 @@ ApplicationWindow {
     Connections {
         target: controller
         function onEditorChanged() {
-            if (controller.editorOpen)
+            if (controller.editorOpen) {
                 Qt.callLater(function() { window.refocusEditor() })
-            else if (controller.search.active)
-                controller.search.close()
+            } else {
+                if (controller.search.active)
+                    controller.search.close()
+                if (controller.vaultOpen && window.activeDialog.length === 0)
+                    Qt.callLater(function() { window.restoreFocus() })
+            }
+        }
+        function onSelectionChanged() {
+            if (controller.vaultOpen && !controller.editorOpen
+                    && window.activeDialog.length === 0 && !controller.encodingChoiceVisible)
+                Qt.callLater(function() { window.restoreFocus() })
+        }
+        function onPendingVaultOpenChanged() {
+            if (controller.pendingVaultOpen && window.activeDialog.length === 0) {
+                window.pendingBack = false
+                window.pendingClose = false
+                window.pendingCloseFile = false
+                window.activeDialog = "discard"
+            }
+        }
+    }
+
+    Connections {
+        target: controller.vault
+        function onConflictActiveChanged() {
+            if (controller.vault.conflictActive) {
+                if (window.activeDialog.length === 0)
+                    window.activeDialog = "vaultConflict"
+            } else if (window.activeDialog === "vaultConflict") {
+                window.activeDialog = ""
+                window.restoreFocus()
+            }
+        }
+        function onPendingDeleteChanged() {
+            if (controller.vault.pendingDeleteActive) {
+                if (window.activeDialog.length === 0)
+                    window.activeDialog = "vaultDelete"
+            } else if (window.activeDialog === "vaultDelete") {
+                window.activeDialog = ""
+                window.restoreFocus()
+            }
         }
     }
 }
