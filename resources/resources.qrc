@@ -13,6 +13,9 @@
         <file>qml/VaultSearch.qml</file>
         <file>qml/TemplatePicker.qml</file>
         <file>qml/IconPicker.qml</file>
+        <file>qml/GitDiffOverlay.qml</file>
+        <file>qml/GitCommitDialog.qml</file>
+        <file>qml/GitAskpassDialog.qml</file>
         <file>qml/DialogPanel.qml</file>
         <file>qml/DialogBackground.qml</file>
         <file>qml/DialogButton.qml</file>

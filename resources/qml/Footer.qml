@@ -13,12 +13,22 @@ Item {
     property bool showSidebarButton: false
     property bool showSaveButton: true
     property bool modified: false
+    property bool showGitButtons: false
+    property bool gitAvailable: false
+    property bool gitBusy: false
+    property bool gitDirty: false
+    property bool gitConflict: false
 
     signal homeRequested()
     signal sidebarRequested()
     signal saveRequested()
     signal openRequested()
     signal helpRequested()
+    signal gitDiffRequested()
+    signal gitCommitRequested()
+    signal gitPullRequested()
+    signal gitPushRequested()
+    signal gitRefreshRequested()
 
     implicitHeight: 32
 
@@ -92,6 +102,58 @@ Item {
         anchors.rightMargin: 14
         anchors.verticalCenter: parent.verticalCenter
         spacing: 12
+
+        FooterIconButton {
+            visible: footer.showGitButtons
+            enabled: footer.gitAvailable && !footer.gitBusy
+            iconName: "git-diff"
+            iconColor: footer.gitDirty ? theme.foreground : footer.muted
+            opacity: footer.gitAvailable && !footer.gitBusy ? (footer.gitDirty ? 0.9 : 0.55) : 0.3
+            badge: footer.gitAvailable && footer.gitDirty
+            badgeColor: footer.gitConflict ? theme.conflict : theme.accent
+            tooltip: footer.gitAvailable ? translator.t("footer.git_diff") : translator.t("git.no_repo")
+            onClicked: footer.gitDiffRequested()
+        }
+
+        FooterIconButton {
+            visible: footer.showGitButtons
+            enabled: footer.gitAvailable && !footer.gitBusy
+            iconName: "git-commit"
+            iconColor: footer.muted
+            opacity: footer.gitAvailable && !footer.gitBusy ? 0.55 : 0.3
+            tooltip: footer.gitAvailable ? translator.t("footer.git_commit") : translator.t("git.no_repo")
+            onClicked: footer.gitCommitRequested()
+        }
+
+        FooterIconButton {
+            visible: footer.showGitButtons
+            enabled: footer.gitAvailable && !footer.gitBusy
+            iconName: "git-pull"
+            iconColor: footer.muted
+            opacity: footer.gitAvailable && !footer.gitBusy ? 0.55 : 0.3
+            tooltip: footer.gitAvailable ? translator.t("footer.git_pull") : translator.t("git.no_repo")
+            onClicked: footer.gitPullRequested()
+        }
+
+        FooterIconButton {
+            visible: footer.showGitButtons
+            enabled: footer.gitAvailable && !footer.gitBusy
+            iconName: "git-push"
+            iconColor: footer.muted
+            opacity: footer.gitAvailable && !footer.gitBusy ? 0.55 : 0.3
+            tooltip: footer.gitAvailable ? translator.t("footer.git_push") : translator.t("git.no_repo")
+            onClicked: footer.gitPushRequested()
+        }
+
+        FooterIconButton {
+            visible: footer.showGitButtons
+            enabled: footer.gitAvailable && !footer.gitBusy
+            iconName: "git-refresh"
+            iconColor: footer.muted
+            opacity: footer.gitAvailable && !footer.gitBusy ? 0.55 : 0.3
+            tooltip: footer.gitAvailable ? translator.t("footer.git_refresh") : translator.t("git.no_repo")
+            onClicked: footer.gitRefreshRequested()
+        }
 
         FooterIconButton {
             visible: footer.showSaveButton

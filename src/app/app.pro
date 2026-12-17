@@ -3,7 +3,7 @@ TARGET = mnemora
 
 include($$PWD/../../common.pri)
 
-QT += core gui qml quick quickcontrols2
+QT += core gui qml quick quickcontrols2 network
 
 DEFINES += MNEMORA_VERSION=\\\"$$MNEMORA_VERSION\\\"
 
@@ -12,7 +12,7 @@ OBJECTS_DIR = $$OUT_PWD/obj
 MOC_DIR = $$OUT_PWD/moc
 RCC_DIR = $$OUT_PWD/rcc
 
-INCLUDEPATH += $$PWD/../core $$PWD/../text $$PWD/../editor $$PWD/../syntax $$PWD/../vault $$PWD/../markdown $$PWD/../notes
+INCLUDEPATH += $$PWD/../core $$PWD/../text $$PWD/../editor $$PWD/../syntax $$PWD/../vault $$PWD/../markdown $$PWD/../notes $$PWD/../git
 LIBS += -L$$OUT_PWD/../../lib -lmnemora_core
 PRE_TARGETDEPS += $$OUT_PWD/../../lib/libmnemora_core.a
 

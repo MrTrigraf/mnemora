@@ -4,7 +4,7 @@ CONFIG += console
 
 include($$PWD/../../common.pri)
 
-QT += core gui qml quick
+QT += core gui qml quick network
 
 DESTDIR = $$OUT_PWD/../..
 OBJECTS_DIR = $$OUT_PWD/obj

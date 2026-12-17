@@ -37,3 +37,15 @@ printf '# Vault note\n\nBody.\n' >"$smoke_dir/vault/note.md"
 printf 'int x = 1;\n' >"$smoke_dir/vault/sub/code.cpp"
 MNEMORA_SMOKE_TEST=1 MNEMORA_CONFIG_DIR="$smoke_dir/config-vault" "$build/mnemora" "$smoke_dir/vault" >"$smoke_dir/vault.log" 2>&1
 check_smoke_log "$smoke_dir/vault.log"
+
+mkdir -p "$smoke_dir/git-vault"
+printf '# Git note\n\nBody.\n' >"$smoke_dir/git-vault/note.md"
+git -C "$smoke_dir/git-vault" init -q -b main
+git -C "$smoke_dir/git-vault" config user.name "Smoke Test"
+git -C "$smoke_dir/git-vault" config user.email "smoke@example.com"
+git -C "$smoke_dir/git-vault" config commit.gpgsign false
+git -C "$smoke_dir/git-vault" add -A
+git -C "$smoke_dir/git-vault" commit -qm initial
+printf 'change\n' >>"$smoke_dir/git-vault/note.md"
+MNEMORA_SMOKE_TEST=1 MNEMORA_CONFIG_DIR="$smoke_dir/config-git-vault" "$build/mnemora" "$smoke_dir/git-vault" >"$smoke_dir/git-vault.log" 2>&1
+check_smoke_log "$smoke_dir/git-vault.log"

@@ -21,6 +21,7 @@ Item {
     property real completionY: 4
 
     signal saveRequested(int flags)
+    signal gitDiffRequested()
 
     function focusEditor() {
         if (visible && controller.editorOpen && !root.blocked)
@@ -188,6 +189,38 @@ Item {
                     color: theme.foreground
                     font.pixelSize: theme.textSize
                     wrapMode: Text.Wrap
+                }
+            }
+        }
+
+        Rectangle {
+            visible: controller.vaultOpen && controller.git.repository
+                     && (controller.git.mergeInProgress || controller.git.conflictedCount > 0)
+            Layout.fillWidth: true
+            Layout.preferredHeight: visible ? gitConflictRow.implicitHeight + 16 : 0
+            color: theme.tint(theme.conflict, 0.16)
+
+            RowLayout {
+                id: gitConflictRow
+                anchors.fill: parent
+                anchors.margins: 8
+                anchors.leftMargin: 14
+                spacing: 8
+
+                Text {
+                    Layout.fillWidth: true
+                    text: controller.git.mergeInProgress
+                          ? translator.t("git.merge_banner")
+                          : translator.t("git.conflict_banner")
+                    color: theme.foreground
+                    font.pixelSize: theme.textSize
+                    wrapMode: Text.Wrap
+                }
+
+                DialogButton {
+                    text: translator.t("git.open_changes")
+                    enabled: !root.blocked
+                    onClicked: root.gitDiffRequested()
                 }
             }
         }

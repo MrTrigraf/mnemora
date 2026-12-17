@@ -12,7 +12,7 @@
 AppController::AppController(Settings *settings, QObject *parent)
     : QObject(parent), m_settings(settings), m_document(new TextDocument(this)),
       m_search(new SearchController(m_document, this)), m_vault(new VaultController(this)),
-      m_notes(new NoteIndex(this))
+      m_notes(new NoteIndex(this)), m_git(new GitService(this))
 {
     if (m_settings) {
         connect(m_settings, &Settings::recentFoldersChanged,
@@ -26,6 +26,28 @@ AppController::AppController(Settings *settings, QObject *parent)
     connect(m_vault, &VaultController::refreshed, this, [this] {
         if (m_notes)
             m_notes->notifyVaultChanged();
+        if (m_git)
+            m_git->notifyVaultChanged();
+    });
+
+    connect(m_git, &GitService::errorOccurred, this,
+            [this](const QString &key, const QString &detail) { setError(key, detail); });
+    connect(m_git, &GitService::worktreeChanged, this, [this] {
+        if (m_vault && m_vault->isOpen())
+            m_vault->refresh();
+        if (m_notes)
+            m_notes->notifyVaultChanged();
+        if (m_document && !m_document->filePath().isEmpty()) {
+            if (!m_document->isModified()) {
+                if (m_document->reloadFromDisk()) {
+                    refreshDocumentFacts();
+                    emit editorStateChanged();
+                }
+            } else {
+                m_document->refreshExternalState();
+                emit editorStateChanged();
+            }
+        }
     });
 
     connect(m_document, &TextDocument::modifiedChanged,
@@ -239,6 +261,8 @@ int AppController::openFileWithEncoding(const QString &path,
                 m_vault->close();
             if (m_notes)
                 m_notes->setVaultRoot(QString());
+            if (m_git)
+                m_git->setVaultRoot(QString());
             setSelection(QStringLiteral("file"), m_document->filePath());
         }
         emit editorStateChanged();
@@ -609,6 +633,8 @@ void AppController::selectFolder(const QString &pathOrUrl)
                                                                  : info.canonicalFilePath();
     closeDocumentInternal();
     if (!m_vault->open(canonical)) {
+        if (m_git)
+            m_git->setVaultRoot(QString());
         setError(QStringLiteral("error.folder_not_found"));
         return;
     }
@@ -618,6 +644,8 @@ void AppController::selectFolder(const QString &pathOrUrl)
         m_notes->setVaultRoot(canonical);
         m_notes->setShowHidden(m_vault->showHidden());
     }
+    if (m_git)
+        m_git->setVaultRoot(canonical);
     if (m_settings)
         m_settings->addRecentFolder(canonical);
     clearErrorInternal();
@@ -644,6 +672,8 @@ void AppController::selectClone()
         m_vault->close();
     if (m_notes)
         m_notes->setVaultRoot(QString());
+    if (m_git)
+        m_git->setVaultRoot(QString());
     m_pendingHeading.clear();
     m_pendingOpenLine = -1;
     clearErrorInternal();
@@ -663,6 +693,8 @@ void AppController::goHome()
         m_vault->close();
     if (m_notes)
         m_notes->setVaultRoot(QString());
+    if (m_git)
+        m_git->setVaultRoot(QString());
     m_pendingHeading.clear();
     m_pendingOpenLine = -1;
     clearErrorInternal();

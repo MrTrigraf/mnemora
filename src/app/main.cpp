@@ -1,5 +1,6 @@
 #include "appcontroller.h"
 #include "editoritem.h"
+#include "gitservice.h"
 #include "searchcontroller.h"
 #include "noteindex.h"
 #include "settings.h"
@@ -8,10 +9,13 @@
 #include "translator.h"
 #include "vaultcontroller.h"
 
+#include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QFont>
 #include <QGuiApplication>
+#include <QLocalSocket>
 #include <QLocale>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -19,6 +23,7 @@
 #include <QTextStream>
 #include <QTimer>
 #include <QUrl>
+#include <cstdio>
 #include <qqml.h>
 
 #ifndef MNEMORA_VERSION
@@ -34,6 +39,67 @@ void printUsage(QTextStream &out)
         << "Options:\n"
         << "  -h, --help      Show this help and exit\n"
         << "      --version   Show version and exit\n";
+}
+
+int runAskpassHelper(int argc, char **argv)
+{
+    QCoreApplication helper(argc, argv);
+    const QString prompt = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QString();
+    const QString socketName = qEnvironmentVariable("MNEMORA_ASKPASS_SOCKET");
+    const QString token = qEnvironmentVariable("MNEMORA_ASKPASS_TOKEN");
+    if (socketName.isEmpty() || token.isEmpty())
+        return 1;
+
+    QLocalSocket socket;
+    socket.connectToServer(socketName);
+    if (!socket.waitForConnected(5000))
+        return 1;
+
+    const QByteArray promptBytes = prompt.toUtf8();
+    const QByteArray tokenBytes = token.toUtf8();
+    QByteArray request;
+    request.append(tokenBytes);
+    request.append('\n');
+    request.append(QByteArray::number(promptBytes.size()));
+    request.append('\n');
+    request.append(promptBytes);
+    socket.write(request);
+    socket.flush();
+    if (socket.bytesToWrite() > 0 && !socket.waitForBytesWritten(5000))
+        return 1;
+
+    QByteArray response;
+    int expectedLength = -1;
+    int bodyStart = -1;
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < 600000) {
+        if (socket.bytesAvailable() == 0) {
+            if (socket.state() != QLocalSocket::ConnectedState)
+                break;
+            socket.waitForReadyRead(1000);
+        }
+        response.append(socket.readAll());
+        if (expectedLength < 0) {
+            const int newline = response.indexOf('\n');
+            if (newline >= 0) {
+                bool ok = false;
+                const int length = response.left(newline).toInt(&ok);
+                if (!ok || length < 0 || length > 1024 * 1024)
+                    return 1;
+                expectedLength = length;
+                bodyStart = newline + 1;
+            }
+        }
+        if (expectedLength >= 0 && response.size() >= bodyStart + expectedLength) {
+            const QByteArray answer = response.mid(bodyStart, expectedLength);
+            std::fwrite(answer.constData(), 1, static_cast<size_t>(answer.size()), stdout);
+            std::fwrite("\n", 1, 1, stdout);
+            std::fflush(stdout);
+            return 0;
+        }
+    }
+    return 1;
 }
 
 int handleHeadlessArguments(int argc, char **argv, QString *initialPath, bool *handled)
@@ -87,6 +153,9 @@ int handleHeadlessArguments(int argc, char **argv, QString *initialPath, bool *h
 
 int main(int argc, char **argv)
 {
+    if (qEnvironmentVariableIsSet("MNEMORA_ASKPASS_MODE"))
+        return runAskpassHelper(argc, argv);
+
     QString initialPath;
     bool handled = false;
     const int earlyExit = handleHeadlessArguments(argc, argv, &initialPath, &handled);
@@ -119,6 +188,9 @@ int main(int argc, char **argv)
     qmlRegisterUncreatableType<NoteIndex>(
         "Mnemora", 1, 0, "NoteIndex",
         QStringLiteral("NoteIndex is owned by AppController"));
+    qmlRegisterUncreatableType<GitService>(
+        "Mnemora", 1, 0, "GitService",
+        QStringLiteral("GitService is owned by AppController"));
 
     Settings settings;
     Translator translator(QLocale::system().name());

@@ -224,6 +224,37 @@ Item {
                 context.lineTo(14, 14);
                 context.moveTo(12.5, 7);
                 context.arc(7, 7, 5.3, 0, 2 * Math.PI, false);
+            } else if (icon.name === "git-diff") {
+                context.moveTo(2.5, 4.5);
+                context.lineTo(8.5, 4.5);
+                context.moveTo(5.5, 1.5);
+                context.lineTo(5.5, 7.5);
+                context.moveTo(8, 11.5);
+                context.lineTo(14, 11.5);
+            } else if (icon.name === "git-commit") {
+                context.moveTo(1.5, 8);
+                context.lineTo(5.6, 8);
+                context.moveTo(10.4, 8);
+                context.lineTo(14.5, 8);
+                context.moveTo(8, 6.1);
+                context.arc(8, 8, 1.9, 0, 2 * Math.PI, false);
+            } else if (icon.name === "git-pull") {
+                context.moveTo(8, 2.5);
+                context.lineTo(8, 13);
+                context.moveTo(4.8, 9.8);
+                context.lineTo(8, 13);
+                context.lineTo(11.2, 9.8);
+            } else if (icon.name === "git-push") {
+                context.moveTo(8, 13.5);
+                context.lineTo(8, 3);
+                context.moveTo(4.8, 6.2);
+                context.lineTo(8, 3);
+                context.lineTo(11.2, 6.2);
+            } else if (icon.name === "git-refresh") {
+                context.arc(8, 8, 5, 0.55, 5.35, false);
+                context.moveTo(12.4, 3.3);
+                context.lineTo(12.9, 5.9);
+                context.lineTo(10.4, 5.4);
             } else {
                 context.moveTo(2.5, 13);
                 context.lineTo(2.5, 3.5);

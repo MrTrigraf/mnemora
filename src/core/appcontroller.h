@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gitservice.h"
 #include "noteindex.h"
 #include "searchcontroller.h"
 #include "textdocument.h"
@@ -24,6 +25,7 @@ class AppController : public QObject {
     Q_PROPERTY(TextDocument *document READ document NOTIFY documentChanged)
     Q_PROPERTY(VaultController *vault READ vault CONSTANT)
     Q_PROPERTY(NoteIndex *notes READ notes CONSTANT)
+    Q_PROPERTY(GitService *git READ git CONSTANT)
     Q_PROPERTY(bool vaultOpen READ vaultOpen NOTIFY selectionChanged)
     Q_PROPERTY(bool pendingVaultOpen READ pendingVaultOpen NOTIFY pendingVaultOpenChanged)
     Q_PROPERTY(bool editorOpen READ editorOpen NOTIFY editorChanged)
@@ -63,6 +65,7 @@ public:
     TextDocument *document() const { return m_document; }
     VaultController *vault() const { return m_vault; }
     NoteIndex *notes() const { return m_notes; }
+    GitService *git() const { return m_git; }
     bool vaultOpen() const { return m_selectedKind == QStringLiteral("folder") && m_vault && m_vault->isOpen(); }
     bool pendingVaultOpen() const { return !m_pendingOpenPath.isEmpty(); }
     bool editorOpen() const
@@ -152,6 +155,7 @@ private:
     SearchController *m_search = nullptr;
     VaultController *m_vault = nullptr;
     NoteIndex *m_notes = nullptr;
+    GitService *m_git = nullptr;
     QString m_selectedKind;
     QString m_selectedPath;
     QString m_errorKey;

@@ -46,10 +46,12 @@ ApplicationWindow {
     property string templateMode: ""
     property string templateTargetDir: ""
     property string pendingTemplateRel: ""
+    property string pendingGitAction: ""
+    property string pushUpstreamBranch: ""
 
     function overlayOpen() {
         return quickSwitcher.visible || vaultSearch.visible
-                || templatePicker.visible || iconPicker.visible
+                || templatePicker.visible || iconPicker.visible || gitDiff.visible
     }
 
     function currentNoteTitle() {
@@ -133,14 +135,15 @@ ApplicationWindow {
 
     function editorBlocked() {
         return activeDialog.length > 0 || helpVisible || overlayOpen()
-                || controller.encodingChoiceVisible
+                || controller.encodingChoiceVisible || controller.git.askpassVisible
                 || controller.search.replaceAllRunning || controller.search.replaceAllConfirmVisible
     }
 
     function refocusEditor() {
         if (controller.editorOpen && activeDialog.length === 0 && !controller.encodingChoiceVisible
                 && !helpVisible && !controller.search.active && !controller.search.replaceAllRunning
-                && !controller.search.replaceAllConfirmVisible)
+                && !controller.search.replaceAllConfirmVisible && !overlayOpen()
+                && !controller.git.askpassVisible)
             editorPane.focusEditor()
     }
 
@@ -213,6 +216,7 @@ ApplicationWindow {
         pendingBack = false
         pendingClose = false
         pendingCloseFile = false
+        pendingGitAction = ""
         controller.cancelPendingVaultOpen()
         controller.clearError()
         window.restoreFocus()
@@ -253,8 +257,16 @@ ApplicationWindow {
             return
         var result = controller.saveDocument(flags)
         if (result === 0) {
-            if (!afterLeavingEditor())
+            if (window.pendingGitAction.length > 0) {
+                const action = window.pendingGitAction
+                window.pendingGitAction = ""
+                window.pendingBack = false
+                window.pendingClose = false
+                window.pendingCloseFile = false
+                window.executeGitAction(action)
+            } else if (!afterLeavingEditor()) {
                 window.refocusEditor()
+            }
         } else if (result === 1) {
             pendingSaveFlags = flags
             activeDialog = "conflict"
@@ -268,8 +280,35 @@ ApplicationWindow {
             pendingBack = false
             pendingClose = false
             pendingCloseFile = false
+            pendingGitAction = ""
             controller.cancelPendingVaultOpen()
         }
+    }
+
+    function executeGitAction(action) {
+        if (action === "diff") {
+            gitDiff.open()
+        } else if (action === "commit") {
+            controller.git.refresh()
+            window.activeDialog = "gitCommit"
+        } else if (action === "pull") {
+            controller.git.pull()
+        } else if (action === "push") {
+            controller.git.push()
+        } else if (action === "refresh") {
+            controller.git.refresh()
+        }
+    }
+
+    function requestGitAction(action) {
+        if (!controller.git.repository || controller.git.busy)
+            return
+        if (action !== "refresh" && controller.editorOpen && controller.editorModified) {
+            window.pendingGitAction = action
+            window.activeDialog = "gitSave"
+            return
+        }
+        window.executeGitAction(action)
     }
 
     function requestBack() {
@@ -430,6 +469,7 @@ ApplicationWindow {
     onYChanged: if (window.initialized) geometryTimer.restart()
     onWidthChanged: if (window.initialized) geometryTimer.restart()
     onHeightChanged: if (window.initialized) geometryTimer.restart()
+    onActiveChanged: if (active && controller.vaultOpen && controller.git.repository) controller.git.refresh()
 
     onClosing: function(close) {
         if (forceClose || !controller.editorOpen || !controller.editorModified) {
@@ -447,7 +487,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+S"
         context: Qt.ApplicationShortcut
-        enabled: controller.editorOpen && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
+        enabled: controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
         onActivated: window.trySave(0)
@@ -456,7 +496,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+F"
         context: Qt.ApplicationShortcut
-        enabled: controller.editorOpen && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
+        enabled: controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
         onActivated: window.toggleSearch(false)
@@ -465,7 +505,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+H"
         context: Qt.ApplicationShortcut
-        enabled: controller.editorOpen && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
+        enabled: controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
                  && !(controller.vaultOpen && vaultTree.treeFocused)
@@ -475,7 +515,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+W"
         context: Qt.ApplicationShortcut
-        enabled: controller.editorOpen && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
+        enabled: controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
         onActivated: window.requestCloseFile()
@@ -484,7 +524,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+B"
         context: Qt.ApplicationShortcut
-        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
+        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible
         onActivated: window.toggleSidebar()
     }
@@ -492,7 +532,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+N"
         context: Qt.ApplicationShortcut
-        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
+        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible && !controller.search.replaceAllRunning
                  && !controller.search.replaceAllConfirmVisible
         onActivated: window.openNameDialog("createFile", controller.vault.targetDir(), "")
@@ -501,7 +541,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Shift+N"
         context: Qt.ApplicationShortcut
-        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
+        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible && !controller.search.replaceAllRunning
                  && !controller.search.replaceAllConfirmVisible
         onActivated: window.openNameDialog("createFolder", controller.vault.targetDir(), "")
@@ -510,7 +550,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+E"
         context: Qt.ApplicationShortcut
-        enabled: controller.markdownPreviewAvailable && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
+        enabled: controller.markdownPreviewAvailable && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible && !controller.search.replaceAllRunning
                  && !controller.search.replaceAllConfirmVisible
         onActivated: controller.toggleMarkdownPreview()
@@ -519,7 +559,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+O"
         context: Qt.ApplicationShortcut
-        enabled: window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
+        enabled: window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible && !controller.search.replaceAllRunning
                  && !controller.search.replaceAllConfirmVisible
         onActivated: {
@@ -533,7 +573,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Shift+F"
         context: Qt.ApplicationShortcut
-        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible
+        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible
                  && !window.overlayOpen() && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
         onActivated: vaultSearch.open()
@@ -542,7 +582,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Shift+B"
         context: Qt.ApplicationShortcut
-        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible
+        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible
                  && !window.overlayOpen() && !controller.encodingChoiceVisible
         onActivated: window.showSidebarMode(1)
     }
@@ -550,7 +590,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Shift+T"
         context: Qt.ApplicationShortcut
-        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible
+        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible
                  && !window.overlayOpen() && !controller.encodingChoiceVisible
         onActivated: window.showSidebarMode(2)
     }
@@ -558,7 +598,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Shift+M"
         context: Qt.ApplicationShortcut
-        enabled: controller.vaultOpen && controller.editorOpen && window.activeDialog.length === 0
+        enabled: controller.vaultOpen && controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible
                  && !window.helpVisible && !window.overlayOpen() && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
         onActivated: window.openTemplatePicker("insert", "")
@@ -567,7 +607,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "F1"
         context: Qt.ApplicationShortcut
-        enabled: window.activeDialog.length === 0 && !controller.encodingChoiceVisible
+        enabled: window.activeDialog.length === 0 && !controller.git.askpassVisible && !controller.encodingChoiceVisible
         onActivated: window.toggleHelp()
     }
 
@@ -575,7 +615,7 @@ ApplicationWindow {
         sequence: "Escape"
         context: Qt.ApplicationShortcut
         enabled: window.helpVisible
-                 || (controller.editorOpen && controller.search.active && window.activeDialog.length === 0
+                 || (controller.editorOpen && controller.search.active && window.activeDialog.length === 0 && !controller.git.askpassVisible
                      && !controller.encodingChoiceVisible && !controller.search.replaceAllConfirmVisible)
         onActivated: {
             if (window.helpVisible) {
@@ -887,6 +927,7 @@ ApplicationWindow {
                     id: editorPane
                     blocked: window.editorBlocked()
                     onSaveRequested: function(flags) { window.trySave(flags) }
+                    onGitDiffRequested: window.requestGitAction("diff")
                 }
 
                 Footer {
@@ -897,12 +938,22 @@ ApplicationWindow {
                     showHomeButton: true
                     showSidebarButton: controller.vaultOpen && !window.sidebarVisible
                     showSaveButton: controller.editorOpen
+                    showGitButtons: controller.vaultOpen
+                    gitAvailable: controller.git.repository
+                    gitBusy: controller.git.busy
+                    gitDirty: controller.git.dirty
+                    gitConflict: controller.git.conflictedCount > 0 || controller.git.mergeInProgress
                     modified: controller.editorModified
                     onHomeRequested: window.requestBack()
                     onSidebarRequested: window.showSidebar()
                     onSaveRequested: if (controller.editorOpen) window.trySave(0)
                     onOpenRequested: openFileDialog.open()
                     onHelpRequested: window.toggleHelp()
+                    onGitDiffRequested: window.requestGitAction("diff")
+                    onGitCommitRequested: window.requestGitAction("commit")
+                    onGitPullRequested: window.requestGitAction("pull")
+                    onGitPushRequested: window.requestGitAction("push")
+                    onGitRefreshRequested: window.requestGitAction("refresh")
                 }
             }
         }
@@ -964,6 +1015,7 @@ ApplicationWindow {
                 primary: true,
                 action: function() {
                     window.activeDialog = ""
+                    window.pendingGitAction = ""
                     if (controller.reloadDocument()) {
                         if (!window.afterLeavingEditor())
                             window.refocusEditor()
@@ -1098,6 +1150,57 @@ ApplicationWindow {
         ]
     }
 
+    DialogPanel {
+        id: gitSaveDialog
+        visible: window.activeDialog === "gitSave"
+        titleText: translator.t("git.save_before.title")
+        messageText: translator.t("git.save_before.message")
+                     .replace("%1", controller.document ? controller.document.fileName : "")
+        actions: [
+            {
+                label: translator.t("git.save_before.save"),
+                primary: true,
+                action: function() {
+                    window.activeDialog = ""
+                    window.trySave(0)
+                }
+            },
+            {
+                label: translator.t("dialog.cancel"),
+                action: function() { window.cancelDialog() }
+            }
+        ]
+    }
+
+    DialogPanel {
+        id: gitPushUpstreamDialog
+        visible: window.activeDialog === "gitPushUpstream"
+        titleText: translator.t("git.push_upstream.title")
+        messageText: translator.t("git.push_upstream.message")
+                     .replace("%1", window.pushUpstreamBranch)
+        actions: [
+            {
+                label: translator.t("git.push_upstream.confirm"),
+                primary: true,
+                action: function() {
+                    const branch = window.pushUpstreamBranch
+                    window.pushUpstreamBranch = ""
+                    window.activeDialog = ""
+                    controller.git.pushUpstream(branch)
+                    window.restoreFocus()
+                }
+            },
+            {
+                label: translator.t("dialog.cancel"),
+                action: function() {
+                    window.pushUpstreamBranch = ""
+                    window.activeDialog = ""
+                    window.restoreFocus()
+                }
+            }
+        ]
+    }
+
     TextInputDialog {
         id: nameDialog
         visible: window.activeDialog === "vaultName"
@@ -1140,14 +1243,14 @@ ApplicationWindow {
         objectName: "quickSwitcher"
         anchors.fill: parent
         onAccepted: function(relPath) { controller.openVaultFile(relPath) }
-        onClosed: if (window.activeDialog.length === 0) window.restoreFocus()
+        onClosed: if (window.activeDialog.length === 0 && !controller.git.askpassVisible) window.restoreFocus()
     }
 
     VaultSearch {
         id: vaultSearch
         objectName: "vaultSearch"
         anchors.fill: parent
-        onClosed: if (window.activeDialog.length === 0) window.restoreFocus()
+        onClosed: if (window.activeDialog.length === 0 && !controller.git.askpassVisible) window.restoreFocus()
     }
 
     TemplatePicker {
@@ -1155,7 +1258,7 @@ ApplicationWindow {
         objectName: "templatePicker"
         anchors.fill: parent
         onAccepted: function(templateRel) { window.templateChosen(templateRel) }
-        onClosed: if (window.activeDialog.length === 0) window.restoreFocus()
+        onClosed: if (window.activeDialog.length === 0 && !controller.git.askpassVisible) window.restoreFocus()
     }
 
     IconPicker {
@@ -1164,10 +1267,40 @@ ApplicationWindow {
         anchors.fill: parent
         onAccepted: function(iconName) {
             controller.setNoteIcon(iconPicker.targetRel, iconName, iconPicker.targetIsDir)
-            if (window.activeDialog.length === 0)
+            if (window.activeDialog.length === 0 && !controller.git.askpassVisible)
                 window.restoreFocus()
         }
-        onClosed: if (window.activeDialog.length === 0) window.restoreFocus()
+        onClosed: if (window.activeDialog.length === 0 && !controller.git.askpassVisible) window.restoreFocus()
+    }
+
+    GitCommitDialog {
+        id: gitCommitDialog
+        objectName: "gitCommitDialog"
+        visible: window.activeDialog === "gitCommit"
+        stagedCount: controller.git.stagedCount
+        changeCount: controller.git.changeCount
+        conflictedCount: controller.git.conflictedCount
+        busy: controller.git.busy
+        onAccepted: function(message) {
+            window.activeDialog = ""
+            controller.git.commit(message)
+            window.restoreFocus()
+        }
+        onCancelled: {
+            window.activeDialog = ""
+            window.restoreFocus()
+        }
+    }
+
+    GitDiffOverlay {
+        id: gitDiff
+        objectName: "gitDiffOverlay"
+        onClosed: if (window.activeDialog.length === 0 && !controller.git.askpassVisible) window.restoreFocus()
+    }
+
+    GitAskpassDialog {
+        id: gitAskpassDialog
+        objectName: "gitAskpassDialog"
     }
 
     Rectangle {
@@ -1232,6 +1365,20 @@ ApplicationWindow {
     }
 
     Connections {
+        target: controller.git
+        function onPushUpstreamRequested(branch) {
+            if (window.activeDialog.length === 0 && !controller.git.askpassVisible && !gitDiff.visible) {
+                window.pushUpstreamBranch = branch
+                window.activeDialog = "gitPushUpstream"
+            }
+        }
+        function onMergeConflictDetected() {
+            if (window.activeDialog.length === 0 && !controller.git.askpassVisible && !gitDiff.visible)
+                gitDiff.open()
+        }
+    }
+
+    Connections {
         target: controller
         function onEditorChanged() {
             if (controller.editorOpen) {
@@ -1239,12 +1386,12 @@ ApplicationWindow {
             } else {
                 if (controller.search.active)
                     controller.search.close()
-                if (controller.vaultOpen && window.activeDialog.length === 0)
+                if (controller.vaultOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible)
                     Qt.callLater(function() { window.restoreFocus() })
             }
         }
         function onPendingVaultOpenChanged() {
-            if (controller.pendingVaultOpen && window.activeDialog.length === 0) {
+            if (controller.pendingVaultOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible) {
                 window.pendingBack = false
                 window.pendingClose = false
                 window.pendingCloseFile = false
@@ -1255,7 +1402,7 @@ ApplicationWindow {
             if (controller.vaultOpen) {
                 window.sidebarVisible = true
                 vaultTree.setMode(0)
-                if (!controller.editorOpen && window.activeDialog.length === 0 && !controller.encodingChoiceVisible)
+                if (!controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !controller.encodingChoiceVisible)
                     Qt.callLater(function() { window.restoreFocus() })
             }
         }
@@ -1265,7 +1412,7 @@ ApplicationWindow {
         target: controller.vault
         function onConflictActiveChanged() {
             if (controller.vault.conflictActive) {
-                if (window.activeDialog.length === 0)
+                if (window.activeDialog.length === 0 && !controller.git.askpassVisible)
                     window.activeDialog = "vaultConflict"
             } else if (window.activeDialog === "vaultConflict") {
                 window.activeDialog = ""
@@ -1274,7 +1421,7 @@ ApplicationWindow {
         }
         function onPendingDeleteChanged() {
             if (controller.vault.pendingDeleteActive) {
-                if (window.activeDialog.length === 0)
+                if (window.activeDialog.length === 0 && !controller.git.askpassVisible)
                     window.activeDialog = "vaultDelete"
             } else if (window.activeDialog === "vaultDelete") {
                 window.activeDialog = ""
