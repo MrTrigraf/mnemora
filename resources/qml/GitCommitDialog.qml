@@ -16,7 +16,7 @@ Rectangle {
 
     anchors.fill: parent
     z: 230
-    color: theme.tint(Qt.black, 0.55)
+    color: theme.tint(Qt.black, 0.58)
 
     onVisibleChanged: {
         if (visible) {
@@ -61,8 +61,8 @@ Rectangle {
     }
 
     DialogBackground {
-        width: Math.min(parent.width - 48, 480)
-        height: column.implicitHeight + 44
+        width: Math.min(parent.width - 48, 540)
+        height: Math.min(parent.height - 48, column.implicitHeight + 48)
         anchors.centerIn: parent
 
         ColumnLayout {
@@ -70,43 +70,101 @@ Rectangle {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
-            anchors.margins: 22
+            anchors.margins: 24
             spacing: 12
 
-            Text {
+            RowLayout {
                 Layout.fillWidth: true
-                text: translator.t("git.commit.title")
-                color: theme.brightForeground
-                font.pixelSize: Math.round(theme.textSize * 1.333)
-                font.weight: Font.Bold
-                wrapMode: Text.WordWrap
-            }
+                spacing: 8
 
-            Text {
-                Layout.fillWidth: true
-                text: root.summaryText()
-                textFormat: Text.PlainText
-                color: root.conflictedCount > 0 ? theme.red : theme.secondaryForeground
-                font.pixelSize: theme.textSize
-                wrapMode: Text.Wrap
+                Text {
+                    Layout.fillWidth: true
+                    text: translator.t("git.commit.title")
+                    color: theme.brightForeground
+                    font.pixelSize: Math.round(theme.textSize * 1.4)
+                    font.weight: Font.Bold
+                    elide: Text.ElideRight
+                }
+
+                FooterIconButton {
+                    iconName: "close"
+                    iconColor: theme.secondaryForeground
+                    opacity: 0.8
+                    tooltip: translator.t("dialog.cancel")
+                    onClicked: root.cancel()
+                }
             }
 
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 112
-                color: theme.background
+                Layout.preferredHeight: summaryRow.implicitHeight + 16
+                color: theme.darkBackground
                 border.width: 1
-                border.color: messageArea.activeFocus ? theme.accent : theme.tint(theme.foreground, 0.2)
-                radius: theme.radius
+                border.color: theme.tint(theme.foreground, 0.1)
+                radius: Math.min(4, theme.radius)
+
+                RowLayout {
+                    id: summaryRow
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    anchors.leftMargin: 10
+                    spacing: 8
+
+                    LineIcon {
+                        Layout.preferredWidth: 15
+                        Layout.preferredHeight: 15
+                        name: root.conflictedCount > 0 ? "warning" : "git-commit"
+                        color: root.conflictedCount > 0 ? theme.conflict : theme.secondaryForeground
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: root.summaryText()
+                        textFormat: Text.PlainText
+                        color: root.conflictedCount > 0 ? theme.red : theme.foreground
+                        font.pixelSize: theme.textSize
+                        wrapMode: Text.Wrap
+                    }
+                }
+            }
+
+            Text {
+                text: translator.t("git.commit.message_label")
+                color: theme.secondaryForeground
+                font.pixelSize: Math.max(10, theme.textSize - 1)
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 132
+                color: theme.darkBackground
+                border.width: 1
+                border.color: messageArea.activeFocus ? theme.accent : theme.tint(theme.foreground, 0.16)
+                radius: Math.min(4, theme.radius)
+
+                Text {
+                    visible: messageArea.text.length === 0
+                    x: messageArea.leftPadding
+                    y: messageArea.topPadding
+                    width: parent.width - messageArea.leftPadding - messageArea.rightPadding
+                    text: translator.t("git.commit.placeholder")
+                    textFormat: Text.PlainText
+                    color: theme.secondaryForeground
+                    opacity: 0.65
+                    font: messageArea.font
+                    wrapMode: Text.Wrap
+                }
 
                 TextArea {
                     id: messageArea
                     anchors.fill: parent
-                    anchors.margins: 2
+                    padding: 0
+                    leftPadding: 10
+                    rightPadding: 10
+                    topPadding: 8
+                    bottomPadding: 8
                     background: null
                     color: theme.foreground
-                    placeholderText: translator.t("git.commit.placeholder")
-                    placeholderTextColor: theme.secondaryForeground
                     font.pixelSize: theme.textSize
                     selectionColor: theme.tint(theme.accent, 0.35)
                     selectedTextColor: theme.brightForeground
@@ -128,11 +186,16 @@ Rectangle {
 
             RowLayout {
                 Layout.fillWidth: true
-                Layout.alignment: Qt.AlignRight
-                Layout.topMargin: 4
                 spacing: 8
 
-                Item { Layout.fillWidth: true }
+                Text {
+                    Layout.fillWidth: true
+                    text: translator.t("git.commit.hint")
+                    color: theme.secondaryForeground
+                    opacity: 0.45
+                    font.pixelSize: Math.max(10, theme.textSize - 1)
+                    elide: Text.ElideRight
+                }
 
                 DialogButton {
                     text: translator.t("dialog.cancel")

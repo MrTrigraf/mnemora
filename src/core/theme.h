@@ -16,6 +16,7 @@ class Theme : public QObject {
     Q_PROPERTY(bool usingFallback READ usingFallback NOTIFY changed)
     Q_PROPERTY(bool light READ light NOTIFY changed)
     Q_PROPERTY(int textSize READ textSize NOTIFY changed)
+    Q_PROPERTY(qreal textScale READ textScale WRITE setTextScale NOTIFY changed)
     Q_PROPERTY(int radius READ radius NOTIFY changed)
     Q_PROPERTY(QVariantMap syntaxColors READ syntaxColors NOTIFY changed)
     Q_PROPERTY(QVariantMap paletteColors READ paletteColors NOTIFY changed)
@@ -54,7 +55,9 @@ public:
     QString warning() const { return m_warning; }
     bool usingFallback() const { return m_usingFallback; }
     bool light() const { return m_light; }
-    int textSize() const { return 12; }
+    int textSize() const { return qBound(8, qRound(12.0 * m_textScale), 48); }
+    qreal textScale() const { return m_textScale; }
+    void setTextScale(qreal scale);
     int radius() const { return 0; }
     QVariantMap syntaxColors() const;
     QVariantMap paletteColors() const;
@@ -102,6 +105,7 @@ private:
     QString m_warning;
     bool m_usingFallback = true;
     bool m_light = false;
+    qreal m_textScale = 1.0;
 
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;

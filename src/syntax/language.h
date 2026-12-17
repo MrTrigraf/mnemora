@@ -25,7 +25,23 @@ enum class LanguageId {
     Html,
     Css,
     Sql,
-    Markdown
+    Markdown,
+    TypeScript,
+    Kotlin,
+    Swift,
+    Dart,
+    Scala,
+    R,
+    PowerShell,
+    Dockerfile,
+    Makefile,
+    Nginx,
+    GraphQL,
+    Protobuf,
+    Terraform,
+    Elixir,
+    Haskell,
+    Zig
 };
 
 class LanguageRegistry {

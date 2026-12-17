@@ -121,11 +121,25 @@ Item {
 
                 Text {
                     Layout.fillWidth: true
-                    text: translator.t("editor.big_file_banner")
+                    text: controller.largeFileHighlighting
+                          ? translator.t("editor.big_file_banner_highlight")
+                          : translator.t("editor.big_file_banner")
                     textFormat: Text.PlainText
                     color: theme.foreground
                     font.pixelSize: theme.textSize
                     wrapMode: Text.Wrap
+                }
+
+                DialogButton {
+                    visible: controller.languageId !== "plain"
+                    text: controller.largeFileHighlighting
+                          ? translator.t("editor.disable_highlighting")
+                          : translator.t("editor.enable_highlighting")
+                    enabled: !root.blocked
+                    onClicked: {
+                        controller.toggleLargeFileHighlighting()
+                        root.focusEditor()
+                    }
                 }
             }
         }
@@ -257,22 +271,25 @@ Item {
             }
         }
 
-        SearchBar {
-            id: searchBar
-            visible: controller.search.active
-            enabled: !controller.search.replaceAllConfirmVisible && !root.blocked
-            Layout.fillWidth: true
-            Layout.preferredHeight: visible ? implicitHeight : 0
-            onCloseRequested: {
-                controller.search.close()
-                root.focusEditor()
-            }
-        }
-
         Item {
             id: editorArea
             Layout.fillWidth: true
             Layout.fillHeight: true
+
+            SearchBar {
+                id: searchBar
+                visible: controller.search.active
+                enabled: !controller.search.replaceAllConfirmVisible && !root.blocked
+                anchors.top: parent.top
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.topMargin: 10
+                width: Math.min(parent.width - 24, Math.round(560 * theme.textScale))
+                z: 110
+                onCloseRequested: {
+                    controller.search.close()
+                    root.focusEditor()
+                }
+            }
 
             Editor {
                 id: editor
@@ -282,6 +299,11 @@ Item {
                 focus: enabled && visible
                 document: controller.document
                 languageId: controller.languageId
+                lineNumbersVisible: controller.languageId === "markdown"
+                                    ? settings.showLineNumbersMarkdown
+                                    : settings.showLineNumbersCode
+                largeFileHighlightingEnabled: controller.largeFileHighlighting
+                frontmatterLabel: translator.t("markdown.properties")
                 syntaxColors: theme.syntaxColors
                 paletteColors: theme.paletteColors
                 notes: controller.notes
@@ -290,7 +312,7 @@ Item {
                 foregroundColor: theme.foreground
                 selectionColor: theme.tint(theme.accent, 0.35)
                 caretColor: theme.accent
-                currentLineColor: theme.tint(theme.foreground, 0.05)
+                currentLineColor: theme.tint(theme.foreground, 0.07)
                 matchColor: theme.tint(theme.accent, 0.18)
                 currentMatchColor: theme.tint(theme.accent, 0.45)
                 fontPixelSize: theme.textSize

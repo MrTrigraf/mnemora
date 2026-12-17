@@ -2,6 +2,7 @@
 
 #include <QSet>
 #include <QString>
+#include <initializer_list>
 
 namespace {
 
@@ -23,6 +24,7 @@ struct CLikeConfig {
     bool dollarVariables = false;
     bool preprocessor = false;
     bool annotations = false;
+    bool dashLineComment = false;
 };
 
 const QSet<QString> &cppKeywords()
@@ -384,6 +386,11 @@ LexerState lexCLike(const QString &line, const LexerState &inputState, QVector<T
             appendToken(tokens, i, n - i, TokenKind::Comment);
             break;
         }
+        if (config.dashLineComment && c == QLatin1Char('-') && i + 1 < n
+            && line.at(i + 1) == QLatin1Char('-')) {
+            appendToken(tokens, i, n - i, TokenKind::Comment);
+            break;
+        }
         if (config.hashLineComment && c == QLatin1Char('#')) {
             appendToken(tokens, i, n - i, TokenKind::Comment);
             break;
@@ -522,6 +529,299 @@ LexerState lexCLike(const QString &line, const LexerState &inputState, QVector<T
     return state;
 }
 
+QSet<QString> makeWords(std::initializer_list<const char *> list)
+{
+    QSet<QString> words;
+    for (const char *word : list)
+        words.insert(QString::fromLatin1(word));
+    return words;
+}
+
+const QSet<QString> &typescriptKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "abstract", "any", "as", "asserts", "async", "await", "bigint", "boolean", "break",
+        "case", "catch", "class", "const", "constructor", "continue", "debugger", "declare",
+        "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally",
+        "for", "from", "function", "get", "if", "implements", "import", "in", "infer",
+        "instanceof", "interface", "is", "keyof", "let", "module", "namespace", "never", "new",
+        "null", "number", "object", "of", "override", "private", "protected", "public",
+        "readonly", "return", "satisfies", "set", "static", "string", "super", "switch",
+        "symbol", "this", "throw", "true", "try", "type", "typeof", "undefined", "unique",
+        "unknown", "var", "void", "while", "with", "yield"
+    });
+    return words;
+}
+
+const QSet<QString> &typescriptTypes()
+{
+    static const QSet<QString> words = makeWords({
+        "Array", "Record", "Partial", "Required", "Readonly", "Pick", "Omit", "Promise",
+        "Map", "Set", "Date", "Error", "RegExp", "Function", "Symbol", "Object"
+    });
+    return words;
+}
+
+const QSet<QString> &kotlinKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "abstract", "actual", "annotation", "as", "break", "by", "catch", "class", "companion",
+        "const", "constructor", "continue", "crossinline", "data", "do", "else", "enum",
+        "expect", "external", "false", "final", "finally", "for", "fun", "get", "if", "import",
+        "in", "infix", "init", "inline", "inner", "interface", "internal", "is", "lateinit",
+        "noinline", "object", "open", "operator", "out", "override", "package", "private",
+        "protected", "public", "reified", "return", "sealed", "set", "super", "suspend",
+        "tailrec", "this", "throw", "true", "try", "typealias", "val", "var", "vararg", "when",
+        "where", "while"
+    });
+    return words;
+}
+
+const QSet<QString> &kotlinTypes()
+{
+    static const QSet<QString> words = makeWords({
+        "Boolean", "Byte", "Short", "Int", "Long", "Float", "Double", "Char", "String", "Any",
+        "Unit", "Nothing", "Array", "List", "MutableList", "Map", "MutableMap", "Set",
+        "MutableSet", "Pair", "Triple"
+    });
+    return words;
+}
+
+const QSet<QString> &swiftKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "actor", "as", "associatedtype", "async", "await", "break", "case", "catch", "class",
+        "continue", "default", "defer", "deinit", "do", "else", "enum", "extension", "fallthrough",
+        "false", "fileprivate", "final", "for", "func", "guard", "if", "import", "in", "init",
+        "inout", "internal", "is", "lazy", "let", "mutating", "new", "nil", "nonmutating", "open",
+        "operator", "override", "private", "protocol", "public", "repeat", "rethrows", "return",
+        "self", "Self", "static", "struct", "subscript", "super", "switch", "throw", "throws",
+        "true", "try", "typealias", "unowned", "var", "weak", "where", "while"
+    });
+    return words;
+}
+
+const QSet<QString> &swiftTypes()
+{
+    static const QSet<QString> words = makeWords({
+        "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt32", "UInt64", "Float", "Double",
+        "Bool", "String", "Character", "Array", "Dictionary", "Set", "Optional", "Result",
+        "Void", "Any", "AnyObject", "Error"
+    });
+    return words;
+}
+
+const QSet<QString> &dartKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "abstract", "as", "assert", "async", "await", "break", "case", "catch", "class", "const",
+        "continue", "covariant", "default", "do", "dynamic", "else", "enum", "export", "extends",
+        "extension", "external", "factory", "false", "final", "finally", "for", "Function", "get",
+        "if", "implements", "import", "in", "is", "late", "library", "mixin", "new", "null", "on",
+        "operator", "part", "required", "rethrow", "return", "set", "show", "static", "super",
+        "switch", "sync", "this", "throw", "true", "try", "typedef", "var", "void", "while",
+        "with", "yield"
+    });
+    return words;
+}
+
+const QSet<QString> &dartTypes()
+{
+    static const QSet<QString> words = makeWords({
+        "int", "double", "num", "bool", "String", "List", "Map", "Set", "Iterable", "Future",
+        "Stream", "Object", "Null", "Never"
+    });
+    return words;
+}
+
+const QSet<QString> &scalaKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "abstract", "case", "catch", "class", "def", "do", "else", "enum", "export", "extends",
+        "false", "final", "finally", "for", "forSome", "given", "if", "implicit", "import", "in",
+        "inline", "lazy", "match", "new", "null", "object", "opaque", "open", "override",
+        "package", "private", "protected", "return", "sealed", "super", "then", "this", "throw",
+        "trait", "transparent", "true", "try", "type", "using", "val", "var", "while", "with",
+        "yield", "end"
+    });
+    return words;
+}
+
+const QSet<QString> &scalaTypes()
+{
+    static const QSet<QString> words = makeWords({
+        "Int", "Long", "Double", "Float", "Boolean", "Char", "String", "Unit", "Any", "Nothing",
+        "AnyRef", "List", "Seq", "Set", "Map", "Option", "Either", "Future", "Array"
+    });
+    return words;
+}
+
+const QSet<QString> &rKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "if", "else", "repeat", "while", "function", "for", "in", "next", "break", "return",
+        "true", "false", "TRUE", "FALSE", "NULL", "NA", "NaN", "Inf", "library", "require"
+    });
+    return words;
+}
+
+const QSet<QString> &rTypes()
+{
+    static const QSet<QString> words = makeWords({
+        "character", "numeric", "integer", "logical", "complex", "list", "data.frame", "vector",
+        "matrix", "factor"
+    });
+    return words;
+}
+
+const QSet<QString> &powershellKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "begin", "break", "catch", "class", "continue", "do", "else", "elseif", "end", "enum",
+        "exit", "filter", "finally", "for", "foreach", "function", "if", "in", "param", "process",
+        "return", "switch", "throw", "trap", "try", "until", "using", "while", "true", "false",
+        "null"
+    });
+    return words;
+}
+
+const QSet<QString> &powershellTypes()
+{
+    static const QSet<QString> words = makeWords({
+        "string", "int", "long", "bool", "double", "decimal", "object", "array", "hashtable",
+        "void"
+    });
+    return words;
+}
+
+const QSet<QString> &dockerfileKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "FROM", "RUN", "CMD", "LABEL", "MAINTAINER", "EXPOSE", "ENV", "ADD", "COPY", "ENTRYPOINT",
+        "VOLUME", "USER", "WORKDIR", "ARG", "ONBUILD", "STOPSIGNAL", "HEALTHCHECK", "SHELL", "AS"
+    });
+    return words;
+}
+
+const QSet<QString> &makefileKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "include", "-include", "define", "endef", "ifeq", "ifneq", "ifdef", "ifndef", "else",
+        "endif", "export", "unexport", "override", "private", "undefine", "vpath"
+    });
+    return words;
+}
+
+const QSet<QString> &nginxKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "events", "http", "server", "location", "upstream", "map", "geo", "types", "if", "return",
+        "rewrite", "set", "proxy_pass", "fastcgi_pass", "uwsgi_pass", "scgi_pass", "grpc_pass",
+        "include", "listen", "server_name", "root", "index", "try_files", "error_page", "add_header",
+        "ssl_certificate", "ssl_certificate_key", "client_max_body_size", "gzip", "worker_processes",
+        "worker_connections", "user", "pid", "error_log", "access_log", "sendfile",
+        "keepalive_timeout"
+    });
+    return words;
+}
+
+const QSet<QString> &graphqlKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "query", "mutation", "subscription", "fragment", "on", "type", "interface", "union", "enum",
+        "input", "scalar", "schema", "extend", "directive", "implements", "true", "false", "null"
+    });
+    return words;
+}
+
+const QSet<QString> &protobufKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "syntax", "package", "import", "option", "message", "enum", "service", "rpc", "returns",
+        "repeated", "optional", "required", "oneof", "reserved", "extend", "map", "stream", "weak",
+        "public"
+    });
+    return words;
+}
+
+const QSet<QString> &protobufTypes()
+{
+    static const QSet<QString> words = makeWords({
+        "double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32",
+        "fixed64", "sfixed32", "sfixed64", "bool", "string", "bytes"
+    });
+    return words;
+}
+
+const QSet<QString> &terraformKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "resource", "data", "variable", "output", "module", "provider", "terraform", "locals",
+        "for", "in", "if", "else", "dynamic", "lifecycle", "count", "for_each", "depends_on",
+        "true", "false", "null"
+    });
+    return words;
+}
+
+const QSet<QString> &terraformTypes()
+{
+    static const QSet<QString> words = makeWords({
+        "string", "number", "bool", "list", "map", "object", "set", "tuple", "any"
+    });
+    return words;
+}
+
+const QSet<QString> &elixirKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "defmodule", "def", "defp", "defmacro", "defstruct", "defprotocol", "defimpl", "defdelegate",
+        "do", "end", "if", "else", "unless", "case", "cond", "with", "for", "fn", "when", "import",
+        "alias", "use", "require", "true", "false", "nil", "and", "or", "not", "in", "raise", "try",
+        "catch", "rescue", "after", "receive", "send"
+    });
+    return words;
+}
+
+const QSet<QString> &haskellKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "module", "import", "qualified", "as", "hiding", "where", "data", "newtype", "type", "class",
+        "instance", "deriving", "do", "let", "in", "if", "then", "else", "case", "of", "default",
+        "family", "forall", "infix", "infixl", "infixr", "foreign"
+    });
+    return words;
+}
+
+const QSet<QString> &haskellTypes()
+{
+    static const QSet<QString> words = makeWords({
+        "Int", "Integer", "Float", "Double", "Bool", "Char", "String", "Maybe", "Either", "IO",
+        "Array", "List"
+    });
+    return words;
+}
+
+const QSet<QString> &zigKeywords()
+{
+    static const QSet<QString> words = makeWords({
+        "const", "var", "fn", "struct", "enum", "union", "error", "pub", "if", "else", "switch",
+        "while", "for", "return", "break", "continue", "defer", "errdefer", "try", "catch",
+        "orelse", "and", "or", "null", "undefined", "true", "false", "comptime", "inline", "export",
+        "extern", "test", "usingnamespace", "async", "await", "suspend", "resume", "nosuspend",
+        "align", "linksection", "callconv"
+    });
+    return words;
+}
+
+const QSet<QString> &zigTypes()
+{
+    static const QSet<QString> words = makeWords({
+        "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "usize", "isize",
+        "f16", "f32", "f64", "f128", "bool", "void", "anyopaque", "type", "anyerror", "noreturn"
+    });
+    return words;
+}
+
 } // namespace
 
 namespace LexerDetail {
@@ -592,6 +892,178 @@ LexerState lexPhp(const QString &line, const LexerState &state, QVector<Token> *
     config.hashLineComment = true;
     config.dollarVariables = true;
     config.capitalizedTypes = false;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexTypeScript(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &typescriptKeywords();
+    config.types = &typescriptTypes();
+    config.backtick = true;
+    config.capitalizedTypes = true;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexKotlin(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &kotlinKeywords();
+    config.types = &kotlinTypes();
+    config.annotations = true;
+    config.backtick = true;
+    config.backtickRaw = true;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexSwift(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &swiftKeywords();
+    config.types = &swiftTypes();
+    config.annotations = true;
+    config.capitalizedTypes = true;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexDart(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &dartKeywords();
+    config.types = &dartTypes();
+    config.annotations = true;
+    config.capitalizedTypes = true;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexScala(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &scalaKeywords();
+    config.types = &scalaTypes();
+    config.annotations = true;
+    config.capitalizedTypes = true;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexR(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &rKeywords();
+    config.types = &rTypes();
+    config.slashLineComment = false;
+    config.blockComment = false;
+    config.hashLineComment = true;
+    config.capitalizedTypes = false;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexPowerShell(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &powershellKeywords();
+    config.types = &powershellTypes();
+    config.slashLineComment = false;
+    config.blockComment = false;
+    config.hashLineComment = true;
+    config.dollarVariables = true;
+    config.capitalizedTypes = false;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexDockerfile(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &dockerfileKeywords();
+    config.slashLineComment = false;
+    config.blockComment = false;
+    config.hashLineComment = true;
+    config.dollarVariables = true;
+    config.capitalizedTypes = false;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexMakefile(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &makefileKeywords();
+    config.slashLineComment = false;
+    config.blockComment = false;
+    config.hashLineComment = true;
+    config.capitalizedTypes = false;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexNginx(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &nginxKeywords();
+    config.slashLineComment = false;
+    config.blockComment = false;
+    config.hashLineComment = true;
+    config.capitalizedTypes = false;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexGraphQL(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &graphqlKeywords();
+    config.slashLineComment = false;
+    config.blockComment = false;
+    config.hashLineComment = true;
+    config.capitalizedTypes = true;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexProtobuf(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &protobufKeywords();
+    config.types = &protobufTypes();
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexTerraform(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &terraformKeywords();
+    config.types = &terraformTypes();
+    config.slashLineComment = false;
+    config.hashLineComment = true;
+    config.capitalizedTypes = false;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexElixir(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &elixirKeywords();
+    config.slashLineComment = false;
+    config.blockComment = false;
+    config.hashLineComment = true;
+    config.capitalizedTypes = true;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexHaskell(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &haskellKeywords();
+    config.types = &haskellTypes();
+    config.slashLineComment = false;
+    config.blockComment = false;
+    config.dashLineComment = true;
+    config.capitalizedTypes = true;
+    return lexCLike(line, state, tokens, config);
+}
+
+LexerState lexZig(const QString &line, const LexerState &state, QVector<Token> *tokens)
+{
+    CLikeConfig config;
+    config.keywords = &zigKeywords();
+    config.types = &zigTypes();
+    config.capitalizedTypes = true;
     return lexCLike(line, state, tokens, config);
 }
 

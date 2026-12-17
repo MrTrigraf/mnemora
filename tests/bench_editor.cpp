@@ -42,7 +42,7 @@ int main(int argc, char **argv)
         sizes = {1, 10, 50, 100};
 
     QTextStream out(stdout);
-    out << "size_mib\tchars\tlines\topen_ms\tedit50_ms\tviewport2000_ms\tserialize_ms\tsearch_ms\thighlight_ms\n";
+    out << "size_mib\tchars\tlines\topen_ms\tedit50_ms\tviewport2000_ms\tserialize_ms\tsearch_ms\thighlight_ms\thighlight_forced_ms\n";
 
     for (int mib : sizes) {
         const qint64 target = static_cast<qint64>(mib) * 1024 * 1024;
@@ -109,7 +109,19 @@ int main(int argc, char **argv)
             highlightChecksum += highlighter.tokensForLine(line).size();
         const qreal highlightMs = static_cast<qreal>(timer.nsecsElapsed()) / 1e6;
 
-        if (checksum < 0 || serialized.isEmpty() || searchChecksum < 0 || highlightChecksum < 0)
+        timer.restart();
+        Highlighter forcedHighlighter;
+        forcedHighlighter.setDocument(&document);
+        forcedHighlighter.setLanguage(LanguageId::Cpp);
+        forcedHighlighter.setLargeFileOverride(true);
+        forcedHighlighter.requestLines(0, lastViewportLine);
+        qint64 forcedHighlightChecksum = 0;
+        for (int line = 0; line <= lastViewportLine; ++line)
+            forcedHighlightChecksum += forcedHighlighter.tokensForLine(line).size();
+        const qreal forcedHighlightMs = static_cast<qreal>(timer.nsecsElapsed()) / 1e6;
+
+        if (checksum < 0 || serialized.isEmpty() || searchChecksum < 0 || highlightChecksum < 0
+            || forcedHighlightChecksum < 0)
             return 2;
 
         out << mib << '\t' << document.length() << '\t' << document.lineCount() << '\t'
@@ -118,7 +130,8 @@ int main(int argc, char **argv)
             << QString::number(viewportMs, 'f', 2) << '\t'
             << QString::number(serializeMs, 'f', 1) << '\t'
             << QString::number(searchMs, 'f', 2) << '\t'
-            << QString::number(highlightMs, 'f', 2) << '\n';
+            << QString::number(highlightMs, 'f', 2) << '\t'
+            << QString::number(forcedHighlightMs, 'f', 2) << '\n';
         out.flush();
     }
     return 0;

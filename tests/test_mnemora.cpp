@@ -23,8 +23,12 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QFontDatabase>
+#include <QFontMetricsF>
 #include <QImage>
 #include <QInputMethodEvent>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QPainter>
 #include <QKeyEvent>
 #include <QLocalServer>
@@ -32,7 +36,9 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQmlContext>
+#include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QRegularExpression>
@@ -40,6 +46,7 @@
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QtTest>
+#include <cmath>
 #include <qqml.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -201,6 +208,9 @@ private slots:
     void invalidThemeFallsBack();
     void brokenSymlinkFallsBack();
     void themeReloadsOnFileChange();
+    void themeSymlinkRetargets();
+    void translatorCatalogsMatch();
+    void fileBrowserNavigatesAndCreatesFolder();
     void settingsRecentFoldersPersist();
     void controllerSelectionsAndErrors();
     void translatorFollowsLocale();
@@ -338,10 +348,109 @@ void TestMnemora::themeReloadsOnFileChange()
     QCOMPARE(theme.accent(), QColor(QStringLiteral("#FF0000")));
     QSignalSpy spy(&theme, &Theme::changed);
 
+    QQmlEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+    QQmlComponent component(&engine);
+    component.setData("import QtQuick\nQtObject { property color accent: theme.accent; property color bg: theme.background }",
+                      QUrl());
+    QScopedPointer<QObject> probe(component.create());
+    QVERIFY(probe);
+    QCOMPARE(probe->property("accent").value<QColor>(), QColor(QStringLiteral("#FF0000")));
+    QCOMPARE(probe->property("bg").value<QColor>(), QColor(QStringLiteral("#101010")));
+
     QVERIFY(writeTextFile(themePath, externalThemeJson(QStringLiteral("#00FF00"), QStringLiteral("renamed"))));
     QTRY_VERIFY_WITH_TIMEOUT(spy.count() > 0, 4000);
     QTRY_COMPARE_WITH_TIMEOUT(theme.accent(), QColor(QStringLiteral("#00FF00")), 4000);
+    QTRY_COMPARE_WITH_TIMEOUT(probe->property("accent").value<QColor>(), QColor(QStringLiteral("#00FF00")),
+                              4000);
     QCOMPARE(theme.name(), QStringLiteral("renamed"));
+
+    QVERIFY(writeTextFile(themePath, "not json"));
+    QTRY_VERIFY_WITH_TIMEOUT(theme.usingFallback(), 4000);
+    QVERIFY(!theme.warning().isEmpty());
+    QCOMPARE(theme.accent(), QColor(QStringLiteral("#FFD60A")));
+
+    QVERIFY(writeTextFile(themePath, externalThemeJson(QStringLiteral("#0000FF"), QStringLiteral("restored"))));
+    QTRY_COMPARE_WITH_TIMEOUT(theme.accent(), QColor(QStringLiteral("#0000FF")), 4000);
+    QTRY_VERIFY_WITH_TIMEOUT(!theme.usingFallback(), 4000);
+    QVERIFY(theme.warning().isEmpty());
+}
+
+void TestMnemora::themeSymlinkRetargets()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString themeA = dir.filePath(QStringLiteral("a.json"));
+    const QString themeB = dir.filePath(QStringLiteral("b.json"));
+    const QString linkPath = dir.filePath(QStringLiteral("theme.json"));
+    QVERIFY(writeTextFile(themeA, externalThemeJson(QStringLiteral("#112233"), QStringLiteral("a"))));
+    QVERIFY(writeTextFile(themeB, externalThemeJson(QStringLiteral("#445566"), QStringLiteral("b"))));
+    if (!QFile::link(themeA, linkPath))
+        QSKIP("Symlinks are not supported on this filesystem");
+
+    Theme theme(linkPath);
+    QCOMPARE(theme.accent(), QColor(QStringLiteral("#112233")));
+    QCOMPARE(theme.name(), QStringLiteral("a"));
+
+    QVERIFY(QFile::remove(linkPath));
+    QVERIFY(QFile::link(themeB, linkPath));
+    QTRY_COMPARE_WITH_TIMEOUT(theme.accent(), QColor(QStringLiteral("#445566")), 4000);
+    QCOMPARE(theme.name(), QStringLiteral("b"));
+    QVERIFY(!theme.usingFallback());
+}
+
+void TestMnemora::translatorCatalogsMatch()
+{
+    const auto readCatalog = [](const QString &path) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly))
+            return QJsonObject();
+        return QJsonDocument::fromJson(file.readAll()).object();
+    };
+    const QJsonObject en = readCatalog(QStringLiteral(":/i18n/en.json"));
+    const QJsonObject ru = readCatalog(QStringLiteral(":/i18n/ru.json"));
+    QVERIFY(!en.isEmpty());
+    QVERIFY(!ru.isEmpty());
+    QCOMPARE(en.keys(), ru.keys());
+    for (auto it = en.constBegin(); it != en.constEnd(); ++it) {
+        QVERIFY2(it.value().isString() && !it.value().toString().isEmpty(), qPrintable(it.key()));
+        QVERIFY2(ru.value(it.key()).isString() && !ru.value(it.key()).toString().isEmpty(),
+                 qPrintable(it.key()));
+    }
+    Translator ruTranslator(QStringLiteral("ru_RU"));
+    Translator enTranslator(QStringLiteral("en_US"));
+    QVERIFY(ruTranslator.t(QStringLiteral("git.commit.title")) != QStringLiteral("git.commit.title"));
+    QVERIFY(enTranslator.t(QStringLiteral("git.commit.title")) != QStringLiteral("git.commit.title"));
+    QVERIFY(ruTranslator.t(QStringLiteral("git.commit.title")) != enTranslator.t(QStringLiteral("git.commit.title")));
+}
+
+void TestMnemora::fileBrowserNavigatesAndCreatesFolder()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir().mkpath(dir.filePath(QStringLiteral("parent/child"))));
+    QVERIFY(writeTextFile(dir.filePath(QStringLiteral("parent/file.txt")), "x"));
+
+    FileBrowser browser;
+    QVERIFY(browser.setPath(dir.filePath(QStringLiteral("parent"))));
+    QCOMPARE(browser.currentPath(), QFileInfo(dir.filePath(QStringLiteral("parent"))).canonicalFilePath());
+    QVERIFY(browser.entries().size() >= 2);
+    QVERIFY(browser.breadcrumbs().size() >= 2);
+    QCOMPARE(browser.entries().first().toMap().value(QStringLiteral("name")).toString(),
+             QStringLiteral("child"));
+    QVERIFY(browser.entries().first().toMap().value(QStringLiteral("isDir")).toBool());
+
+    QCOMPARE(browser.createFolder(QStringLiteral("new-dir")), QString());
+    QVERIFY(QFileInfo(browser.currentPath() + QStringLiteral("/new-dir")).isDir());
+    QCOMPARE(browser.createFolder(QStringLiteral("new-dir")), QStringLiteral("error.vault.name_exists"));
+    QCOMPARE(browser.createFolder(QStringLiteral("../bad")), QStringLiteral("error.vault.invalid_name"));
+
+    QVERIFY(browser.setPath(browser.currentPath() + QStringLiteral("/child")));
+    QCOMPARE(browser.currentName(), QStringLiteral("child"));
+    browser.goUp();
+    QCOMPARE(browser.currentName(), QStringLiteral("parent"));
+    QVERIFY(browser.setPath(dir.filePath(QStringLiteral("parent/file.txt"))));
+    QCOMPARE(browser.currentName(), QStringLiteral("parent"));
 }
 
 void TestMnemora::settingsRecentFoldersPersist()
@@ -993,7 +1102,7 @@ void TestMnemora::editorItemInputUndoSelectionAndIme()
 void TestMnemora::languageRegistryDetectsAll()
 {
     const QVector<LanguageId> ids = LanguageRegistry::all();
-    QCOMPARE(ids.size(), 21);
+    QCOMPARE(ids.size(), 37);
     for (LanguageId id : ids) {
         const QString name = LanguageRegistry::name(id);
         QVERIFY(!name.isEmpty());
@@ -1008,7 +1117,22 @@ void TestMnemora::languageRegistryDetectsAll()
         {QStringLiteral("a.go"), LanguageId::Go},
         {QStringLiteral("a.py"), LanguageId::Python},
         {QStringLiteral("a.js"), LanguageId::JavaScript},
-        {QStringLiteral("a.tsx"), LanguageId::JavaScript},
+        {QStringLiteral("a.tsx"), LanguageId::TypeScript},
+        {QStringLiteral("a.kt"), LanguageId::Kotlin},
+        {QStringLiteral("a.swift"), LanguageId::Swift},
+        {QStringLiteral("a.dart"), LanguageId::Dart},
+        {QStringLiteral("a.scala"), LanguageId::Scala},
+        {QStringLiteral("a.r"), LanguageId::R},
+        {QStringLiteral("a.ps1"), LanguageId::PowerShell},
+        {QStringLiteral("a.dockerfile"), LanguageId::Dockerfile},
+        {QStringLiteral("a.mk"), LanguageId::Makefile},
+        {QStringLiteral("a.nginx"), LanguageId::Nginx},
+        {QStringLiteral("a.graphql"), LanguageId::GraphQL},
+        {QStringLiteral("a.proto"), LanguageId::Protobuf},
+        {QStringLiteral("a.tf"), LanguageId::Terraform},
+        {QStringLiteral("a.ex"), LanguageId::Elixir},
+        {QStringLiteral("a.hs"), LanguageId::Haskell},
+        {QStringLiteral("a.zig"), LanguageId::Zig},
         {QStringLiteral("a.java"), LanguageId::Java},
         {QStringLiteral("a.cs"), LanguageId::CSharp},
         {QStringLiteral("a.php"), LanguageId::Php},
@@ -1038,6 +1162,13 @@ void TestMnemora::languageRegistryDetectsAll()
     QCOMPARE(LanguageRegistry::detect(QStringLiteral(".bash_profile")), LanguageId::Shell);
     QCOMPARE(LanguageRegistry::detect(QStringLiteral(".editorconfig")), LanguageId::Ini);
     QCOMPARE(LanguageRegistry::detect(QStringLiteral(".gitconfig")), LanguageId::Ini);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("Dockerfile")), LanguageId::Dockerfile);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("Containerfile")), LanguageId::Dockerfile);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("Makefile")), LanguageId::Makefile);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("GNUmakefile")), LanguageId::Makefile);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("nginx.conf")), LanguageId::Nginx);
+    QCOMPARE(LanguageRegistry::fromName(QStringLiteral("bash")), LanguageId::Shell);
+    QCOMPARE(LanguageRegistry::fromName(QStringLiteral("ts")), LanguageId::TypeScript);
 
     QCOMPARE(LanguageRegistry::detect(QStringLiteral("script"),
                                       QStringLiteral("#!/usr/bin/env python3")),
@@ -1313,6 +1444,37 @@ void TestMnemora::lexersProduceRepresentativeTokens()
         QVERIFY(hasTokenKind(tokens, TokenKind::Code));
         QCOMPARE(state.mode, quint16(0));
     }
+    struct ExtraLexerCase {
+        LanguageId language;
+        const char *line;
+        TokenKind expected;
+    };
+    const ExtraLexerCase extraCases[] = {
+        {LanguageId::TypeScript, "interface User { readonly name: string; } // note", TokenKind::Keyword},
+        {LanguageId::TypeScript, "const x: number = 1; // note", TokenKind::Comment},
+        {LanguageId::Kotlin, "fun main() { val x: Int = 1 }", TokenKind::Function},
+        {LanguageId::Swift, "func greet(_ name: String) -> String { return name }", TokenKind::Type},
+        {LanguageId::Dart, "void main() { final s = \"hi\"; }", TokenKind::String},
+        {LanguageId::Scala, "object Main { def f(): Unit = 1 }", TokenKind::Type},
+        {LanguageId::R, "x <- c(1, 2) # note", TokenKind::Comment},
+        {LanguageId::PowerShell, "function Get-Item { param($Path) } # note", TokenKind::Keyword},
+        {LanguageId::PowerShell, "echo $Path # note", TokenKind::Type},
+        {LanguageId::Dockerfile, "FROM archlinux:latest # note", TokenKind::Keyword},
+        {LanguageId::Makefile, "all: main # note", TokenKind::Comment},
+        {LanguageId::Nginx, "server { listen 80; # note }", TokenKind::Keyword},
+        {LanguageId::GraphQL, "type Query { user: String }", TokenKind::Keyword},
+        {LanguageId::Protobuf, "message User { string name = 1; } // note", TokenKind::Type},
+        {LanguageId::Terraform, "resource \"aws\" \"web\" { count = 1 } # note", TokenKind::String},
+        {LanguageId::Elixir, "defmodule Demo do end # note", TokenKind::Keyword},
+        {LanguageId::Haskell, "main = putStrLn \"hi\" -- note", TokenKind::Comment},
+        {LanguageId::Zig, "const x: i32 = 1; // note", TokenKind::Type}
+    };
+    for (const ExtraLexerCase &testCase : extraCases) {
+        const QString line = QString::fromLatin1(testCase.line);
+        const QVector<Token> tokens = lexSingle(testCase.language, line);
+        QVERIFY2(hasTokenKind(tokens, testCase.expected),
+                 qPrintable(LanguageRegistry::name(testCase.language) + QStringLiteral(": ") + line));
+    }
 }
 
 void TestMnemora::highlighterMultilineStateAndInvalidation()
@@ -1381,6 +1543,14 @@ void TestMnemora::highlighterLargeFileAndLongLine()
     largeHighlighter.requestLines(0, 10);
     QVERIFY(largeHighlighter.tokensForLine(0).isEmpty());
     QVERIFY(!largeHighlighter.isLineStateReady(0));
+
+    largeHighlighter.setLargeFileOverride(true);
+    QVERIFY(largeHighlighter.isEnabled());
+    largeHighlighter.requestLines(0, 10);
+    QVERIFY(largeHighlighter.isLineStateReady(0));
+    QVERIFY(!largeHighlighter.tokensForLine(0).isEmpty());
+    largeHighlighter.setLargeFileOverride(false);
+    QVERIFY(!largeHighlighter.isEnabled());
 }
 
 void TestMnemora::documentEditGroupsUndoRedoCancel()
@@ -1728,7 +1898,14 @@ void TestMnemora::appControllerDocumentFacts()
     QVERIFY(controller.document()->isLargeFileMode());
     QCOMPARE(controller.languageId(), QStringLiteral("cpp"));
     QVERIFY(!controller.highlightingEnabled());
+    QVERIFY(!controller.largeFileHighlighting());
     QCOMPARE(controller.fileSizeBytes(), static_cast<qint64>(largeData.size()));
+    controller.toggleLargeFileHighlighting();
+    QVERIFY(controller.largeFileHighlighting());
+    QVERIFY(controller.highlightingEnabled());
+    controller.toggleLargeFileHighlighting();
+    QVERIFY(!controller.largeFileHighlighting());
+    QVERIFY(!controller.highlightingEnabled());
 }
 
 void TestMnemora::editorItemRevealSelectionAndCharacters()
@@ -1801,6 +1978,29 @@ void TestMnemora::settingsGeometryPersist()
     QCOMPARE(reloaded.sidebarWidth(), 140);
     reloaded.saveSidebarWidth(2000);
     QCOMPARE(reloaded.sidebarWidth(), 800);
+    QCOMPARE(reloaded.textScale(), 1.0);
+    QVERIFY(reloaded.showLineNumbersMarkdown());
+    QVERIFY(reloaded.showLineNumbersCode());
+    QVERIFY(reloaded.markdownPreviewDefault());
+    reloaded.zoomIn();
+    QCOMPARE(reloaded.textScale(), 1.1);
+    reloaded.setShowLineNumbersMarkdown(false);
+    reloaded.setShowLineNumbersCode(false);
+    reloaded.setMarkdownPreviewDefault(false);
+    Settings preferences(path);
+    QCOMPARE(preferences.textScale(), 1.1);
+    QVERIFY(!preferences.showLineNumbersMarkdown());
+    QVERIFY(!preferences.showLineNumbersCode());
+    QVERIFY(!preferences.markdownPreviewDefault());
+    preferences.setTextScale(9.0);
+    QCOMPARE(preferences.textScale(), 2.0);
+    preferences.resetZoom();
+    QCOMPARE(preferences.textScale(), 1.0);
+    Theme zoomTheme(dir.filePath(QStringLiteral("missing-theme.json")));
+    zoomTheme.setTextScale(1.5);
+    QCOMPARE(zoomTheme.textSize(), 18);
+    zoomTheme.setTextScale(5.0);
+    QCOMPARE(zoomTheme.textScale(), 2.0);
 }
 
 void TestMnemora::vaultTreeFilteringAndExpanding()
@@ -2179,6 +2379,12 @@ void TestMnemora::markdownPreviewGfmAndExtensions()
     QVERIFY(preview.line(0).runs.isEmpty());
     QVERIFY(hasRunStyle(preview.line(1).runs, QStringLiteral("title"), MdStyleMuted));
     QVERIFY(hasRunStyle(preview.line(1).runs, QStringLiteral("Test"), 0));
+    QCOMPARE(front->frontmatterProperties.size(), 2);
+    QCOMPARE(front->frontmatterProperties.at(0).key, QStringLiteral("title"));
+    QCOMPARE(front->frontmatterProperties.at(0).value, QStringLiteral("Test"));
+    QCOMPARE(front->frontmatterProperties.at(1).key, QStringLiteral("tags"));
+    QCOMPARE(front->frontmatterProperties.at(1).listValues,
+             QStringList({QStringLiteral("a"), QStringLiteral("b")}));
 
     QCOMPARE(preview.line(5).headingLevel, 1);
     QVERIFY(hasRunStyle(preview.line(5).runs, QStringLiteral("Heading"), 0));
@@ -2227,8 +2433,13 @@ void TestMnemora::markdownPreviewGfmAndExtensions()
     QVERIFY(preview.line(17).tableHeader);
     QCOMPARE(preview.line(17).tableCells.size(), 2);
     QCOMPARE(preview.line(17).tableCells.at(0).first().text, QStringLiteral("A"));
+    QCOMPARE(preview.line(17).tableCells.at(0).first().sourceStart, 2);
+    QCOMPARE(preview.line(17).tableCells.at(0).first().sourceEnd, 3);
+    QCOMPARE(preview.line(17).tableCells.at(1).first().sourceStart, 6);
+    QCOMPARE(preview.line(17).tableCells.at(1).first().sourceEnd, 7);
     QVERIFY(preview.line(18).tableSeparator);
     QCOMPARE(preview.line(19).tableCells.at(1).first().text, QStringLiteral("y"));
+    QCOMPARE(preview.line(19).tableCells.at(1).first().sourceStart, 6);
     QVERIFY(table->tableWidths.at(0) >= 1);
 
     const MarkdownBlock *code = findBlock(preview, MarkdownBlockKind::CodeBlock);
@@ -2236,13 +2447,18 @@ void TestMnemora::markdownPreviewGfmAndExtensions()
     QCOMPARE(code->codeLanguage, QStringLiteral("cpp"));
     QCOMPARE(code->startLine, 21);
     QCOMPARE(code->endLine, 23);
-    QCOMPARE(preview.line(21).runs.first().text, QStringLiteral("cpp"));
+    QCOMPARE(preview.line(21).runs.first().text, QStringLiteral("C++"));
+    QVERIFY(!preview.activeBlocks(0, 0, 0, false).contains(preview.blockForLine(0)));
+    QVERIFY(preview.activeBlocks(1, 1, 1, false).contains(preview.blockForLine(1)));
     bool typeFound = false;
+    QString codeLineText;
     for (const MarkdownRun &run : preview.line(22).runs) {
+        codeLineText += run.text;
         if (run.text.contains(QStringLiteral("int")) && run.tokenKind == int(TokenKind::Type))
             typeFound = true;
     }
     QVERIFY(typeFound);
+    QCOMPARE(codeLineText, QStringLiteral("int x = 1;"));
 
     const MarkdownBlock *html = findBlock(preview, MarkdownBlockKind::HtmlBlock);
     QVERIFY(html);
@@ -2272,7 +2488,12 @@ void TestMnemora::markdownPreviewSafetyAndFrontmatter()
         "<script>alert(1)</script>after <img src=x>\n"
         "<span style=\"color: #ff0000; background-color: #000000; font-weight: bold; text-decoration: underline\">red</span> "
         "<a href=\"javascript:alert(1)\">bad</a> <a href=\"https://ok\">good</a>\n"
-        "<div style=\"text-align: center\">center</div>\n")));
+        "<div style=\"text-align: center\">center</div>\n"
+        "<a href=\"&#x6a;avascript:alert(1)\">entity</a> <a href=\" VBSCRIPT:msgbox(1)\">vb</a> "
+        "<a href=\"data:text/html,hi\">data</a> <a href=\"https://good\" onclick=\"evil()\">click</a>\n"
+        "\n"
+        "<iframe src=\"https://evil\">dropped</iframe>afteriframe "
+        "<span style=\"background-color: url(javascript:alert(1)); color: rgb(1,2,3)\">plain</span>\n")));
     MarkdownPreview preview;
     preview.setDocument(&document);
     preview.setActive(true);
@@ -2295,6 +2516,25 @@ void TestMnemora::markdownPreviewSafetyAndFrontmatter()
     QVERIFY(good->style & MdStyleLink);
     QCOMPARE(good->url, QStringLiteral("https://ok"));
     QCOMPARE(preview.line(2).align, 1);
+
+    const QVector<MarkdownRun> &line3 = preview.line(3).runs;
+    for (const QString &label : {QStringLiteral("entity"), QStringLiteral("vb"), QStringLiteral("data")}) {
+        const MarkdownRun *run = findRun(line3, label);
+        QVERIFY(run);
+        QVERIFY(!(run->style & MdStyleLink));
+        QVERIFY(run->url.isEmpty());
+    }
+    const MarkdownRun *click = findRun(line3, QStringLiteral("click"));
+    QVERIFY(click);
+    QVERIFY(click->style & MdStyleLink);
+    QCOMPARE(click->url, QStringLiteral("https://good"));
+    const QVector<MarkdownRun> &line5 = preview.line(5).runs;
+    QVERIFY(!findRun(line5, QStringLiteral("dropped")));
+    QVERIFY(findRun(line5, QStringLiteral("afteriframe")));
+    const MarkdownRun *plain = findRun(line5, QStringLiteral("plain"));
+    QVERIFY(plain);
+    QVERIFY(!plain->customColor.isValid());
+    QVERIFY(!plain->background.isValid());
 
     QVERIFY(document.loadSynthetic(QStringLiteral("---\nnot yaml\n---\nafter\n")));
     preview.parse();
@@ -2379,6 +2619,16 @@ void TestMnemora::markdownPreviewEditorAndModes()
     QVERIFY(controller.document()->isLargeFileMode());
     QVERIFY(!controller.markdownPreviewAvailable());
     QVERIFY(!controller.markdownPreview());
+
+    settings.setMarkdownPreviewDefault(false);
+    controller.selectFile(mdPath);
+    QVERIFY(controller.markdownPreviewAvailable());
+    QVERIFY(!controller.markdownPreview());
+    controller.toggleMarkdownPreview();
+    QVERIFY(controller.markdownPreview());
+    QVERIFY(editor.lineNumbersVisible());
+    editor.setLineNumbersVisible(false);
+    QVERIFY(!editor.lineNumbersVisible());
 }
 
 void TestMnemora::markdownPreviewPaintAndAsync()
@@ -2419,6 +2669,50 @@ void TestMnemora::markdownPreviewPaintAndAsync()
         editor.paint(&painter);
     }
     QVERIFY(!image.isNull());
+
+    QFont fixedFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    fixedFont.setPixelSize(12);
+    const QFontMetricsF fixedMetrics(fixedFont);
+    const qreal lineHeight = std::ceil(fixedMetrics.height() * 1.25);
+    const qreal textLeft = 4.0 + 3.0 * fixedMetrics.averageCharWidth() + 28.0;
+    QVERIFY(document.loadSynthetic(QStringLiteral("intro\n\n| A | B |\n| --- | --- |\n| one | two |\n")));
+    editor.setPreviewEnabled(true);
+    const qreal tableTop = 16.0 + 2.0 * lineHeight;
+    const qreal tableRow = qMax<qreal>(lineHeight + 10.0, 26.0);
+    const QPointF cellPoint(textLeft + 11.0, tableTop + tableRow / 2.0);
+    QMouseEvent tablePress(QEvent::MouseButtonPress, cellPoint, cellPoint, cellPoint,
+                           Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &tablePress);
+    QMouseEvent tableRelease(QEvent::MouseButtonRelease, cellPoint, cellPoint, cellPoint,
+                             Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &tableRelease);
+    QCOMPARE(editor.cursorLine(), 3);
+    QCOMPARE(editor.cursorColumn(), 3);
+
+    QString taskDoc = QStringLiteral("- [ ] task\n\n");
+    for (int i = 0; i < 80; ++i)
+        taskDoc += QStringLiteral("line %1\n").arg(i);
+    QVERIFY(document.loadSynthetic(taskDoc));
+    editor.setPreviewEnabled(true);
+    QKeyEvent toEndTask(QEvent::KeyPress, Qt::Key_End, Qt::ControlModifier);
+    QCoreApplication::sendEvent(&editor, &toEndTask);
+    editor.setScrollY(0.0);
+    const QPointF checkPoint(textLeft + 5.0, 16.0 + lineHeight / 2.0);
+    QMouseEvent checkPress(QEvent::MouseButtonPress, checkPoint, checkPoint, checkPoint,
+                           Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &checkPress);
+    QMouseEvent checkRelease(QEvent::MouseButtonRelease, checkPoint, checkPoint, checkPoint,
+                             Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &checkRelease);
+    QVERIFY(document.lineText(0).startsWith(QStringLiteral("- [x] task")));
+    QCOMPARE(editor.scrollY(), 0.0);
+    QMouseEvent checkDouble(QEvent::MouseButtonDblClick, checkPoint, checkPoint, checkPoint,
+                            Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &checkDouble);
+    QCoreApplication::sendEvent(&editor, &checkRelease);
+    QVERIFY(document.lineText(0).startsWith(QStringLiteral("- [ ] task")));
+    QVERIFY(editor.selectedText().isEmpty());
+    QCOMPARE(editor.scrollY(), 0.0);
 
     QString big;
     for (int i = 0; i < 4000; ++i)
@@ -2753,6 +3047,29 @@ void TestMnemora::editorItemWikiCompletionAndLinks()
     QCoreApplication::sendEvent(&editor, &release);
     QVERIFY(noteLinkSpy.count() > 0);
     QCOMPARE(noteLinkSpy.last().at(0).toString(), QStringLiteral("Other"));
+
+    QFont renderFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    renderFont.setPixelSize(12);
+    const QFontMetricsF renderMetrics(renderFont);
+    const qreal renderLineHeight = std::ceil(renderMetrics.height() * 1.25);
+    const qreal renderTextLeft = 4.0 + 3.0 * renderMetrics.averageCharWidth() + 28.0;
+    QVERIFY(document.loadSynthetic(QStringLiteral("intro\n\n[[Other]]\n\n![[Other]]\n")));
+    editor.setPreviewEnabled(true);
+    const QSignalSpy renderedSpy(&editor, &EditorItem::noteLinkActivated);
+    const auto clickPlain = [&editor](const QPointF &point) {
+        QMouseEvent press(QEvent::MouseButtonPress, point, point, point, Qt::LeftButton,
+                          Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&editor, &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, point, point, point, Qt::LeftButton,
+                            Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&editor, &release);
+    };
+    clickPlain(QPointF(renderTextLeft + 20.0, 16.0 + 2.0 * renderLineHeight + renderLineHeight / 2.0));
+    QVERIFY(renderedSpy.count() > 0);
+    QCOMPARE(renderedSpy.last().at(0).toString(), QStringLiteral("Other"));
+    clickPlain(QPointF(renderTextLeft + 20.0, 16.0 + 4.0 * renderLineHeight + renderLineHeight / 2.0));
+    QVERIFY(renderedSpy.count() > 1);
+    QCOMPARE(renderedSpy.last().at(0).toString(), QStringLiteral("Other"));
 
     QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
     QCoreApplication::sendEvent(&editor, &escape);
@@ -3207,6 +3524,31 @@ void TestMnemora::gitQmlOverlaysSmoke()
     QQuickItem *askpassDialog = root->findChild<QQuickItem *>(QStringLiteral("gitAskpassDialog"));
     QVERIFY(askpassDialog != nullptr);
     QVERIFY(!askpassDialog->property("visible").toBool());
+
+    QQuickItem *settingsOverlay = root->findChild<QQuickItem *>(QStringLiteral("settingsOverlay"));
+    QVERIFY(settingsOverlay != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(root, "openSettings"));
+    QTRY_VERIFY_WITH_TIMEOUT(settingsOverlay->property("visible").toBool(), 5000);
+    QVERIFY(QMetaObject::invokeMethod(root, "closeSettings"));
+    QTRY_VERIFY_WITH_TIMEOUT(!settingsOverlay->property("visible").toBool(), 5000);
+
+    QQuickItem *picker = root->findChild<QQuickItem *>(QStringLiteral("pathPicker"));
+    QVERIFY(picker != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(root, "openFolderPicker"));
+    QTRY_VERIFY_WITH_TIMEOUT(picker->property("visible").toBool(), 5000);
+    QCOMPARE(picker->property("mode").toString(), QStringLiteral("folder"));
+    QVERIFY(QMetaObject::invokeMethod(picker, "cancel"));
+    QTRY_VERIFY_WITH_TIMEOUT(!picker->property("visible").toBool(), 5000);
+    QVERIFY(QMetaObject::invokeMethod(root, "openNewVaultPicker"));
+    QTRY_VERIFY_WITH_TIMEOUT(picker->property("visible").toBool(), 5000);
+    QCOMPARE(picker->property("mode").toString(), QStringLiteral("vault"));
+    QVERIFY(QMetaObject::invokeMethod(picker, "cancel"));
+    QTRY_VERIFY_WITH_TIMEOUT(!picker->property("visible").toBool(), 5000);
+    QVERIFY(QMetaObject::invokeMethod(root, "openFilePicker"));
+    QTRY_VERIFY_WITH_TIMEOUT(picker->property("visible").toBool(), 5000);
+    QCOMPARE(picker->property("mode").toString(), QStringLiteral("file"));
+    QVERIFY(QMetaObject::invokeMethod(picker, "cancel"));
+    QTRY_VERIFY_WITH_TIMEOUT(!picker->property("visible").toBool(), 5000);
 }
 
 QTEST_MAIN(TestMnemora)

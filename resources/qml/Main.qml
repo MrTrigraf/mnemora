@@ -2,7 +2,6 @@ import QtCore
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
-import QtQuick.Dialogs
 import QtQuick.Layouts
 import QtQuick.Window
 import Mnemora 1.0
@@ -34,6 +33,8 @@ ApplicationWindow {
     property bool initialized: false
     property bool sidebarVisible: true
     property bool helpVisible: false
+    property bool settingsVisible: false
+    property bool zoomToastVisible: false
 
     property string nameDialogMode: ""
     property string nameDialogTarget: ""
@@ -52,6 +53,36 @@ ApplicationWindow {
     function overlayOpen() {
         return quickSwitcher.visible || vaultSearch.visible
                 || templatePicker.visible || iconPicker.visible || gitDiff.visible
+                || picker.visible || settingsVisible
+    }
+
+    Connections {
+        target: settings
+        function onTextScaleChanged() {
+            window.zoomToastVisible = true
+            zoomToastTimer.restart()
+        }
+    }
+
+    Timer {
+        id: zoomToastTimer
+        interval: 900
+        repeat: false
+        onTriggered: window.zoomToastVisible = false
+    }
+
+    function openSettings() {
+        if (window.activeDialog.length === 0 && !controller.git.askpassVisible
+                && !controller.encodingChoiceVisible)
+            window.settingsVisible = true
+    }
+
+    function closeSettings() {
+        if (!window.settingsVisible)
+            return
+        window.settingsVisible = false
+        if (!window.helpVisible)
+            window.restoreFocus()
     }
 
     function currentNoteTitle() {
@@ -108,11 +139,44 @@ ApplicationWindow {
     }
 
     function footerPath() {
-        if (controller.document && controller.document.filePath.length > 0)
+        if (controller.document && controller.document.filePath.length > 0) {
+            if (controller.vaultOpen) {
+                const rel = controller.vault.relativePath(controller.document.filePath)
+                if (rel.length > 0)
+                    return rel
+            }
             return window.displayPath(controller.document.filePath)
+        }
         if (controller.vaultOpen)
-            return window.displayPath(controller.vault.rootPath)
+            return controller.vault.rootName
         return ""
+    }
+
+    function initialPickerDir() {
+        if (controller.document && controller.document.filePath.length > 0)
+            return controller.document.filePath.substring(0, controller.document.filePath.lastIndexOf("/")) || "/"
+        if (controller.vaultOpen)
+            return controller.vault.rootPath
+        return homePath
+    }
+
+    function openFilePicker() {
+        picker.open("file", translator.t("dialog.open_file"), translator.t("dialog.open"), initialPickerDir())
+    }
+
+    function openFolderPicker() {
+        picker.open("folder", translator.t("dialog.open_folder"), translator.t("dialog.open"), homePath)
+    }
+
+    function openNewVaultPicker() {
+        picker.open("vault", translator.t("dialog.new_vault"), translator.t("dialog.open"), homePath)
+    }
+
+    function pickerAccepted(path) {
+        if (picker.mode === "file")
+            controller.selectFile(path)
+        else
+            controller.selectFolder(path)
     }
 
     function footerMode() {
@@ -566,7 +630,7 @@ ApplicationWindow {
             if (controller.vaultOpen)
                 quickSwitcher.open()
             else
-                openFileDialog.open()
+                window.openFilePicker()
         }
     }
 
@@ -596,6 +660,14 @@ ApplicationWindow {
     }
 
     Shortcut {
+        sequence: "Ctrl+Shift+E"
+        context: Qt.ApplicationShortcut
+        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible
+                 && !window.overlayOpen() && !controller.encodingChoiceVisible
+        onActivated: window.showSidebarMode(0)
+    }
+
+    Shortcut {
         sequence: "Ctrl+Shift+M"
         context: Qt.ApplicationShortcut
         enabled: controller.vaultOpen && controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible
@@ -612,37 +684,58 @@ ApplicationWindow {
     }
 
     Shortcut {
+        sequence: "Ctrl+,"
+        context: Qt.ApplicationShortcut
+        enabled: !window.settingsVisible && window.activeDialog.length === 0
+                 && !controller.git.askpassVisible && !controller.encodingChoiceVisible
+                 && !window.helpVisible && !quickSwitcher.visible && !vaultSearch.visible
+                 && !templatePicker.visible && !iconPicker.visible && !gitDiff.visible
+                 && !picker.visible
+        onActivated: window.openSettings()
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Shift+H"
+        context: Qt.ApplicationShortcut
+        enabled: controller.hasSelection && window.activeDialog.length === 0
+                 && !controller.git.askpassVisible && !controller.encodingChoiceVisible
+                 && !window.helpVisible && !window.overlayOpen()
+                 && !controller.search.replaceAllRunning
+                 && !controller.search.replaceAllConfirmVisible
+        onActivated: window.requestBack()
+    }
+
+    Shortcut {
         sequence: "Escape"
         context: Qt.ApplicationShortcut
-        enabled: window.helpVisible
+        enabled: window.helpVisible || window.settingsVisible
                  || (controller.editorOpen && controller.search.active && window.activeDialog.length === 0 && !controller.git.askpassVisible
                      && !controller.encodingChoiceVisible && !controller.search.replaceAllConfirmVisible)
+                 || (controller.vaultOpen && controller.editorOpen && window.activeDialog.length === 0
+                     && !controller.git.askpassVisible && !controller.encodingChoiceVisible
+                     && !window.overlayOpen() && !controller.search.replaceAllRunning
+                     && !controller.search.replaceAllConfirmVisible
+                     && !(vaultTree.treeFocused))
         onActivated: {
-            if (window.helpVisible) {
+            if (window.settingsVisible) {
+                window.closeSettings()
+            } else if (window.helpVisible) {
                 window.toggleHelp()
-            } else {
+            } else if (controller.editorOpen && controller.search.active && !controller.search.replaceAllConfirmVisible) {
                 window.closeSearch()
+            } else if (controller.vaultOpen && controller.editorOpen) {
+                if (!window.sidebarVisible)
+                    window.sidebarVisible = true
+                vaultTree.takeFocus()
             }
         }
     }
 
-    FileDialog {
-        id: openFileDialog
-        title: translator.t("dialog.open_file")
-        fileMode: FileDialog.OpenFile
-        onAccepted: controller.selectFile(selectedFile.toString())
-    }
-
-    FolderDialog {
-        id: openFolderDialog
-        title: translator.t("dialog.open_folder")
-        onAccepted: controller.selectFolder(selectedFolder.toString())
-    }
-
-    FolderDialog {
-        id: newVaultDialog
-        title: translator.t("dialog.new_vault")
-        onAccepted: controller.selectFolder(selectedFolder.toString())
+    PathPicker {
+        id: picker
+        objectName: "pathPicker"
+        onAccepted: function(path) { window.pickerAccepted(path) }
+        onCancelled: if (window.activeDialog.length === 0 && !controller.git.askpassVisible) window.restoreFocus()
     }
 
     Flickable {
@@ -660,16 +753,35 @@ ApplicationWindow {
 
         ColumnLayout {
             id: welcomeColumn
-            width: Math.min(welcomeFlick.width - 48, 560)
+            width: Math.min(welcomeFlick.width - 48, 680)
             anchors.horizontalCenter: parent.horizontalCenter
-            y: Math.max(36, (welcomeFlick.height - implicitHeight) / 2)
+            y: Math.max(32, (welcomeFlick.height - implicitHeight) / 2)
             spacing: 0
+
+            Rectangle {
+                Layout.alignment: Qt.AlignHCenter
+                width: 54
+                height: 54
+                radius: Math.min(12, theme.radius + 8)
+                color: theme.tint(theme.accent, 0.12)
+                border.width: 1
+                border.color: theme.tint(theme.accent, 0.35)
+
+                LineIcon {
+                    anchors.centerIn: parent
+                    width: 26
+                    height: 26
+                    name: "book"
+                    color: theme.accent
+                }
+            }
 
             Text {
                 Layout.alignment: Qt.AlignHCenter
+                Layout.topMargin: 14
                 text: "Mnemora"
                 color: theme.brightForeground
-                font.pixelSize: Math.round(theme.textSize * 1.666)
+                font.pixelSize: Math.round(theme.textSize * 1.8)
                 font.weight: Font.DemiBold
             }
 
@@ -683,36 +795,47 @@ ApplicationWindow {
                 wrapMode: Text.WordWrap
             }
 
-            RowLayout {
-                Layout.alignment: Qt.AlignHCenter
+            GridLayout {
+                Layout.fillWidth: true
                 Layout.topMargin: 24
-                spacing: 8
+                columns: welcomeColumn.width < 560 ? 2 : 3
+                rowSpacing: 8
+                columnSpacing: 8
 
                 DialogButton {
+                    Layout.fillWidth: true
                     primary: true
                     text: translator.t("welcome.open_folder")
-                    onClicked: openFolderDialog.open()
+                    onClicked: window.openFolderPicker()
                 }
 
                 DialogButton {
+                    Layout.fillWidth: true
                     text: translator.t("welcome.new_vault")
-                    onClicked: newVaultDialog.open()
+                    onClicked: window.openNewVaultPicker()
                 }
 
                 DialogButton {
+                    Layout.fillWidth: true
                     text: translator.t("welcome.open_file")
-                    onClicked: openFileDialog.open()
-                }
-
-                DialogButton {
-                    text: translator.t("welcome.clone")
-                    onClicked: controller.selectClone()
+                    onClicked: window.openFilePicker()
                 }
             }
 
             Text {
                 Layout.fillWidth: true
-                Layout.topMargin: 16
+                Layout.topMargin: 10
+                text: translator.t("welcome.vault_hint")
+                color: theme.secondaryForeground
+                opacity: 0.7
+                font.pixelSize: theme.textSize
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+            }
+
+            Text {
+                Layout.fillWidth: true
+                Layout.topMargin: 14
                 visible: controller.errorKey.length > 0
                 text: controller.errorKey.length > 0
                       ? translator.t(controller.errorKey) + (controller.errorDetail.length > 0 ? " " + controller.errorDetail : "")
@@ -726,100 +849,104 @@ ApplicationWindow {
             Rectangle {
                 Layout.fillWidth: true
                 Layout.topMargin: 24
-                Layout.preferredHeight: 1
-                color: theme.tint(theme.foreground, 0.08)
-            }
+                Layout.preferredHeight: recentLayout.implicitHeight + 28
+                color: theme.darkBackground
+                border.width: 1
+                border.color: theme.tint(theme.foreground, 0.1)
+                radius: theme.radius
 
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.topMargin: 14
-                spacing: 8
+                ColumnLayout {
+                    id: recentLayout
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 14
+                    spacing: 8
 
-                Text {
-                    text: translator.t("welcome.recent")
-                    color: theme.foreground
-                    font.pixelSize: theme.textSize
-                    Layout.fillWidth: true
-                }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
 
-                Text {
-                    text: controller.recentFolders.length
-                    color: theme.secondaryForeground
-                    opacity: 0.55
-                    font.pixelSize: theme.textSize
-                }
-            }
-
-            Text {
-                Layout.fillWidth: true
-                Layout.topMargin: 10
-                visible: controller.recentFolders.length === 0
-                text: translator.t("welcome.recent_empty")
-                color: theme.secondaryForeground
-                opacity: 0.7
-                font.pixelSize: theme.textSize
-                wrapMode: Text.Wrap
-            }
-
-            Column {
-                id: recentList
-                Layout.fillWidth: true
-                Layout.topMargin: 8
-                spacing: 0
-                visible: controller.recentFolders.length > 0
-
-                Repeater {
-                    model: controller.recentFolders
-
-                    delegate: Rectangle {
-                        id: recentRow
-                        width: recentList.width
-                        height: Math.round(theme.textSize * 2)
-                        radius: Math.min(3, theme.radius)
-                        color: recentMouse.containsMouse ? theme.tint(theme.foreground, 0.04) : "transparent"
-
-                        MouseArea {
-                            id: recentMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            onClicked: controller.openRecentFolder(modelData)
+                        Text {
+                            text: translator.t("welcome.recent")
+                            color: theme.brightForeground
+                            font.pixelSize: theme.textSize
+                            font.weight: Font.DemiBold
+                            Layout.fillWidth: true
                         }
+                    }
 
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: 6
-                            anchors.rightMargin: 6
-                            spacing: 7
+                    Text {
+                        Layout.fillWidth: true
+                        visible: controller.recentFolders.length === 0
+                        text: translator.t("welcome.recent_empty")
+                        color: theme.secondaryForeground
+                        opacity: 0.7
+                        font.pixelSize: theme.textSize
+                        wrapMode: Text.Wrap
+                    }
 
-                            LineIcon {
-                                width: 15
-                                height: 15
-                                name: "folder"
-                                color: theme.secondaryForeground
-                                opacity: 0.8
-                            }
+                    Column {
+                        id: recentList
+                        Layout.fillWidth: true
+                        visible: controller.recentFolders.length > 0
+                        spacing: 2
 
-                            Text {
-                                text: window.folderName(modelData)
-                                color: theme.foreground
-                                font.pixelSize: theme.textSize
-                                elide: Text.ElideRight
-                            }
+                        Repeater {
+                            model: controller.recentFolders
 
-                            Text {
-                                Layout.fillWidth: true
-                                text: window.displayPath(modelData)
-                                color: theme.secondaryForeground
-                                opacity: 0.55
-                                font.pixelSize: theme.textSize
-                                elide: Text.ElideMiddle
-                            }
+                            delegate: Rectangle {
+                                id: recentRow
+                                width: recentList.width
+                                height: Math.round(theme.textSize * 2.5)
+                                radius: Math.min(4, theme.radius)
+                                color: recentMouse.containsMouse ? theme.tint(theme.foreground, 0.05) : "transparent"
 
-                            BarButton {
-                                visible: recentMouse.containsMouse
-                                text: "\u2715"
-                                tooltip: translator.t("welcome.remove_recent")
-                                onClicked: controller.removeRecentFolder(modelData)
+                                MouseArea {
+                                    id: recentMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    onClicked: controller.openRecentFolder(modelData)
+                                }
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 8
+                                    anchors.rightMargin: 4
+                                    spacing: 9
+
+                                    LineIcon {
+                                        Layout.preferredWidth: 15
+                                        Layout.preferredHeight: 15
+                                        name: "folder"
+                                        color: recentMouse.containsMouse ? theme.accent : theme.secondaryForeground
+                                        opacity: 0.85
+                                    }
+
+                                    Text {
+                                        text: window.folderName(modelData)
+                                        color: theme.brightForeground
+                                        font.pixelSize: theme.textSize
+                                        elide: Text.ElideRight
+                                        Layout.maximumWidth: Math.min(180, recentRow.width * 0.35)
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: window.displayPath(modelData)
+                                        color: theme.secondaryForeground
+                                        opacity: 0.55
+                                        font.pixelSize: theme.textSize
+                                        elide: Text.ElideMiddle
+                                    }
+
+                                    BarButton {
+                                        text: "\u2715"
+                                        tooltip: translator.t("welcome.remove_recent")
+                                        opacity: recentMouse.containsMouse ? 1 : 0.35
+                                        onClicked: controller.removeRecentFolder(modelData)
+                                    }
+                                }
                             }
                         }
                     }
@@ -828,7 +955,7 @@ ApplicationWindow {
 
             RowLayout {
                 Layout.fillWidth: true
-                Layout.topMargin: 24
+                Layout.topMargin: 18
                 spacing: 12
 
                 Text {
@@ -845,6 +972,14 @@ ApplicationWindow {
                     color: theme.secondaryForeground
                     opacity: 0.55
                     font.pixelSize: theme.textSize
+                }
+
+                FooterIconButton {
+                    iconName: "settings"
+                    iconColor: theme.secondaryForeground
+                    opacity: 0.65
+                    tooltip: translator.t("footer.settings")
+                    onClicked: window.openSettings()
                 }
             }
         }
@@ -936,7 +1071,8 @@ ApplicationWindow {
                     pathText: window.footerPath()
                     modeText: window.footerMode()
                     showHomeButton: true
-                    showSidebarButton: controller.vaultOpen && !window.sidebarVisible
+                    showSidebarButton: controller.vaultOpen
+                    sidebarVisible: window.sidebarVisible
                     showSaveButton: controller.editorOpen
                     showGitButtons: controller.vaultOpen
                     gitAvailable: controller.git.repository
@@ -945,9 +1081,10 @@ ApplicationWindow {
                     gitConflict: controller.git.conflictedCount > 0 || controller.git.mergeInProgress
                     modified: controller.editorModified
                     onHomeRequested: window.requestBack()
-                    onSidebarRequested: window.showSidebar()
+                    onSidebarRequested: window.toggleSidebar()
                     onSaveRequested: if (controller.editorOpen) window.trySave(0)
-                    onOpenRequested: openFileDialog.open()
+                    onOpenRequested: window.openFilePicker()
+                    onSettingsRequested: window.openSettings()
                     onHelpRequested: window.toggleHelp()
                     onGitDiffRequested: window.requestGitAction("diff")
                     onGitCommitRequested: window.requestGitAction("commit")
@@ -1187,7 +1324,10 @@ ApplicationWindow {
                     window.pushUpstreamBranch = ""
                     window.activeDialog = ""
                     controller.git.pushUpstream(branch)
-                    window.restoreFocus()
+                    if (gitDiff.visible)
+                        gitDiff.forceActiveFocus()
+                    else
+                        window.restoreFocus()
                 }
             },
             {
@@ -1195,7 +1335,10 @@ ApplicationWindow {
                 action: function() {
                     window.pushUpstreamBranch = ""
                     window.activeDialog = ""
-                    window.restoreFocus()
+                    if (gitDiff.visible)
+                        gitDiff.forceActiveFocus()
+                    else
+                        window.restoreFocus()
                 }
             }
         ]
@@ -1284,23 +1427,69 @@ ApplicationWindow {
         onAccepted: function(message) {
             window.activeDialog = ""
             controller.git.commit(message)
-            window.restoreFocus()
+            if (gitDiff.visible)
+                gitDiff.forceActiveFocus()
+            else
+                window.restoreFocus()
         }
         onCancelled: {
             window.activeDialog = ""
-            window.restoreFocus()
+            if (gitDiff.visible)
+                gitDiff.forceActiveFocus()
+            else
+                window.restoreFocus()
         }
     }
 
     GitDiffOverlay {
         id: gitDiff
         objectName: "gitDiffOverlay"
+        onCommitRequested: window.requestGitAction("commit")
         onClosed: if (window.activeDialog.length === 0 && !controller.git.askpassVisible) window.restoreFocus()
     }
 
     GitAskpassDialog {
         id: gitAskpassDialog
         objectName: "gitAskpassDialog"
+    }
+
+    SettingsOverlay {
+        id: settingsOverlay
+        objectName: "settingsOverlay"
+        anchors.fill: parent
+        z: 460
+        visible: window.settingsVisible
+        onCloseRequested: window.closeSettings()
+        onHelpRequested: {
+            window.settingsVisible = false
+            window.helpVisible = true
+        }
+    }
+
+    Rectangle {
+        id: zoomToast
+        objectName: "zoomToast"
+        visible: window.zoomToastVisible
+        z: 600
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.top: parent.top
+        anchors.topMargin: Math.round(24 * theme.textScale)
+        width: zoomToastText.implicitWidth + 32
+        height: Math.max(34, Math.round(theme.textSize * 2.35))
+        color: theme.darkBackground
+        border.width: 1
+        border.color: theme.tint(theme.accent, 0.5)
+        radius: Math.min(8, Math.max(4, theme.radius))
+
+        Text {
+            id: zoomToastText
+            anchors.centerIn: parent
+            text: Math.round(settings.textScale * 100) + "%"
+            textFormat: Text.PlainText
+            color: theme.brightForeground
+            font.pixelSize: Math.round(theme.textSize * 1.1)
+            font.weight: Font.DemiBold
+        }
     }
 
     Rectangle {
@@ -1367,7 +1556,7 @@ ApplicationWindow {
     Connections {
         target: controller.git
         function onPushUpstreamRequested(branch) {
-            if (window.activeDialog.length === 0 && !controller.git.askpassVisible && !gitDiff.visible) {
+            if (window.activeDialog.length === 0 && !controller.git.askpassVisible) {
                 window.pushUpstreamBranch = branch
                 window.activeDialog = "gitPushUpstream"
             }

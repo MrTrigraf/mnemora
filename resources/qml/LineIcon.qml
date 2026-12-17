@@ -101,6 +101,17 @@ Item {
                 context.moveTo(6.5, 5);
                 context.lineTo(9.5, 8);
                 context.lineTo(6.5, 11);
+            } else if (icon.name === "arrow-up") {
+                context.moveTo(8, 13);
+                context.lineTo(8, 3);
+                context.moveTo(4.5, 6.5);
+                context.lineTo(8, 3);
+                context.lineTo(11.5, 6.5);
+            } else if (icon.name === "close") {
+                context.moveTo(4, 4);
+                context.lineTo(12, 12);
+                context.moveTo(12, 4);
+                context.lineTo(4, 12);
             } else if (icon.name === "star") {
                 context.moveTo(8, 2.2);
                 context.lineTo(9.8, 6.0);
@@ -224,6 +235,39 @@ Item {
                 context.lineTo(14, 14);
                 context.moveTo(12.5, 7);
                 context.arc(7, 7, 5.3, 0, 2 * Math.PI, false);
+            } else if (icon.name === "settings") {
+                context.moveTo(2.5, 4.5);
+                context.lineTo(13.5, 4.5);
+                context.moveTo(2.5, 8);
+                context.lineTo(13.5, 8);
+                context.moveTo(2.5, 11.5);
+                context.lineTo(13.5, 11.5);
+                context.moveTo(6.5, 2.8);
+                context.arc(6, 4.5, 1.5, 0, 2 * Math.PI, false);
+                context.moveTo(11, 6.3);
+                context.arc(10.5, 8, 1.5, 0, 2 * Math.PI, false);
+                context.moveTo(6, 9.8);
+                context.arc(5.5, 11.5, 1.5, 0, 2 * Math.PI, false);
+            } else if (icon.name === "plus") {
+                context.moveTo(3, 8);
+                context.lineTo(13, 8);
+                context.moveTo(8, 3);
+                context.lineTo(8, 13);
+            } else if (icon.name === "minus") {
+                context.moveTo(3, 8);
+                context.lineTo(13, 8);
+            } else if (icon.name === "git") {
+                context.moveTo(4.5, 3.5);
+                context.lineTo(4.5, 12.5);
+                context.moveTo(4.5, 9.5);
+                context.bezierCurveTo(4.5, 7.4, 6.4, 6.2, 8.4, 6.2);
+                context.lineTo(9.9, 6.2);
+                context.moveTo(6.1, 3.5);
+                context.arc(4.5, 3.5, 1.6, 0, 2 * Math.PI, false);
+                context.moveTo(13.1, 6.2);
+                context.arc(11.5, 6.2, 1.6, 0, 2 * Math.PI, false);
+                context.moveTo(6.1, 12.5);
+                context.arc(4.5, 12.5, 1.6, 0, 2 * Math.PI, false);
             } else if (icon.name === "git-diff") {
                 context.moveTo(2.5, 4.5);
                 context.lineTo(8.5, 4.5);

@@ -173,8 +173,8 @@ FocusScope {
         if (vault.isDir(rel)) {
             vault.toggleDir(rel)
             list.forceActiveFocus()
-        } else {
-            controller.openVaultFile(rel)
+        } else if (controller.openVaultFile(rel) === 0) {
+            root.done()
         }
     }
 
@@ -269,12 +269,6 @@ FocusScope {
     }
 
     Shortcut {
-        sequence: "Ctrl+Shift+."
-        enabled: vault.open && !root.blocked
-        onActivated: vault.toggleHidden()
-    }
-
-    Shortcut {
         sequence: "F5"
         enabled: vault.open && !root.blocked
         onActivated: vault.refresh()
@@ -311,6 +305,12 @@ FocusScope {
             if (root.mode === 1)
                 root.refreshBacklinks()
         }
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        color: theme.darkBackground
+        z: -1
     }
 
     ColumnLayout {
@@ -905,16 +905,6 @@ FocusScope {
                 }
             }
 
-            FooterIconButton {
-                anchors.right: parent.right
-                anchors.rightMargin: 14
-                anchors.verticalCenter: parent.verticalCenter
-                iconName: "sidebarOpen"
-                iconColor: theme.secondaryForeground
-                opacity: 0.7
-                tooltip: translator.t("vault.hide_files")
-                onClicked: root.hideRequested()
-            }
         }
     }
 

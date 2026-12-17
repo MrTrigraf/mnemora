@@ -9,11 +9,11 @@ TextInput {
     property string hint
     property color hintColor: theme.secondaryForeground
 
-    readonly property real endPadding: hint.length > 0 ? hintLabel.implicitWidth + 16 : 8
-    leftPadding: LayoutMirroring.enabled ? endPadding : 8
-    rightPadding: LayoutMirroring.enabled ? 8 : endPadding
-    topPadding: 5
-    bottomPadding: 5
+    readonly property real endPadding: hint.length > 0 ? hintLabel.implicitWidth + 18 : 10
+    leftPadding: LayoutMirroring.enabled ? endPadding : 10
+    rightPadding: LayoutMirroring.enabled ? 10 : endPadding
+    topPadding: 0
+    bottomPadding: 0
     verticalAlignment: TextInput.AlignVCenter
     clip: true
     selectByMouse: true
@@ -45,7 +45,7 @@ TextInput {
     Text {
         id: hintLabel
         anchors.right: parent.right
-        anchors.rightMargin: 8
+        anchors.rightMargin: 10
         anchors.verticalCenter: parent.verticalCenter
         text: field.hint
         font: field.font

@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Quick open: type a name or path, Enter opens. Plain-style modal list.
+// Quick open: type a name or path, Enter opens.
 Rectangle {
     id: root
 
@@ -16,11 +16,6 @@ Rectangle {
     z: 350
     visible: false
     color: theme.tint(Qt.black, 0.55)
-
-    MouseArea {
-        anchors.fill: parent
-        acceptedButtons: Qt.AllButtons
-    }
 
     function refresh(text) {
         entries = controller.notes.quickSwitchFiles(text)
@@ -58,22 +53,29 @@ Rectangle {
         accepted(path)
     }
 
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.AllButtons
+        onWheel: function(wheel) { wheel.accepted = true }
+    }
+
     DialogBackground {
         anchors.top: parent.top
-        anchors.topMargin: 72
+        anchors.topMargin: Math.max(40, Math.round(parent.height * 0.12))
         anchors.horizontalCenter: parent.horizontalCenter
-        width: Math.min(parent.width - 64, 560)
-        height: Math.min(parent.height - 140, column.implicitHeight + 36)
+        width: Math.min(parent.width - 48, 640)
+        height: Math.min(parent.height - anchors.topMargin - 32, column.implicitHeight + 28)
 
         ColumnLayout {
             id: column
             anchors.fill: parent
-            anchors.margins: 18
+            anchors.margins: 14
             spacing: 10
 
             FindField {
                 id: field
                 Layout.fillWidth: true
+                Layout.preferredHeight: Math.round(theme.textSize * 2.7)
                 placeholder: translator.t("quick.placeholder")
                 onTextEdited: root.refresh(text)
                 Keys.onPressed: function(event) {
@@ -93,11 +95,17 @@ Rectangle {
                 }
             }
 
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 1
+                color: theme.tint(theme.foreground, 0.08)
+            }
+
             Text {
                 visible: root.entries.length === 0
                 Layout.fillWidth: true
-                Layout.topMargin: 6
-                Layout.bottomMargin: 6
+                Layout.topMargin: 12
+                Layout.bottomMargin: 12
                 text: translator.t("quick.empty")
                 color: theme.secondaryForeground
                 opacity: 0.7
@@ -108,7 +116,7 @@ Rectangle {
             ListView {
                 id: list
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(contentHeight, Math.round(theme.textSize * 16))
+                Layout.preferredHeight: Math.min(contentHeight, Math.round(theme.textSize * 17))
                 visible: root.entries.length > 0
                 clip: true
                 model: root.entries
@@ -121,46 +129,59 @@ Rectangle {
                 }
 
                 delegate: Rectangle {
-                    width: list.width - 12
-                    x: 6
-                    height: Math.round(theme.textSize * 2)
-                    radius: Math.min(3, theme.radius)
-                    color: index === root.currentIndex ? theme.tint(theme.accent, 0.22)
-                          : entryMouse.containsMouse ? theme.tint(theme.foreground, 0.04) : "transparent"
+                    id: row
 
-                    Row {
+                    required property int index
+                    required property var modelData
+                    readonly property bool selected: index === root.currentIndex
+
+                    width: list.width - 8
+                    x: 4
+                    height: Math.round(theme.textSize * 2.5)
+                    radius: Math.min(4, theme.radius)
+                    color: selected ? theme.tint(theme.accent, 0.16)
+                         : entryMouse.containsMouse ? theme.tint(theme.foreground, 0.05) : "transparent"
+
+                    Rectangle {
+                        visible: row.selected
+                        width: 2
+                        height: parent.height
+                        color: theme.accent
+                    }
+
+                    RowLayout {
                         anchors.fill: parent
-                        anchors.leftMargin: 6
-                        anchors.rightMargin: 6
-                        spacing: 7
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        spacing: 9
 
                         LineIcon {
-                            width: 15
-                            height: 15
-                            anchors.verticalCenter: parent.verticalCenter
-                            name: modelData.iconName
-                            color: theme.secondaryForeground
-                            opacity: 0.8
+                            Layout.preferredWidth: 15
+                            Layout.preferredHeight: 15
+                            name: modelData.iconName ? modelData.iconName : "file"
+                            color: row.selected ? theme.accent : theme.secondaryForeground
+                            opacity: 0.85
                         }
 
                         Text {
-                            width: Math.min(implicitWidth, parent.width - 22 - pathText.implicitWidth - 12)
-                            anchors.verticalCenter: parent.verticalCenter
+                            Layout.fillWidth: true
                             text: modelData.name
-                            color: theme.foreground
+                            textFormat: Text.PlainText
+                            color: row.selected ? theme.brightForeground : theme.foreground
                             font.pixelSize: theme.textSize
                             elide: Text.ElideRight
                         }
 
                         Text {
-                            id: pathText
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: Math.max(0, parent.width - 22 - parent.spacing * 2
-                                            - Math.min(parent.width - 22, 160))
+                            Layout.preferredWidth: Math.min(220, Math.round(list.width * 0.38))
+                            Layout.maximumWidth: Math.round(list.width * 0.45)
+                            visible: modelData.path !== undefined && modelData.path !== "."
                             text: modelData.path === "." ? "" : modelData.path
+                            textFormat: Text.PlainText
                             color: theme.secondaryForeground
                             opacity: 0.55
                             font.pixelSize: theme.textSize
+                            horizontalAlignment: Text.AlignRight
                             elide: Text.ElideMiddle
                         }
                     }
@@ -169,8 +190,30 @@ Rectangle {
                         id: entryMouse
                         anchors.fill: parent
                         hoverEnabled: true
-                        onClicked: root.accept(modelData.relPath)
+                        onClicked: root.accept(row.modelData.relPath)
                     }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Text {
+                    Layout.fillWidth: true
+                    text: translator.t("quick.hint")
+                    color: theme.secondaryForeground
+                    opacity: 0.5
+                    font.pixelSize: Math.max(10, theme.textSize - 1)
+                    elide: Text.ElideRight
+                }
+
+                Text {
+                    visible: root.entries.length > 0 && root.currentIndex >= 0
+                    text: (root.currentIndex + 1) + " / " + root.entries.length
+                    color: theme.secondaryForeground
+                    opacity: 0.55
+                    font.pixelSize: Math.max(10, theme.textSize - 1)
                 }
             }
         }

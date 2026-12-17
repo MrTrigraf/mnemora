@@ -12,9 +12,10 @@ Rectangle {
     property var diffLines: []
 
     signal closed()
+    signal commitRequested()
 
     anchors.fill: parent
-    z: 350
+    z: 180
     visible: false
     focus: visible
     color: theme.tint(Qt.black, 0.55)
@@ -162,8 +163,8 @@ Rectangle {
 
     DialogBackground {
         anchors.centerIn: parent
-        width: Math.min(parent.width - 48, 940)
-        height: Math.min(parent.height - 48, 640)
+        width: Math.min(parent.width - 48, 1020)
+        height: Math.min(parent.height - 48, 660)
 
         ColumnLayout {
             anchors.fill: parent
@@ -181,34 +182,99 @@ Rectangle {
                     font.weight: Font.Bold
                 }
 
-                Text {
-                    Layout.fillWidth: true
-                    text: controller.git.branch
-                    color: theme.secondaryForeground
-                    font.pixelSize: theme.textSize
-                    elide: Text.ElideRight
+                Rectangle {
+                    visible: controller.git.branch.length > 0
+                    color: theme.tint(theme.foreground, 0.06)
+                    border.width: 1
+                    border.color: theme.tint(theme.foreground, 0.14)
+                    radius: Math.min(4, theme.radius + 2)
+                    implicitWidth: branchText.implicitWidth + 16
+                    implicitHeight: Math.round(theme.textSize * 1.8)
+
+                    Text {
+                        id: branchText
+                        anchors.centerIn: parent
+                        text: controller.git.branch
+                        color: theme.secondaryForeground
+                        font.pixelSize: Math.max(10, theme.textSize - 1)
+                    }
                 }
 
-                BarButton {
-                    text: translator.t("git.stage_all")
-                    tooltip: translator.t("git.stage_all")
-                    enabled: root.canStageAll()
-                    opacity: enabled ? 1 : 0.4
-                    onClicked: controller.git.stageAll()
-                }
+                Item { Layout.fillWidth: true }
 
-                BarButton {
-                    text: translator.t("git.unstage_all")
-                    tooltip: translator.t("git.unstage_all")
-                    enabled: root.canUnstageAll()
-                    opacity: enabled ? 1 : 0.4
-                    onClicked: controller.git.unstageAll()
-                }
+                Row {
+                    Layout.alignment: Qt.AlignVCenter
+                    spacing: 8
 
-                BarButton {
-                    text: "\u2715"
-                    tooltip: translator.t("git.close")
-                    onClicked: root.close()
+                    FooterIconButton {
+                        enabled: !controller.git.busy && controller.git.conflictedCount === 0
+                                 && (controller.git.stagedCount > 0 || controller.git.changeCount > 0)
+                        iconName: "git-commit"
+                        iconColor: enabled ? theme.accent : theme.muted
+                        opacity: enabled ? 0.95 : 0.3
+                        tooltip: translator.t("footer.git_commit")
+                        onClicked: root.commitRequested()
+                    }
+
+                    FooterIconButton {
+                        enabled: root.canStageAll()
+                        iconName: "plus"
+                        iconColor: theme.secondaryForeground
+                        opacity: enabled ? 0.8 : 0.3
+                        tooltip: translator.t("git.stage_all")
+                        onClicked: controller.git.stageAll()
+                    }
+
+                    FooterIconButton {
+                        enabled: root.canUnstageAll()
+                        iconName: "minus"
+                        iconColor: theme.secondaryForeground
+                        opacity: enabled ? 0.8 : 0.3
+                        tooltip: translator.t("git.unstage_all")
+                        onClicked: controller.git.unstageAll()
+                    }
+
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 1
+                        height: 16
+                        color: theme.tint(theme.foreground, 0.16)
+                    }
+
+                    FooterIconButton {
+                        enabled: controller.git.repository && !controller.git.busy
+                        iconName: "git-pull"
+                        iconColor: theme.secondaryForeground
+                        opacity: enabled ? 0.8 : 0.3
+                        tooltip: translator.t("footer.git_pull")
+                        onClicked: controller.git.pull()
+                    }
+
+                    FooterIconButton {
+                        enabled: controller.git.repository && !controller.git.busy
+                        iconName: "git-push"
+                        iconColor: theme.secondaryForeground
+                        opacity: enabled ? 0.8 : 0.3
+                        tooltip: translator.t("footer.git_push")
+                        onClicked: controller.git.push()
+                    }
+
+                    FooterIconButton {
+                        enabled: controller.git.repository && !controller.git.busy
+                        iconName: "git-refresh"
+                        iconColor: theme.secondaryForeground
+                        opacity: enabled ? 0.8 : 0.3
+                        tooltip: translator.t("footer.git_refresh")
+                        onClicked: controller.git.refresh()
+                    }
+
+                    FooterIconButton {
+                        iconName: "close"
+                        iconColor: theme.secondaryForeground
+                        opacity: 0.8
+                        tooltip: translator.t("git.close")
+                        onClicked: root.close()
+                    }
                 }
             }
 
@@ -269,7 +335,7 @@ Rectangle {
                 spacing: 12
 
                 Item {
-                    Layout.preferredWidth: Math.min(340, Math.max(170, root.width * 0.33))
+                    Layout.preferredWidth: Math.min(360, Math.max(190, root.width * 0.34))
                     Layout.fillHeight: true
 
                     ListView {
@@ -319,10 +385,19 @@ Rectangle {
                                 y: changeRow.headerHeight
                                 width: parent.width - 8
                                 height: changeRow.rowHeight
-                                radius: Math.min(3, theme.radius)
-                                color: changeRow.selected ? theme.tint(theme.accent, 0.2)
-                                     : changeMouse.containsMouse ? theme.tint(theme.foreground, 0.04)
+                                radius: Math.min(4, theme.radius)
+                                color: changeRow.selected ? theme.tint(theme.accent, 0.13)
+                                     : changeMouse.containsMouse ? theme.tint(theme.foreground, 0.05)
                                      : "transparent"
+                            }
+
+                            Rectangle {
+                                visible: changeRow.selected
+                                x: 4
+                                y: changeRow.headerHeight
+                                width: 2
+                                height: changeRow.rowHeight
+                                color: theme.accent
                             }
 
                             Text {
@@ -347,22 +422,31 @@ Rectangle {
                             }
 
                             RowLayout {
-                                x: 8
+                                x: 10
                                 y: changeRow.headerHeight + 4
-                                width: parent.width - 16
+                                width: parent.width - 20
                                 height: changeRow.rowHeight
-                                spacing: 5
+                                spacing: 6
 
-                                Text {
-                                    Layout.preferredWidth: 14
-                                    text: changeRow.modelData.code
-                                    color: changeRow.modelData.state === "conflict" ? theme.conflict
-                                         : changeRow.modelData.state === "staged" ? theme.added
-                                         : changeRow.modelData.state === "untracked" ? theme.untracked
-                                         : theme.modified
-                                    font.pixelSize: theme.textSize
-                                    font.weight: Font.DemiBold
-                                    horizontalAlignment: Text.AlignHCenter
+                                Rectangle {
+                                    Layout.preferredWidth: 18
+                                    Layout.preferredHeight: 18
+                                    color: changeRow.modelData.state === "conflict" ? theme.tint(theme.conflict, 0.18)
+                                         : changeRow.modelData.state === "staged" ? theme.tint(theme.added, 0.16)
+                                         : changeRow.modelData.state === "untracked" ? theme.tint(theme.untracked, 0.16)
+                                         : theme.tint(theme.modified, 0.16)
+                                    radius: Math.min(3, theme.radius)
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: changeRow.modelData.code
+                                        color: changeRow.modelData.state === "conflict" ? theme.conflict
+                                             : changeRow.modelData.state === "staged" ? theme.added
+                                             : changeRow.modelData.state === "untracked" ? theme.untracked
+                                             : theme.modified
+                                        font.pixelSize: Math.max(10, theme.textSize - 1)
+                                        font.weight: Font.DemiBold
+                                    }
                                 }
 
                                 Text {
@@ -461,20 +545,30 @@ Rectangle {
 
                             delegate: Item {
                                 required property var modelData
+                                readonly property string line: String(modelData)
 
-                                width: Math.max(diffList.width - 10, lineText.implicitWidth + 16)
-                                height: lineText.implicitHeight + 2
+                                width: Math.max(diffList.width - 10, lineText.implicitWidth + 20)
+                                height: lineText.implicitHeight + 3
+
+                                Rectangle {
+                                    anchors.fill: parent
+                                    visible: line.startsWith("+") && !line.startsWith("+++")
+                                             || line.startsWith("-") && !line.startsWith("---")
+                                             || line.startsWith("@@")
+                                    color: line.startsWith("+") && !line.startsWith("+++")
+                                           ? theme.tint(theme.added, 0.09)
+                                           : line.startsWith("-") && !line.startsWith("---")
+                                             ? theme.tint(theme.deleted, 0.09)
+                                             : theme.tint(theme.blue, 0.07)
+                                }
 
                                 Text {
                                     id: lineText
-                                    x: 8
+                                    x: 10
                                     anchors.verticalCenter: parent.verticalCenter
-                                    text: {
-                                        const value = String(modelData)
-                                        return value.length > 0 ? value : " "
-                                    }
+                                    text: line.length > 0 ? line : " "
                                     textFormat: Text.PlainText
-                                    color: root.lineColor(String(modelData))
+                                    color: root.lineColor(line)
                                     font.pixelSize: theme.textSize
                                 }
                             }

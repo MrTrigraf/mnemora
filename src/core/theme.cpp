@@ -323,6 +323,19 @@ Theme::Theme(const QString &themePath, QObject *parent)
     reload();
 }
 
+void Theme::setTextScale(qreal scale)
+{
+    if (scale < 0.7)
+        scale = 0.7;
+    if (scale > 2.0)
+        scale = 2.0;
+    scale = qRound(scale * 100.0) / 100.0;
+    if (qAbs(m_textScale - scale) < 0.001)
+        return;
+    m_textScale = scale;
+    emit changed();
+}
+
 QColor Theme::role(const QString &key) const
 {
     return m_roles.value(key, QColor(QStringLiteral("#888888")));

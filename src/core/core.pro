@@ -16,6 +16,7 @@ INCLUDEPATH += $$PWD $$PWD/../text $$PWD/../editor $$PWD/../syntax $$PWD/../vaul
 
 HEADERS += \
     appcontroller.h \
+    filebrowser.h \
     paths.h \
     pathwatch.h \
     settings.h \
@@ -40,6 +41,7 @@ HEADERS += \
 
 SOURCES += \
     appcontroller.cpp \
+    filebrowser.cpp \
     paths.cpp \
     settings.cpp \
     theme.cpp \

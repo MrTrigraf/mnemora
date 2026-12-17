@@ -93,6 +93,38 @@ LexerState lexLine(LanguageId language, const QString &line, const LexerState &i
         return LexerDetail::lexSql(line, inputState, tokens);
     case LanguageId::Markdown:
         return LexerDetail::lexMarkdown(line, inputState, tokens);
+    case LanguageId::TypeScript:
+        return LexerDetail::lexTypeScript(line, inputState, tokens);
+    case LanguageId::Kotlin:
+        return LexerDetail::lexKotlin(line, inputState, tokens);
+    case LanguageId::Swift:
+        return LexerDetail::lexSwift(line, inputState, tokens);
+    case LanguageId::Dart:
+        return LexerDetail::lexDart(line, inputState, tokens);
+    case LanguageId::Scala:
+        return LexerDetail::lexScala(line, inputState, tokens);
+    case LanguageId::R:
+        return LexerDetail::lexR(line, inputState, tokens);
+    case LanguageId::PowerShell:
+        return LexerDetail::lexPowerShell(line, inputState, tokens);
+    case LanguageId::Dockerfile:
+        return LexerDetail::lexDockerfile(line, inputState, tokens);
+    case LanguageId::Makefile:
+        return LexerDetail::lexMakefile(line, inputState, tokens);
+    case LanguageId::Nginx:
+        return LexerDetail::lexNginx(line, inputState, tokens);
+    case LanguageId::GraphQL:
+        return LexerDetail::lexGraphQL(line, inputState, tokens);
+    case LanguageId::Protobuf:
+        return LexerDetail::lexProtobuf(line, inputState, tokens);
+    case LanguageId::Terraform:
+        return LexerDetail::lexTerraform(line, inputState, tokens);
+    case LanguageId::Elixir:
+        return LexerDetail::lexElixir(line, inputState, tokens);
+    case LanguageId::Haskell:
+        return LexerDetail::lexHaskell(line, inputState, tokens);
+    case LanguageId::Zig:
+        return LexerDetail::lexZig(line, inputState, tokens);
     }
     return LexerState{};
 }

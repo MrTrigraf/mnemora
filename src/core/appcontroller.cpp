@@ -12,12 +12,19 @@
 AppController::AppController(Settings *settings, QObject *parent)
     : QObject(parent), m_settings(settings), m_document(new TextDocument(this)),
       m_search(new SearchController(m_document, this)), m_vault(new VaultController(this)),
-      m_notes(new NoteIndex(this)), m_git(new GitService(this))
+      m_notes(new NoteIndex(this)), m_git(new GitService(this)), m_picker(new FileBrowser(this))
 {
     if (m_settings) {
         connect(m_settings, &Settings::recentFoldersChanged,
                 this, &AppController::recentFoldersChanged);
+        connect(m_settings, &Settings::markdownPreviewDefaultChanged, this, [this] {
+            if (!m_settings || !markdownPreviewAvailable())
+                return;
+            m_markdownPreview = m_settings->markdownPreviewDefault();
+            emit previewModeChanged();
+        });
     }
+    m_markdownPreview = m_settings ? m_settings->markdownPreviewDefault() : true;
 
     connect(m_vault, &VaultController::showHiddenChanged, this, [this] {
         if (m_notes)
@@ -61,6 +68,7 @@ AppController::AppController(Settings *settings, QObject *parent)
     connect(m_document, &TextDocument::externalStateChanged,
             this, &AppController::editorStateChanged);
     connect(m_document, &TextDocument::documentReset, this, [this] {
+        m_largeFileHighlighting = false;
         refreshDocumentFacts();
         emit documentChanged();
         emit editorStateChanged();
@@ -156,7 +164,8 @@ void AppController::refreshDocumentFacts()
                                                                : QString();
         const LanguageId language = LanguageRegistry::detect(path, firstLine);
         languageId = LanguageRegistry::name(language);
-        highlightingEnabled = language != LanguageId::Plain && !m_document->isLargeFileMode();
+        highlightingEnabled = language != LanguageId::Plain
+                              && (!m_document->isLargeFileMode() || m_largeFileHighlighting);
     }
 
     if (m_languageId == languageId && m_highlightingEnabled == highlightingEnabled
@@ -250,7 +259,7 @@ int AppController::openFileWithEncoding(const QString &path,
         m_encodingChoices.clear();
         emit encodingChoiceChanged();
         clearErrorInternal();
-        m_markdownPreview = true;
+        m_markdownPreview = m_settings ? m_settings->markdownPreviewDefault() : true;
         emit previewModeChanged();
         if (vaultMode) {
             if (m_selectedKind != QStringLiteral("folder"))
@@ -495,6 +504,16 @@ void AppController::toggleMarkdownPreview()
         return;
     m_markdownPreview = !m_markdownPreview;
     emit previewModeChanged();
+}
+
+void AppController::toggleLargeFileHighlighting()
+{
+    if (!m_document || !m_document->isLargeFileMode()
+        || m_languageId == QStringLiteral("plain")) {
+        return;
+    }
+    m_largeFileHighlighting = !m_largeFileHighlighting;
+    refreshDocumentFacts();
 }
 
 int AppController::setNoteIcon(const QString &relPath, const QString &iconName, bool isDir)

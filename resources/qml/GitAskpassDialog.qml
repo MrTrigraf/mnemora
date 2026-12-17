@@ -77,6 +77,7 @@ Rectangle {
             FindField {
                 id: field
                 Layout.fillWidth: true
+                Layout.preferredHeight: Math.round(theme.textSize * 2.7)
                 visible: !controller.git.askpassYesNo
                 placeholder: translator.t("git.askpass.placeholder")
                 echoMode: controller.git.askpassPassword ? TextInput.Password : TextInput.Normal

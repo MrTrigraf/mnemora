@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Full-text search over the vault, Plain-style modal list.
+// Full-text search over the vault.
 Rectangle {
     id: root
 
@@ -16,11 +16,6 @@ Rectangle {
     z: 360
     visible: false
     color: theme.tint(Qt.black, 0.55)
-
-    MouseArea {
-        anchors.fill: parent
-        acceptedButtons: Qt.AllButtons
-    }
 
     function open() {
         visible = true
@@ -61,6 +56,12 @@ Rectangle {
         openResult(entries[currentIndex].relPath, entries[currentIndex].line)
     }
 
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.AllButtons
+        onWheel: function(wheel) { wheel.accepted = true }
+    }
+
     Connections {
         target: controller.notes
         function onSearchResultsChanged() {
@@ -71,15 +72,14 @@ Rectangle {
 
     DialogBackground {
         anchors.top: parent.top
-        anchors.topMargin: 56
+        anchors.topMargin: Math.max(36, Math.round(parent.height * 0.1))
         anchors.horizontalCenter: parent.horizontalCenter
-        width: Math.min(parent.width - 64, 680)
-        height: Math.min(parent.height - 112, column.implicitHeight + 36)
+        width: Math.min(parent.width - 48, 760)
+        height: Math.min(parent.height - anchors.topMargin - 32, 560)
 
         ColumnLayout {
-            id: column
             anchors.fill: parent
-            anchors.margins: 18
+            anchors.margins: 14
             spacing: 10
 
             RowLayout {
@@ -89,6 +89,7 @@ Rectangle {
                 FindField {
                     id: field
                     Layout.fillWidth: true
+                Layout.preferredHeight: Math.round(theme.textSize * 2.7)
                     placeholder: translator.t("search.vault_placeholder")
                     hint: controller.notes.searchRunning
                           ? translator.t("search.scanning")
@@ -131,12 +132,17 @@ Rectangle {
                 }
             }
 
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 1
+                color: theme.tint(theme.foreground, 0.08)
+            }
+
             Text {
                 visible: field.text.length > 0 && !controller.notes.searchRunning
                          && root.entries.length === 0
                 Layout.fillWidth: true
-                Layout.topMargin: 4
-                Layout.bottomMargin: 4
+                Layout.topMargin: 18
                 text: translator.t("search.no_matches")
                 color: theme.secondaryForeground
                 opacity: 0.7
@@ -144,10 +150,22 @@ Rectangle {
                 horizontalAlignment: Text.AlignHCenter
             }
 
+            Text {
+                visible: field.text.length === 0 && root.entries.length === 0
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                verticalAlignment: Text.AlignVCenter
+                horizontalAlignment: Text.AlignHCenter
+                text: translator.t("search.vault_empty")
+                color: theme.secondaryForeground
+                opacity: 0.45
+                font.pixelSize: theme.textSize
+            }
+
             ListView {
                 id: list
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(contentHeight, Math.round(theme.textSize * 24))
+                Layout.fillHeight: true
                 visible: root.entries.length > 0
                 clip: true
                 model: root.entries
@@ -161,74 +179,100 @@ Rectangle {
 
                 delegate: Item {
                     id: rowRoot
+
                     required property int index
                     required property var modelData
                     readonly property bool showHeader: index === 0
                                                      || root.entries[index - 1].relPath !== modelData.relPath
+                    readonly property real headerHeight: showHeader ? Math.round(theme.textSize * 2.4) : 0
 
-                    width: list.width
-                    height: column.height + 4
+                    width: list.width - 8
+                    x: 4
+                    height: headerHeight + Math.round(theme.textSize * 2.1)
 
                     Rectangle {
-                        anchors.fill: parent
-                        anchors.leftMargin: 4
-                        anchors.rightMargin: 4
-                        radius: Math.min(3, theme.radius)
-                        color: rowRoot.index === root.currentIndex ? theme.tint(theme.accent, 0.18)
-                              : rowMouse.containsMouse ? theme.tint(theme.foreground, 0.04) : "transparent"
+                        x: -4
+                        width: parent.width
+                        height: rowRoot.height
+                        color: rowRoot.index === root.currentIndex ? theme.tint(theme.accent, 0.12)
+                             : rowMouse.containsMouse ? theme.tint(theme.foreground, 0.04) : "transparent"
                     }
 
-                    Column {
-                        id: column
-                        x: 10
-                        width: parent.width - 20
-                        spacing: 1
+                    Rectangle {
+                        visible: rowRoot.index === root.currentIndex
+                        x: -4
+                        width: 2
+                        height: parent.height
+                        color: theme.accent
+                    }
+
+                    RowLayout {
+                        visible: rowRoot.showHeader
+                        x: 6
+                        y: 4
+                        width: parent.width - 12
+                        height: Math.round(theme.textSize * 1.8)
+                        spacing: 8
 
                         Text {
-                            visible: rowRoot.showHeader
-                            width: parent.width
                             text: rowRoot.modelData.name
-                                  + (rowRoot.modelData.path === "." ? "" : "  \u2014  " + rowRoot.modelData.path)
                             color: theme.brightForeground
+                            font.pixelSize: theme.textSize
+                            font.weight: Font.DemiBold
+                            elide: Text.ElideRight
+                            Layout.maximumWidth: Math.round(parent.width * 0.55)
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            visible: rowRoot.modelData.path !== "." && rowRoot.modelData.path.length > 0
+                            text: rowRoot.modelData.path
+                            color: theme.secondaryForeground
+                            opacity: 0.55
                             font.pixelSize: theme.textSize
                             elide: Text.ElideMiddle
                         }
+                    }
 
-                        Item {
+                    Item {
+                        x: 10
+                        y: rowRoot.headerHeight
+                        width: parent.width - 20
+                        height: Math.round(theme.textSize * 2.1)
+
+                        Row {
+                            anchors.verticalCenter: parent.verticalCenter
                             width: parent.width
-                            height: Math.round(theme.textSize * 1.5)
+                            clip: true
+                            spacing: 0
 
-                            Row {
-                                anchors.fill: parent
-                                anchors.leftMargin: 12
-                                clip: true
-                                spacing: 0
+                            Text {
+                                text: String(rowRoot.modelData.line) + ": "
+                                color: theme.secondaryForeground
+                                opacity: 0.55
+                                font.pixelSize: theme.textSize
+                            }
 
-                                Text {
-                                    text: String(rowRoot.modelData.line) + ": "
-                                    color: theme.secondaryForeground
-                                    opacity: 0.55
-                                    font.pixelSize: theme.textSize
-                                }
+                            Text {
+                                text: rowRoot.modelData.before
+                                textFormat: Text.PlainText
+                                color: theme.secondaryForeground
+                                font.pixelSize: theme.textSize
+                            }
 
-                                Text {
-                                    text: rowRoot.modelData.before
-                                    color: theme.secondaryForeground
-                                    font.pixelSize: theme.textSize
-                                }
+                            Text {
+                                text: rowRoot.modelData.match
+                                textFormat: Text.PlainText
+                                color: theme.accent
+                                font.pixelSize: theme.textSize
+                                font.weight: Font.Bold
+                            }
 
-                                Text {
-                                    text: rowRoot.modelData.match
-                                    color: theme.accent
-                                    font.pixelSize: theme.textSize
-                                    font.weight: Font.Bold
-                                }
-
-                                Text {
-                                    text: rowRoot.modelData.after
-                                    color: theme.foreground
-                                    font.pixelSize: theme.textSize
-                                }
+                            Text {
+                                text: rowRoot.modelData.after
+                                textFormat: Text.PlainText
+                                color: theme.foreground
+                                font.pixelSize: theme.textSize
                             }
                         }
                     }
@@ -240,6 +284,15 @@ Rectangle {
                         onClicked: root.openResult(rowRoot.modelData.relPath, rowRoot.modelData.line)
                     }
                 }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: translator.t("search.vault_hint")
+                color: theme.secondaryForeground
+                opacity: 0.45
+                font.pixelSize: Math.max(10, theme.textSize - 1)
+                elide: Text.ElideRight
             }
         }
     }

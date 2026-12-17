@@ -64,6 +64,7 @@ Rectangle {
             FindField {
                 id: field
                 Layout.fillWidth: true
+                Layout.preferredHeight: Math.round(theme.textSize * 2.7)
                 placeholder: root.placeholderText
 
                 Keys.onReturnPressed: root.accepted(field.text)

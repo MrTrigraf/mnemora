@@ -10,6 +10,7 @@
 #include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QGuiApplication>
+#include <QHoverEvent>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
@@ -23,6 +24,7 @@
 
 namespace {
 constexpr int TabWidth = 4;
+constexpr qreal TableCellPadding = 10.0;
 }
 
 EditorItem::EditorItem(QQuickItem *parent)
@@ -30,6 +32,7 @@ EditorItem::EditorItem(QQuickItem *parent)
 {
     setFlag(ItemAcceptsInputMethod, true);
     setAcceptedMouseButtons(Qt::LeftButton);
+    setAcceptHoverEvents(true);
     setCursor(Qt::IBeamCursor);
     setOpaquePainting(true);
     setAntialiasing(true);
@@ -38,7 +41,10 @@ EditorItem::EditorItem(QQuickItem *parent)
     connect(m_highlighter, &Highlighter::updated, this, [this] { update(); });
 
     m_markdownPreview = new MarkdownPreview(this);
-    connect(m_markdownPreview, &MarkdownPreview::changed, this, [this] { update(); });
+    connect(m_markdownPreview, &MarkdownPreview::changed, this, [this] {
+        invalidateLineLayout();
+        update();
+    });
 
     m_blinkTimer.setInterval(530);
     connect(&m_blinkTimer, &QTimer::timeout, this, [this] {
@@ -83,6 +89,7 @@ void EditorItem::recomputeFont()
     const QFontMetricsF metrics(m_font);
     m_lineHeight = std::ceil(metrics.height() * 1.25);
     m_ascent = metrics.ascent();
+    invalidateLineLayout();
     clampScroll();
     emit fontChanged();
     emit layoutChanged();
@@ -115,7 +122,19 @@ void EditorItem::setPreviewEnabled(bool enabled)
         return;
     m_previewEnabled = enabled;
     updateMarkdownPreviewState();
+    invalidateLineLayout();
     emit previewEnabledChanged();
+    update();
+}
+
+void EditorItem::setLineNumbersVisible(bool visible)
+{
+    if (m_lineNumbersVisible == visible)
+        return;
+    m_lineNumbersVisible = visible;
+    invalidateLineLayout();
+    clampScroll();
+    emit lineNumbersVisibleChanged();
     update();
 }
 
@@ -135,15 +154,42 @@ void EditorItem::updateMarkdownPreviewState()
 {
     if (m_markdownPreview)
         m_markdownPreview->setActive(previewActive());
+    invalidateLineLayout();
 }
 
 qreal EditorItem::gutterWidth() const
 {
-    if (!m_document)
+    if (!m_document || !m_lineNumbersVisible)
         return 0.0;
     const int digits = qMax(3, QString::number(m_document->lineCount()).size());
     const QFontMetricsF metrics(m_font);
     return digits * metrics.averageCharWidth() + 28.0;
+}
+
+qreal EditorItem::leftPadding() const
+{
+    const qreal base = m_lineNumbersVisible ? 4.0 : qMax<qreal>(20.0, m_fontPixelSize * 1.75);
+    if (!previewActive())
+        return base;
+    const qreal baseRight = m_lineNumbersVisible ? 24.0 : qMax<qreal>(28.0, m_fontPixelSize * 2.4);
+    const qreal available = width() - gutterWidth() - base - baseRight;
+    const qreal maxContent = qMax<qreal>(420.0, markdownCharWidth() * 96.0);
+    if (available > maxContent + 80.0)
+        return base + (available - maxContent) / 2.0;
+    return base;
+}
+
+qreal EditorItem::rightPadding() const
+{
+    const qreal base = m_lineNumbersVisible ? 24.0 : qMax<qreal>(28.0, m_fontPixelSize * 2.4);
+    if (!previewActive())
+        return base;
+    const qreal baseLeft = m_lineNumbersVisible ? 4.0 : qMax<qreal>(20.0, m_fontPixelSize * 1.75);
+    const qreal available = width() - gutterWidth() - baseLeft - base;
+    const qreal maxContent = qMax<qreal>(420.0, markdownCharWidth() * 96.0);
+    if (available > maxContent + 80.0)
+        return base + (available - maxContent) / 2.0;
+    return base;
 }
 
 #define MNEMORA_EDITOR_COLOR_PROPERTY(Setter, Member)                                                \
@@ -177,6 +223,7 @@ void EditorItem::setLanguage(LanguageId language)
     if (m_highlighter)
         m_highlighter->setLanguage(language);
     updateMarkdownPreviewState();
+    invalidateLineLayout();
     if (m_completionActive) {
         m_completionActive = false;
         emit completionDismissed();
@@ -189,6 +236,26 @@ void EditorItem::setLanguage(LanguageId language)
 void EditorItem::setLanguageId(const QString &id)
 {
     setLanguage(LanguageRegistry::fromName(id));
+}
+
+void EditorItem::setLargeFileHighlightingEnabled(bool enabled)
+{
+    if (m_largeFileHighlightingEnabled == enabled)
+        return;
+    m_largeFileHighlightingEnabled = enabled;
+    if (m_highlighter)
+        m_highlighter->setLargeFileOverride(enabled);
+    emit largeFileHighlightingChanged();
+    update();
+}
+
+void EditorItem::setFrontmatterLabel(const QString &label)
+{
+    if (m_frontmatterLabel == label)
+        return;
+    m_frontmatterLabel = label;
+    emit frontmatterLabelChanged();
+    update();
 }
 
 QVariantMap EditorItem::syntaxColors() const
@@ -268,11 +335,266 @@ void EditorItem::setSearch(SearchController *search)
     update();
 }
 
+void EditorItem::invalidateLineLayout() const
+{
+    m_lineLayoutDirty = true;
+}
+
+qreal EditorItem::frontmatterLineHeight(int lineIndex, const MarkdownBlock &block) const
+{
+    if (lineIndex == block.startLine)
+        return qMax<qreal>(m_lineHeight, 30.0);
+    if (lineIndex == block.endLine)
+        return 0.0;
+    for (const MarkdownProperty &prop : block.frontmatterProperties) {
+        if (prop.keyLine == lineIndex)
+            return qMax<qreal>(m_lineHeight, 27.0);
+        if (prop.itemLines.contains(lineIndex))
+            return 0.0;
+    }
+    const QString raw = m_document ? m_document->lineText(lineIndex) : QString();
+    if (raw.trimmed().isEmpty())
+        return 0.0;
+    return qMax<qreal>(m_lineHeight, 27.0);
+}
+
+qreal EditorItem::markdownBaseRowHeight(int lineIndex, const MarkdownLine &line,
+                                        const MarkdownBlock &block) const
+{
+    if (block.kind == MarkdownBlockKind::Frontmatter)
+        return frontmatterLineHeight(lineIndex, block);
+    if (block.kind == MarkdownBlockKind::Table) {
+        if (line.tableSeparator)
+            return 0.0;
+        return m_lineHeight;
+    }
+    if (line.headingLevel > 0) {
+        const QFont font = markdownFont(MarkdownRun(), line.headingLevel, false);
+        const QFontMetricsF metrics(font);
+        return qMax<qreal>(m_lineHeight, std::ceil(metrics.height() * 1.35));
+    }
+    return m_lineHeight;
+}
+
+bool EditorItem::markdownBlockWraps(const MarkdownBlock &block) const
+{
+    switch (block.kind) {
+    case MarkdownBlockKind::Heading:
+    case MarkdownBlockKind::Paragraph:
+    case MarkdownBlockKind::ListItem:
+    case MarkdownBlockKind::Callout:
+    case MarkdownBlockKind::BlockQuote:
+    case MarkdownBlockKind::HtmlBlock:
+    case MarkdownBlockKind::CodeBlock:
+        return true;
+    default:
+        return false;
+    }
+}
+
+qreal EditorItem::markdownLineVisualHeight(int lineIndex, const MarkdownLine &line,
+                                           const MarkdownBlock &block) const
+{
+    if (block.kind == MarkdownBlockKind::Table) {
+        if (line.tableSeparator)
+            return 0.0;
+        return markdownTableRowHeightForLine(lineIndex, line, block);
+    }
+    const qreal base = markdownBaseRowHeight(lineIndex, line, block);
+    if (base <= 0.0 || !markdownBlockWraps(block))
+        return base;
+    const qreal charW = markdownCharWidth();
+    qreal startX = textLeft() - m_xOffset + line.indentChars * charW;
+    if (line.task)
+        startX += 3.0 * charW;
+    const qreal available = qMax<qreal>(40.0, width() - rightPadding() - startX);
+    const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, startX, available, false);
+    return base * qMax(1, rows.size());
+}
+
+QVector<qreal> EditorItem::markdownTableColumnWidths(const MarkdownBlock &block) const
+{
+    if (!m_markdownPreview)
+        return {};
+    int cols = qMax(block.tableWidths.size(), 1);
+    const int start = qMax(0, block.startLine);
+    const int end = qMin(block.endLine, m_markdownPreview->lineCount() - 1);
+    for (int line = start; line <= end; ++line) {
+        const MarkdownLine &row = m_markdownPreview->line(line);
+        if (!row.tableSeparator)
+            cols = qMax(cols, row.tableCells.size());
+    }
+    QVector<qreal> widths(cols, 0.0);
+    for (int line = start; line <= end; ++line) {
+        const MarkdownLine &row = m_markdownPreview->line(line);
+        if (row.tableSeparator)
+            continue;
+        for (int c = 0; c < row.tableCells.size() && c < cols; ++c) {
+            qreal contentWidth = 0.0;
+            for (const MarkdownRun &run : row.tableCells.at(c)) {
+                const QFont font = markdownFont(run, 0, row.tableHeader);
+                contentWidth += QFontMetricsF(font).horizontalAdvance(run.text);
+            }
+            widths[c] = qMax(widths[c], contentWidth);
+        }
+    }
+    const qreal minimum = qMax<qreal>(56.0, m_fontPixelSize * 4.5);
+    for (int c = 0; c < cols; ++c)
+        widths[c] = qMax(minimum, widths[c] + 2.0 * TableCellPadding);
+    qreal naturalTotal = 0.0;
+    qreal widest = 0.0;
+    for (qreal width : widths) {
+        naturalTotal += width;
+        widest = qMax(widest, width);
+    }
+    const qreal available = qMax<qreal>(120.0, width() - rightPadding() - textLeft());
+    if (naturalTotal > available && cols > 0) {
+        const qreal minAllowed = qMin<qreal>(qMax<qreal>(44.0, m_fontPixelSize * 3.6),
+                                             available / cols);
+        qreal low = minAllowed;
+        qreal high = widest;
+        for (int iteration = 0; iteration < 32; ++iteration) {
+            const qreal mid = (low + high) / 2.0;
+            qreal sum = 0.0;
+            for (qreal width : widths)
+                sum += qMin(width, mid);
+            if (sum > available)
+                high = mid;
+            else
+                low = mid;
+        }
+        qreal sum = 0.0;
+        for (int c = 0; c < cols; ++c) {
+            widths[c] = qMin(widths.at(c), low);
+            sum += widths.at(c);
+        }
+        const qreal slack = available - sum;
+        if (slack > 0.01)
+            widths[cols - 1] += slack;
+    }
+    return widths;
+}
+
+qreal EditorItem::markdownTableRowHeightForLine(int lineIndex, const MarkdownLine &line,
+                                                const MarkdownBlock &block) const
+{
+    Q_UNUSED(lineIndex);
+    if (line.tableSeparator)
+        return 0.0;
+    const QVector<qreal> widths = markdownTableColumnWidths(block);
+    const int cols = qMax(widths.size(), line.tableCells.size());
+    int maxRows = 1;
+    for (int c = 0; c < cols; ++c) {
+        const QVector<MarkdownRun> sourceRuns = line.tableCells.value(c);
+        if (sourceRuns.isEmpty())
+            continue;
+        QVector<MarkdownRun> runs = sourceRuns;
+        if (line.tableHeader) {
+            for (MarkdownRun &run : runs) {
+                if (run.color == MdColorDefault && !run.customColor.isValid()
+                    && run.tokenKind == 0)
+                    run.style |= MdStyleBold;
+            }
+        }
+        MarkdownLine cellLine;
+        cellLine.runs = runs;
+        cellLine.align = block.tableAligns.value(c, 0);
+        const qreal colWidth = widths.value(c, qMax<qreal>(44.0, m_fontPixelSize * 3.6));
+        const qreal inner = qMax<qreal>(20.0, colWidth - 2.0 * TableCellPadding);
+        const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(
+                cellLine, textLeft() - m_xOffset + TableCellPadding, inner, line.tableHeader);
+        maxRows = qMax(maxRows, rows.size());
+    }
+    return qMax<qreal>(26.0, maxRows * m_lineHeight + 10.0);
+}
+
+void EditorItem::ensureLineLayout() const
+{
+    if (m_markdownPreview && previewActive() && m_markdownPreview->active())
+        m_markdownPreview->ensureParsed();
+    const int count = m_document ? m_document->lineCount() : 0;
+    if (!m_lineLayoutDirty && m_lineLayoutCount == count)
+        return;
+    m_lineLayoutDirty = false;
+    m_lineLayoutCount = count;
+    m_lineHeights.resize(count);
+    m_lineTops.resize(count + 1);
+    if (count <= 0) {
+        m_lineTops[0] = 0.0;
+        return;
+    }
+    const bool preview = previewActive() && m_markdownPreview && m_markdownPreview->hasData()
+                         && m_markdownPreview->lineCount() == count;
+    QSet<int> active;
+    if (preview)
+        active = activeMarkdownBlocks();
+    qreal y = 0.0;
+    for (int line = 0; line < count; ++line) {
+        qreal height = m_lineHeight;
+        if (preview && lineRenderedNow(line, active)) {
+            const MarkdownLine &ml = m_markdownPreview->line(line);
+            if (ml.blockIndex >= 0) {
+                const MarkdownBlock &mb = m_markdownPreview->block(ml.blockIndex);
+                height = markdownLineVisualHeight(line, ml, mb);
+            }
+        } else if (rawLineWraps()) {
+            height = m_lineHeight * rawRowsForLine(line).size();
+        }
+        if (height < 0.0)
+            height = 0.0;
+        m_lineTops[line] = y;
+        m_lineHeights[line] = height;
+        y += height;
+    }
+    m_lineTops[count] = y;
+}
+
+qreal EditorItem::lineTopOffset(int lineIndex) const
+{
+    ensureLineLayout();
+    const int count = m_lineHeights.size();
+    if (count <= 0)
+        return 0.0;
+    lineIndex = qBound(0, lineIndex, count - 1);
+    return m_lineTops.at(lineIndex);
+}
+
+qreal EditorItem::lineHeightAt(int lineIndex) const
+{
+    ensureLineLayout();
+    const int count = m_lineHeights.size();
+    if (count <= 0)
+        return m_lineHeight;
+    lineIndex = qBound(0, lineIndex, count - 1);
+    return m_lineHeights.at(lineIndex);
+}
+
+qreal EditorItem::lineY(int lineIndex) const
+{
+    return topPadding() + lineTopOffset(lineIndex) - m_scrollY;
+}
+
+int EditorItem::lineAtContentY(qreal contentY) const
+{
+    ensureLineLayout();
+    const int count = m_lineHeights.size();
+    if (count <= 0)
+        return 0;
+    if (contentY <= 0.0)
+        return 0;
+    if (contentY >= m_lineTops.at(count))
+        return count - 1;
+    const auto it = std::upper_bound(m_lineTops.constBegin(), m_lineTops.constEnd(), contentY);
+    int line = static_cast<int>(it - m_lineTops.constBegin()) - 1;
+    return qBound(0, line, count - 1);
+}
+
 qreal EditorItem::contentHeight() const
 {
     if (!m_document)
         return topPadding() * 2.0;
-    return topPadding() * 2.0 + static_cast<qreal>(m_document->lineCount()) * m_lineHeight;
+    ensureLineLayout();
+    return topPadding() * 2.0 + (m_lineTops.isEmpty() ? 0.0 : m_lineTops.last());
 }
 
 qreal EditorItem::maxScrollY() const
@@ -304,6 +626,7 @@ void EditorItem::clampScroll()
 void EditorItem::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry)
 {
     QQuickPaintedItem::geometryChange(newGeometry, oldGeometry);
+    invalidateLineLayout();
     clampScroll();
     emit layoutChanged();
 }
@@ -318,6 +641,7 @@ void EditorItem::resetView()
     m_dragging = false;
     m_completionActive = false;
     m_completionSuppressed = false;
+    invalidateLineLayout();
     emit completionDismissed();
     clampScroll();
     emit scrollChanged();
@@ -346,8 +670,10 @@ void EditorItem::onContentChanged()
     const qint64 length = m_document->length();
     m_cursor = qBound<qint64>(0, m_cursor, length);
     m_anchor = qBound<qint64>(0, m_anchor, length);
+    invalidateLineLayout();
     clampScroll();
-    ensureCursorVisible();
+    if (!m_suppressAutoEnsure)
+        ensureCursorVisible();
     updateCursorMetrics();
     emit layoutChanged();
     update();
@@ -355,6 +681,7 @@ void EditorItem::onContentChanged()
 
 void EditorItem::updateCursorMetrics()
 {
+    invalidateLineLayout();
     if (m_search)
         m_search->setCursorOffset(m_cursor);
     emit cursorChanged();
@@ -472,7 +799,9 @@ void EditorItem::applyWikiCompletion(const QString &text)
     const qint64 start = qBound<qint64>(0, m_completionStart, m_document->length());
     const qint64 end = qBound<qint64>(start, m_cursor, m_document->length());
     m_suppressCompletionUpdate = true;
+    m_suppressAutoEnsure = true;
     m_document->edit(start, end - start, text);
+    m_suppressAutoEnsure = false;
     m_suppressCompletionUpdate = false;
     m_cursor = start + text.size();
     m_anchor = m_cursor;
@@ -550,7 +879,7 @@ void EditorItem::updateCompletion()
         emit completionChanged();
     }
     emit completionRequested(notePart, headingPart, headingMode,
-                             QRectF(cursorPoint(), QSizeF(2.0, m_lineHeight)));
+                             QRectF(cursorPoint(), QSizeF(2.0, lineHeightAt(line))));
 }
 
 qint64 EditorItem::selectionStart() const
@@ -597,6 +926,78 @@ qreal EditorItem::columnX(const QString &line, qint64 column) const
     return metrics.horizontalAdvance(display.left(displayCol));
 }
 
+bool EditorItem::rawLineWraps() const
+{
+    return previewActive();
+}
+
+int EditorItem::sourceColumnForDisplayColumn(const QString &line, int displayCol) const
+{
+    displayCol = qMax(0, displayCol);
+    for (int col = 0; col <= line.size(); ++col) {
+        if (displayColumn(line, col) >= displayCol)
+            return col;
+    }
+    return line.size();
+}
+
+QVector<QPair<int, int>> EditorItem::wrapDisplayRows(const QString &display, qreal available) const
+{
+    QVector<QPair<int, int>> rows;
+    const int n = display.size();
+    if (n == 0) {
+        rows.append(qMakePair(0, 0));
+        return rows;
+    }
+    const QFontMetricsF metrics(m_font);
+    const qreal maxWidth = qMax<qreal>(40.0, available);
+    QVector<qreal> prefix(n + 1, 0.0);
+    for (int i = 0; i < n; ++i)
+        prefix[i + 1] = prefix[i] + metrics.horizontalAdvance(display.mid(i, 1));
+    int start = 0;
+    while (start < n) {
+        if (prefix.at(n) - prefix.at(start) <= maxWidth) {
+            rows.append(qMakePair(start, n));
+            break;
+        }
+        int low = start + 1;
+        int high = n;
+        int best = start + 1;
+        while (low <= high) {
+            const int mid = (low + high) / 2;
+            if (prefix.at(mid) - prefix.at(start) <= maxWidth) {
+                best = mid;
+                low = mid + 1;
+            } else {
+                high = mid - 1;
+            }
+        }
+        int end = best;
+        if (end < n && !display.at(end - 1).isSpace()) {
+            for (int k = end - 1; k > start; --k) {
+                if (display.at(k).isSpace()) {
+                    end = k + 1;
+                    break;
+                }
+            }
+        }
+        if (end <= start)
+            end = qMin(n, start + 1);
+        rows.append(qMakePair(start, end));
+        start = end;
+    }
+    return rows;
+}
+
+QVector<QPair<int, int>> EditorItem::rawRowsForLine(int lineIndex) const
+{
+    if (!m_document || !rawLineWraps())
+        return {qMakePair(0, 0)};
+    const QString display = displayLine(m_document->lineText(lineIndex));
+    const qreal available = qMax<qreal>(40.0, width() - rightPadding() - textLeft());
+    return wrapDisplayRows(display, available);
+}
+
 QPointF EditorItem::cursorPoint() const
 {
     if (!m_document)
@@ -604,9 +1005,27 @@ QPointF EditorItem::cursorPoint() const
     const int line = m_document->lineForOffset(m_cursor);
     const qint64 lineStart = m_document->lineStart(line);
     const QString lineText = m_document->lineText(line);
+    if (rawLineWraps()) {
+        const QString display = displayLine(lineText);
+        const int displayCol = static_cast<int>(displayColumn(lineText, m_cursor - lineStart));
+        const QVector<QPair<int, int>> rows = wrapDisplayRows(
+                display, qMax<qreal>(40.0, width() - rightPadding() - textLeft()));
+        int row = rows.size() - 1;
+        for (int r = 0; r < rows.size(); ++r) {
+            if (displayCol <= rows.at(r).second) {
+                row = r;
+                break;
+            }
+        }
+        const int localEnd = qBound(rows.at(row).first, displayCol, rows.at(row).second);
+        const QFontMetricsF metrics(m_font);
+        const qreal x = textLeft() - m_xOffset
+                        + metrics.horizontalAdvance(display.mid(rows.at(row).first,
+                                                                localEnd - rows.at(row).first));
+        return QPointF(x, lineY(line) + row * m_lineHeight);
+    }
     const qreal x = textLeft() + columnX(lineText, m_cursor - lineStart) - m_xOffset;
-    const qreal y = topPadding() + static_cast<qreal>(line) * m_lineHeight - m_scrollY;
-    return QPointF(x, y);
+    return QPointF(x, lineY(line));
 }
 
 void EditorItem::ensureCursorVisible()
@@ -614,18 +1033,26 @@ void EditorItem::ensureCursorVisible()
     if (!m_document)
         return;
 
+    invalidateLineLayout();
     const int line = m_document->lineForOffset(m_cursor);
-    const qreal lineTop = topPadding() + static_cast<qreal>(line) * m_lineHeight;
+    const qreal lineTop = topPadding() + lineTopOffset(line);
+    const qreal rowHeight = qMax(m_lineHeight, lineHeightAt(line));
     const qreal viewHeight = height();
     if (lineTop < m_scrollY + topPadding()) {
         setScrollY(lineTop - topPadding());
-    } else if (lineTop + m_lineHeight > m_scrollY + viewHeight) {
-        setScrollY(lineTop + m_lineHeight - viewHeight + 2.0);
+    } else if (lineTop + rowHeight > m_scrollY + viewHeight) {
+        setScrollY(lineTop + rowHeight - viewHeight + 2.0);
     }
 
     const qint64 lineStart = m_document->lineStart(line);
     const QString lineText = m_document->lineText(line);
-    const qreal x = columnX(lineText, m_cursor - lineStart);
+    qreal x = 0.0;
+    if (rawLineWraps()) {
+        const QPointF point = cursorPoint();
+        x = point.x() - textLeft() + m_xOffset;
+    } else {
+        x = columnX(lineText, m_cursor - lineStart);
+    }
     const qreal available = qMax<qreal>(20.0, width() - gutterWidth() - leftPadding() - rightPadding());
     if (x - m_xOffset < 0.0)
         m_xOffset = x;
@@ -701,8 +1128,7 @@ qint64 EditorItem::positionAt(const QPointF &point) const
     if (!m_document)
         return 0;
     const qreal contentY = point.y() - topPadding() + m_scrollY;
-    const int line = qBound(0, static_cast<int>(std::floor(contentY / m_lineHeight)),
-                            m_document->lineCount() - 1);
+    const int line = lineAtContentY(contentY);
     if (previewActive() && m_markdownPreview) {
         m_markdownPreview->ensureParsed();
         if (markdownUsable() && lineRenderedNow(line, activeMarkdownBlocks()))
@@ -713,6 +1139,33 @@ qint64 EditorItem::positionAt(const QPointF &point) const
     const QString display = displayLine(lineText);
     const QFontMetricsF metrics(m_font);
     const qreal target = point.x() - textLeft() + m_xOffset;
+
+    if (rawLineWraps()) {
+        const QVector<QPair<int, int>> rows = wrapDisplayRows(
+                display, qMax<qreal>(40.0, width() - rightPadding() - textLeft()));
+        const int row = qBound(0,
+                static_cast<int>(std::floor((point.y() - lineY(line)) / m_lineHeight)),
+                rows.size() - 1);
+        const int rowStart = rows.at(row).first;
+        const int rowEnd = rows.at(row).second;
+        int displayCol = rowStart;
+        qreal x = 0.0;
+        int i = rowStart;
+        while (i < rowEnd) {
+            int step = 1;
+            if (display.at(i).isHighSurrogate() && i + 1 < rowEnd
+                && display.at(i + 1).isLowSurrogate())
+                step = 2;
+            const qreal width = metrics.horizontalAdvance(display.mid(i, step));
+            if (target < x + width / 2.0)
+                break;
+            x += width;
+            i += step;
+            displayCol = i;
+        }
+        const int sourceCol = sourceColumnForDisplayColumn(lineText, displayCol);
+        return lineStart + qBound(0, sourceCol, lineText.size());
+    }
 
     qsizetype displayPos = 0;
     qint64 sourceCol = 0;
@@ -780,7 +1233,9 @@ void EditorItem::replaceSelection(const QString &text)
     if (start == end && normalized.isEmpty())
         return;
 
+    m_suppressAutoEnsure = true;
     m_document->edit(start, end - start, normalized);
+    m_suppressAutoEnsure = false;
     m_cursor = start + normalized.size();
     m_anchor = m_cursor;
     m_preedit.clear();
@@ -799,7 +1254,9 @@ void EditorItem::deleteSelection()
     const qint64 end = selectionEnd();
     if (start == end)
         return;
+    m_suppressAutoEnsure = true;
     m_document->edit(start, end - start, QString());
+    m_suppressAutoEnsure = false;
     m_cursor = start;
     m_anchor = start;
     ensureCursorVisible();
@@ -911,10 +1368,12 @@ void EditorItem::keyPressEvent(QKeyEvent *event)
     switch (event->key()) {
     case Qt::Key_Z:
         if (ctrl) {
+            m_suppressAutoEnsure = true;
             if (shift)
                 m_document->redo();
             else
                 m_document->undo();
+            m_suppressAutoEnsure = false;
             m_preedit.clear();
             m_cursor = qBound<qint64>(0, m_cursor, m_document->length());
             m_anchor = qBound<qint64>(0, m_anchor, m_document->length());
@@ -927,7 +1386,9 @@ void EditorItem::keyPressEvent(QKeyEvent *event)
         break;
     case Qt::Key_Y:
         if (ctrl) {
+            m_suppressAutoEnsure = true;
             m_document->redo();
+            m_suppressAutoEnsure = false;
             m_preedit.clear();
             m_cursor = qBound<qint64>(0, m_cursor, m_document->length());
             m_anchor = qBound<qint64>(0, m_anchor, m_document->length());
@@ -1023,7 +1484,9 @@ void EditorItem::keyPressEvent(QKeyEvent *event)
         } else if (m_cursor > 0) {
             const qint64 previous = previousCharacter(m_cursor);
             m_completionSuppressed = false;
+            m_suppressAutoEnsure = true;
             m_document->edit(previous, m_cursor - previous, QString());
+            m_suppressAutoEnsure = false;
             m_cursor = previous;
             m_anchor = previous;
             m_preedit.clear();
@@ -1039,7 +1502,9 @@ void EditorItem::keyPressEvent(QKeyEvent *event)
         } else if (m_cursor < length) {
             const qint64 next = nextCharacter(m_cursor);
             m_completionSuppressed = false;
+            m_suppressAutoEnsure = true;
             m_document->edit(m_cursor, next - m_cursor, QString());
+            m_suppressAutoEnsure = false;
             m_preedit.clear();
             ensureCursorVisible();
             updateCursorMetrics();
@@ -1087,20 +1552,18 @@ void EditorItem::mousePressEvent(QMouseEvent *event)
         m_markdownPreview->ensureParsed();
         if (markdownUsable()) {
             const qreal contentY = event->position().y() - topPadding() + m_scrollY;
-            clickLine = qBound(0, static_cast<int>(std::floor(contentY / m_lineHeight)),
-                               m_document->lineCount() - 1);
+            clickLine = lineAtContentY(contentY);
             previewRendered = lineRenderedNow(clickLine, activeMarkdownBlocks());
         }
     }
-    if (event->modifiers().testFlag(Qt::ControlModifier)) {
-        if (previewRendered && tryOpenMarkdownLink(clickLine, event->position())) {
-            event->accept();
-            return;
-        }
-        if (!previewRendered && tryOpenRawNoteLink(clickLine, event->position())) {
-            event->accept();
-            return;
-        }
+    if (previewRendered && tryOpenMarkdownLink(clickLine, event->position())) {
+        event->accept();
+        return;
+    }
+    if (event->modifiers().testFlag(Qt::ControlModifier)
+        && !previewRendered && tryOpenRawNoteLink(clickLine, event->position())) {
+        event->accept();
+        return;
     }
     if (previewRendered && tryToggleMarkdownTask(clickLine, event->position())) {
         event->accept();
@@ -1110,9 +1573,16 @@ void EditorItem::mousePressEvent(QMouseEvent *event)
     if (event->modifiers().testFlag(Qt::ShiftModifier)) {
         setCaret(pos, true);
     } else {
+        ensureLineLayout();
+        const qreal oldTop = lineTopOffset(clickLine);
+        const qreal oldScroll = m_scrollY;
         m_anchor = pos;
         m_cursor = pos;
         m_preedit.clear();
+        invalidateLineLayout();
+        ensureLineLayout();
+        const qreal newTop = lineTopOffset(clickLine);
+        setScrollY(oldScroll + newTop - oldTop);
         ensureCursorVisible();
         updateCursorMetrics();
         restartBlink();
@@ -1147,6 +1617,18 @@ void EditorItem::mouseReleaseEvent(QMouseEvent *event)
     event->ignore();
 }
 
+void EditorItem::hoverMoveEvent(QHoverEvent *event)
+{
+    setCursor(markdownInteractiveAt(event->position()) ? Qt::PointingHandCursor : Qt::IBeamCursor);
+    event->accept();
+}
+
+void EditorItem::hoverLeaveEvent(QHoverEvent *event)
+{
+    setCursor(Qt::IBeamCursor);
+    event->accept();
+}
+
 void EditorItem::mouseDoubleClickEvent(QMouseEvent *event)
 {
     if (!m_document || event->button() != Qt::LeftButton) {
@@ -1154,6 +1636,26 @@ void EditorItem::mouseDoubleClickEvent(QMouseEvent *event)
         return;
     }
     forceActiveFocus(Qt::MouseFocusReason);
+    bool previewRendered = false;
+    int clickLine = 0;
+    if (previewActive() && m_markdownPreview) {
+        m_markdownPreview->ensureParsed();
+        if (markdownUsable()) {
+            const qreal contentY = event->position().y() - topPadding() + m_scrollY;
+            clickLine = lineAtContentY(contentY);
+            previewRendered = lineRenderedNow(clickLine, activeMarkdownBlocks());
+        }
+    }
+    if (previewRendered) {
+        if (tryOpenMarkdownLink(clickLine, event->position())) {
+            event->accept();
+            return;
+        }
+        if (tryToggleMarkdownTask(clickLine, event->position())) {
+            event->accept();
+            return;
+        }
+    }
     selectWordAt(positionAt(event->position()));
     event->accept();
 }
@@ -1216,10 +1718,11 @@ QVariant EditorItem::inputMethodQuery(Qt::InputMethodQuery query) const
         return true;
     case Qt::ImCursorRectangle: {
         const QPointF point = cursorPoint();
+        const int line = m_document ? m_document->lineForOffset(m_cursor) : 0;
         const qreal preeditWidth = m_preedit.isEmpty()
                                        ? 0.0
                                        : QFontMetricsF(m_font).horizontalAdvance(m_preedit);
-        return QRectF(point.x() + preeditWidth, point.y(), 2.0, m_lineHeight);
+        return QRectF(point.x() + preeditWidth, point.y(), 2.0, qMax(m_lineHeight, lineHeightAt(line)));
     }
     case Qt::ImFont:
         return m_font;
@@ -1244,6 +1747,7 @@ void EditorItem::drawLine(QPainter *painter, int line, qint64 selStart, qint64 s
     if (!m_document)
         return;
 
+    painter->setFont(m_font);
     const QString lineText = m_document->lineText(line);
     const QString display = displayLine(lineText);
     const qint64 lineStart = m_document->lineStart(line);
@@ -1252,9 +1756,21 @@ void EditorItem::drawLine(QPainter *painter, int line, qint64 selStart, qint64 s
                                                                  : m_document->length();
     const QFontMetricsF metrics(m_font);
     const qreal x0 = textLeft() - m_xOffset;
-    const qreal y = topPadding() + static_cast<qreal>(line) * m_lineHeight - m_scrollY;
-    const qreal baseline = y + (m_lineHeight - metrics.height()) / 2.0 + metrics.ascent();
+    const qreal lineTop = lineY(line);
+    const qreal spaceWidth = metrics.horizontalAdvance(QStringLiteral(" "));
+    const QVector<QPair<int, int>> rows = rawLineWraps()
+            ? wrapDisplayRows(display, qMax<qreal>(40.0, width() - rightPadding() - textLeft()))
+            : QVector<QPair<int, int>>{qMakePair(0, display.size())};
+    QVector<qreal> prefix(display.size() + 1, 0.0);
+    for (int i = 0; i < display.size(); ++i)
+        prefix[i + 1] = prefix[i] + metrics.horizontalAdvance(display.mid(i, 1));
 
+    struct Highlight {
+        int start = 0;
+        int end = 0;
+        int color = 0; // 0 selection, 1 match, 2 current match
+    };
+    QVector<Highlight> highlights;
     if (m_search && m_search->active()) {
         const QVector<LiteralSearchScanner::Match> matches = m_search->matchesForLine(line);
         for (const LiteralSearchScanner::Match &match : matches) {
@@ -1264,68 +1780,99 @@ void EditorItem::drawLine(QPainter *painter, int line, qint64 selStart, qint64 s
                 continue;
             const qint64 fromCol = qBound<qint64>(0, from - lineStart, lineText.size());
             const qint64 toCol = qBound<qint64>(fromCol, to - lineStart, lineText.size());
-            const qreal left = x0 + columnX(lineText, fromCol);
-            const qreal right = x0 + columnX(lineText, toCol);
+            Highlight h;
+            h.start = static_cast<int>(displayColumn(lineText, fromCol));
+            h.end = static_cast<int>(displayColumn(lineText, toCol));
             const bool current = m_search->hasCurrentMatch()
                                  && m_search->currentStart() == match.start
                                  && m_search->currentLength() == match.length;
-            painter->fillRect(QRectF(left, y + 2.0, qMax<qreal>(2.0, right - left),
-                                     m_lineHeight - 4.0),
-                              current ? m_currentMatchColor : m_matchColor);
+            h.color = current ? 2 : 1;
+            highlights.append(h);
         }
     }
-
     if (selEnd > selStart && selEnd > lineStart && selStart < nextStart) {
         const qint64 from = qMax(selStart, lineStart);
         const qint64 to = qMin(selEnd, nextStart);
         const qint64 fromCol = qBound<qint64>(0, from - lineStart, lineText.size());
         const qint64 toCol = qBound<qint64>(0, qMin(to, lineEnd) - lineStart, lineText.size());
-        const qreal left = x0 + columnX(lineText, fromCol);
-        qreal right = x0 + columnX(lineText, toCol);
-        if (to > lineEnd)
-            right = qMax(right, left + metrics.horizontalAdvance(QStringLiteral(" ")));
-        if (right - left > 0.0 || to > lineEnd) {
-            painter->fillRect(QRectF(left, y + 2.0, qMax<qreal>(2.0, right - left), m_lineHeight - 4.0),
-                              m_selectionColor);
-        }
+        Highlight h;
+        h.start = static_cast<int>(displayColumn(lineText, fromCol));
+        h.end = static_cast<int>(displayColumn(lineText, toCol));
+        if (to > lineEnd && h.end == h.start)
+            h.end = h.start + 1;
+        h.color = 0;
+        highlights.prepend(h);
     }
 
+    struct Segment {
+        int start = 0;
+        int end = 0;
+        QColor color;
+    };
+    QVector<Segment> segments;
     QVector<Token> tokens;
     if (m_highlighter)
         tokens = m_highlighter->tokensForLine(line);
-
-    if (tokens.isEmpty()) {
-        painter->setPen(m_foregroundColor);
-        painter->drawText(QPointF(x0, baseline), display);
-        return;
-    }
-
-    const auto drawSegment = [&](int sourceStart, int sourceEnd, const QColor &color) {
-        sourceStart = qBound(0, sourceStart, lineText.size());
-        sourceEnd = qBound(sourceStart, sourceEnd, lineText.size());
-        if (sourceEnd <= sourceStart)
+    const auto addSegment = [&](int sourceStart, int sourceEnd, const QColor &color) {
+        const int s = qBound(0, sourceStart, lineText.size());
+        const int e = qBound(s, sourceEnd, lineText.size());
+        if (e <= s)
             return;
-        const qsizetype displayStart = displayColumn(lineText, sourceStart);
-        const qsizetype displayEnd = displayColumn(lineText, sourceEnd);
-        if (displayEnd <= displayStart)
-            return;
-        const qreal x = x0 + metrics.horizontalAdvance(display.left(displayStart));
-        painter->setPen(color);
-        painter->drawText(QPointF(x, baseline), display.mid(displayStart, displayEnd - displayStart));
+        Segment seg;
+        seg.start = static_cast<int>(displayColumn(lineText, s));
+        seg.end = static_cast<int>(displayColumn(lineText, e));
+        seg.color = color;
+        if (seg.end > seg.start)
+            segments.append(seg);
     };
-
-    int sourcePos = 0;
-    for (const Token &token : tokens) {
-        const int tokenStart = qBound(0, token.start, lineText.size());
-        const int tokenEnd = qBound(tokenStart, token.start + token.length, lineText.size());
-        if (tokenStart > sourcePos)
-            drawSegment(sourcePos, tokenStart, m_foregroundColor);
-        if (tokenEnd > tokenStart)
-            drawSegment(tokenStart, tokenEnd, colorForToken(static_cast<int>(token.kind)));
-        sourcePos = qMax(sourcePos, tokenEnd);
+    if (tokens.isEmpty()) {
+        addSegment(0, lineText.size(), m_foregroundColor);
+    } else {
+        int sourcePos = 0;
+        for (const Token &token : tokens) {
+            const int tokenStart = qBound(0, token.start, lineText.size());
+            const int tokenEnd = qBound(tokenStart, token.start + token.length, lineText.size());
+            if (tokenStart > sourcePos)
+                addSegment(sourcePos, tokenStart, m_foregroundColor);
+            if (tokenEnd > tokenStart)
+                addSegment(tokenStart, tokenEnd, colorForToken(static_cast<int>(token.kind)));
+            sourcePos = qMax(sourcePos, tokenEnd);
+        }
+        if (sourcePos < lineText.size())
+            addSegment(sourcePos, lineText.size(), m_foregroundColor);
     }
-    if (sourcePos < lineText.size())
-        drawSegment(sourcePos, lineText.size(), m_foregroundColor);
+
+    for (int r = 0; r < rows.size(); ++r) {
+        const int rowStart = rows.at(r).first;
+        const int rowEnd = rows.at(r).second;
+        const qreal y = lineTop + r * m_lineHeight;
+        const qreal baseline = y + (m_lineHeight - metrics.height()) / 2.0 + metrics.ascent();
+        const qreal rowOriginX = x0 - prefix.at(rowStart);
+        for (const Highlight &h : highlights) {
+            const int hs = qMax(rowStart, h.start);
+            const int he = qMin(rowEnd, h.end);
+            if (he <= hs)
+                continue;
+            const qreal left = rowOriginX + prefix.at(hs);
+            qreal right = rowOriginX + prefix.at(he);
+            if (h.color == 0 && h.end > rowEnd)
+                right = qMax(right, left + spaceWidth);
+            const QColor color = h.color == 2 ? m_currentMatchColor
+                                : h.color == 1 ? m_matchColor : m_selectionColor;
+            painter->fillRect(QRectF(left, y + 2.0, qMax<qreal>(2.0, right - left),
+                                     m_lineHeight - 4.0), color);
+        }
+        for (const Segment &seg : segments) {
+            const int ss = qMax(rowStart, seg.start);
+            const int se = qMin(rowEnd, seg.end);
+            if (se <= ss)
+                continue;
+            painter->setPen(seg.color);
+            painter->drawText(QPointF(rowOriginX + prefix.at(ss),
+                                      baseline),
+                              display.mid(ss, se - ss));
+        }
+    }
 }
 
 bool EditorItem::lineRenderedNow(int line, const QSet<int> &activeBlocks) const
@@ -1392,18 +1939,25 @@ QFont EditorItem::markdownFont(const MarkdownRun &run, int headingLevel, bool fo
     QFont font = m_font;
     double scale = 1.0;
     if (headingLevel == 1)
-        scale = 1.45;
+        scale = 2.0;
     else if (headingLevel == 2)
-        scale = 1.3;
+        scale = 1.78;
     else if (headingLevel == 3)
-        scale = 1.15;
+        scale = 1.58;
     else if (headingLevel == 4)
-        scale = 1.05;
+        scale = 1.38;
+    else if (headingLevel == 5)
+        scale = 1.2;
+    else if (headingLevel == 6)
+        scale = 1.08;
     if (run.style & (MdStyleSub | MdStyleSup))
         scale *= 0.75;
     if (scale != 1.0)
         font.setPixelSize(qBound(8, static_cast<int>(qRound(m_fontPixelSize * scale)), 48));
-    font.setBold(forceBold || (run.style & MdStyleBold) || headingLevel > 0);
+    if (forceBold || (run.style & MdStyleBold))
+        font.setBold(true);
+    else if (headingLevel > 0)
+        font.setWeight(QFont::DemiBold);
     font.setItalic((run.style & MdStyleItalic) != 0);
     font.setUnderline((run.style & MdStyleUnderline) != 0);
     font.setStrikeOut((run.style & MdStyleStrike) != 0);
@@ -1417,7 +1971,17 @@ QColor EditorItem::markdownColor(const MarkdownRun &run, int headingLevel) const
     if (run.tokenKind != 0)
         return colorForToken(run.tokenKind);
     if (run.color == MdColorDefault) {
-        if (headingLevel > 0)
+        if (headingLevel > 0) {
+            static const char *const roles[] = {
+                "red", "orange", "yellow", "green", "cyan", "blue", "magenta"
+            };
+            const int index = qBound(0, headingLevel - 1, 6);
+            return paletteRole(QString::fromLatin1(roles[index]),
+                               paletteRole(QStringLiteral("bright_foreground"), m_foregroundColor));
+        }
+        if (run.style & MdStyleCode)
+            return paletteRole(QStringLiteral("green"), m_foregroundColor);
+        if (run.style & MdStyleBold)
             return paletteRole(QStringLiteral("bright_foreground"), m_foregroundColor);
         return m_foregroundColor;
     }
@@ -1435,6 +1999,8 @@ QVector<EditorItem::MarkdownRunLayout> EditorItem::layoutMarkdownRuns(
         MarkdownRunLayout item;
         item.runIndex = i;
         item.font = markdownFont(run, line.headingLevel, forceBold);
+        item.sourceStart = run.sourceStart;
+        item.sourceEnd = run.sourceEnd;
         if (run.style & MdStyleEmbed) {
             item.embed = true;
             item.embedTarget = run.url.isEmpty() ? run.text : run.url;
@@ -1467,10 +2033,128 @@ QVector<EditorItem::MarkdownRunLayout> EditorItem::layoutMarkdownRuns(
     return layouts;
 }
 
+QVector<EditorItem::MarkdownRowLayout> EditorItem::layoutMarkdownRows(
+    const MarkdownLine &line, qreal startX, qreal availableWidth, bool forceBold) const
+{
+    QVector<MarkdownRowLayout> rows;
+    rows.append(MarkdownRowLayout());
+    const qreal maxWidth = qMax<qreal>(40.0, availableWidth);
+
+    auto appendItem = [&](MarkdownRunLayout item) {
+        item.x = rows.last().width;
+        rows.last().width += item.width;
+        rows.last().layouts.append(item);
+    };
+
+    for (int i = 0; i < line.runs.size(); ++i) {
+        const MarkdownRun &run = line.runs.at(i);
+        const QFont font = markdownFont(run, line.headingLevel, forceBold);
+        if (run.style & MdStyleEmbed) {
+            MarkdownRunLayout item;
+            item.runIndex = i;
+            item.font = font;
+            item.sourceStart = run.sourceStart;
+            item.sourceEnd = run.sourceEnd;
+            item.embed = true;
+            item.embedTarget = run.url.isEmpty() ? run.text : run.url;
+            if (m_notes && m_document)
+                item.embedExcerpt = m_notes->embedExcerptForTarget(run.url, m_document->filePath());
+            const QFontMetricsF metrics(font);
+            item.embedTargetWidth = metrics.horizontalAdvance(item.embedTarget);
+            item.embedExcerptWidth = item.embedExcerpt.isEmpty()
+                                         ? 0.0
+                                         : metrics.horizontalAdvance(item.embedExcerpt);
+            item.width = 18.0 + item.embedTargetWidth
+                         + (item.embedExcerpt.isEmpty() ? 0.0 : 10.0 + item.embedExcerptWidth) + 6.0;
+            if (rows.last().width > 0.0 && rows.last().width + item.width > maxWidth)
+                rows.append(MarkdownRowLayout());
+            appendItem(item);
+            continue;
+        }
+        if (run.text.isEmpty())
+            continue;
+        const QFontMetricsF metrics(font);
+        auto appendPiece = [&](int localStart, const QString &text) {
+            if (text.isEmpty())
+                return;
+            MarkdownRunLayout item;
+            item.runIndex = i;
+            item.font = font;
+            item.text = text;
+            item.width = metrics.horizontalAdvance(text);
+            item.sourceStart = run.sourceStart >= 0 ? run.sourceStart + localStart : -1;
+            item.sourceEnd = item.sourceStart >= 0 ? item.sourceStart + text.size() : -1;
+            if (rows.last().width > 0.0 && rows.last().width + item.width > maxWidth) {
+                rows.append(MarkdownRowLayout());
+                item.x = 0.0;
+            } else {
+                item.x = rows.last().width;
+            }
+            rows.last().width += item.width;
+            rows.last().layouts.append(item);
+        };
+
+        int pos = 0;
+        while (pos < run.text.size()) {
+            const bool isSpace = run.text.at(pos).isSpace();
+            int end = pos + 1;
+            while (end < run.text.size() && run.text.at(end).isSpace() == isSpace)
+                ++end;
+            const QString token = run.text.mid(pos, end - pos);
+            if (isSpace) {
+                if (rows.last().width > 0.0 && rows.last().width + metrics.horizontalAdvance(token) <= maxWidth)
+                    appendPiece(pos, token);
+                pos = end;
+                continue;
+            }
+            const qreal tokenWidth = metrics.horizontalAdvance(token);
+            if (rows.last().width > 0.0 && rows.last().width + tokenWidth > maxWidth)
+                rows.append(MarkdownRowLayout());
+            if (rows.last().width == 0.0 && tokenWidth > maxWidth) {
+                QString part;
+                int partStart = pos;
+                qreal partWidth = 0.0;
+                for (int ci = 0; ci < token.size(); ++ci) {
+                    const QChar ch = token.at(ci);
+                    const qreal charWidth = metrics.horizontalAdvance(ch);
+                    if (!part.isEmpty() && partWidth + charWidth > maxWidth) {
+                        appendPiece(partStart, part);
+                        part.clear();
+                        partWidth = 0.0;
+                        rows.append(MarkdownRowLayout());
+                        partStart = pos + ci;
+                    }
+                    if (part.isEmpty())
+                        partStart = pos + ci;
+                    part.append(ch);
+                    partWidth += charWidth;
+                }
+                if (!part.isEmpty())
+                    appendPiece(partStart, part);
+            } else {
+                appendPiece(pos, token);
+            }
+            pos = end;
+        }
+    }
+
+    for (MarkdownRowLayout &row : rows) {
+        qreal offset = startX;
+        if (line.align == 1)
+            offset += qMax<qreal>(0.0, (maxWidth - row.width) / 2.0);
+        else if (line.align == 2)
+            offset += qMax<qreal>(0.0, maxWidth - row.width);
+        if (!qFuzzyIsNull(offset))
+            for (MarkdownRunLayout &item : row.layouts)
+                item.x += offset;
+    }
+    return rows;
+}
+
 void EditorItem::paintMarkdownRuns(QPainter *painter, int lineIndex, const MarkdownLine &line,
                                    const QVector<MarkdownRun> &runs,
                                    const QVector<MarkdownRunLayout> &layouts,
-                                   qreal y, bool forceBold) const
+                                   qreal y, qreal rowHeight, bool forceBold) const
 {
     Q_UNUSED(forceBold);
     QVector<LiteralSearchScanner::Match> matches;
@@ -1483,12 +2167,12 @@ void EditorItem::paintMarkdownRuns(QPainter *painter, int lineIndex, const Markd
         const QColor color = markdownColor(run, line.headingLevel);
         if (layout.embed) {
             const QColor accent = paletteRole(QStringLiteral("accent"), m_caretColor);
-            painter->fillRect(QRectF(layout.x, y + 2.0, layout.width, m_lineHeight - 4.0),
+            painter->fillRect(QRectF(layout.x, y + 2.0, layout.width, rowHeight - 4.0),
                               QColor::fromRgbF(accent.redF(), accent.greenF(), accent.blueF(), 0.10));
             painter->save();
             painter->setPen(QPen(accent, 1.3));
             painter->setBrush(Qt::NoBrush);
-            const QRectF page(layout.x + 5.0, y + (m_lineHeight - 11.0) / 2.0, 9.0, 11.0);
+            const QRectF page(layout.x + 5.0, y + (rowHeight - 11.0) / 2.0, 9.0, 11.0);
             painter->drawRoundedRect(page, 1.0, 1.0);
             painter->drawLine(QPointF(page.left() + 2.5, page.top() + 4.5),
                               QPointF(page.right() - 2.5, page.top() + 4.5));
@@ -1496,7 +2180,7 @@ void EditorItem::paintMarkdownRuns(QPainter *painter, int lineIndex, const Markd
                               QPointF(page.right() - 2.5, page.top() + 7.0));
             painter->restore();
             const QFontMetricsF metrics(layout.font);
-            const qreal baseline = y + (m_lineHeight - metrics.height()) / 2.0 + metrics.ascent();
+            const qreal baseline = y + (rowHeight - metrics.height()) / 2.0 + metrics.ascent();
             painter->setFont(layout.font);
             painter->setPen(m_foregroundColor);
             painter->drawText(QPointF(layout.x + 18.0, baseline), layout.embedTarget);
@@ -1508,41 +2192,44 @@ void EditorItem::paintMarkdownRuns(QPainter *painter, int lineIndex, const Markd
             continue;
         }
         if (run.background.isValid()) {
-            painter->fillRect(QRectF(layout.x - 1.0, y + 1.0, layout.width + 2.0, m_lineHeight - 2.0),
+            painter->fillRect(QRectF(layout.x - 1.0, y + 1.0, layout.width + 2.0, rowHeight - 2.0),
                               run.background);
         } else if (run.style & MdStyleCode) {
-            painter->fillRect(QRectF(layout.x - 1.0, y + 2.0, layout.width + 2.0, m_lineHeight - 4.0),
+            painter->fillRect(QRectF(layout.x - 1.0, y + 2.0, layout.width + 2.0, rowHeight - 4.0),
                               QColor::fromRgbF(m_foregroundColor.redF(), m_foregroundColor.greenF(),
                                                m_foregroundColor.blueF(), 0.08));
         } else if (run.style & MdStyleMark) {
             const QColor accent = paletteRole(QStringLiteral("accent"), m_caretColor);
-            painter->fillRect(QRectF(layout.x - 1.0, y + 2.0, layout.width + 2.0, m_lineHeight - 4.0),
+            painter->fillRect(QRectF(layout.x - 1.0, y + 2.0, layout.width + 2.0, rowHeight - 4.0),
                               QColor::fromRgbF(accent.redF(), accent.greenF(), accent.blueF(), 0.25));
         }
-        if (!matches.isEmpty() && run.sourceStart >= 0) {
+        const QString displayText = layout.text.isEmpty() ? run.text : layout.text;
+        const int sourceStart = layout.sourceStart >= 0 ? layout.sourceStart : run.sourceStart;
+        const int sourceEnd = layout.sourceEnd >= 0 ? layout.sourceEnd : run.sourceEnd;
+        if (!matches.isEmpty() && sourceStart >= 0) {
             const QFontMetricsF metrics(layout.font);
             for (const LiteralSearchScanner::Match &match : matches) {
                 const qint64 matchStart = match.start;
                 const qint64 matchEnd = match.start + match.length;
-                const qint64 overlapStart = qMax<qint64>(matchStart, run.sourceStart);
-                const qint64 overlapEnd = qMin<qint64>(matchEnd, run.sourceEnd);
+                const qint64 overlapStart = qMax<qint64>(matchStart, sourceStart);
+                const qint64 overlapEnd = qMin<qint64>(matchEnd, sourceEnd);
                 if (overlapEnd <= overlapStart)
                     continue;
-                const int localStart = qBound(0, static_cast<int>(overlapStart - run.sourceStart), run.text.size());
-                const int localEnd = qBound(localStart, static_cast<int>(overlapEnd - run.sourceStart), run.text.size());
+                const int localStart = qBound(0, static_cast<int>(overlapStart - sourceStart), displayText.size());
+                const int localEnd = qBound(localStart, static_cast<int>(overlapEnd - sourceStart), displayText.size());
                 if (localEnd <= localStart)
                     continue;
-                const qreal left = layout.x + metrics.horizontalAdvance(run.text.left(localStart));
-                const qreal right = layout.x + metrics.horizontalAdvance(run.text.left(localEnd));
+                const qreal left = layout.x + metrics.horizontalAdvance(displayText.left(localStart));
+                const qreal right = layout.x + metrics.horizontalAdvance(displayText.left(localEnd));
                 const bool current = m_search->hasCurrentMatch()
                                      && m_search->currentStart() == match.start
                                      && m_search->currentLength() == match.length;
-                painter->fillRect(QRectF(left, y + 2.0, qMax<qreal>(2.0, right - left), m_lineHeight - 4.0),
+                painter->fillRect(QRectF(left, y + 2.0, qMax<qreal>(2.0, right - left), rowHeight - 4.0),
                                   current ? m_currentMatchColor : m_matchColor);
             }
         }
         const QFontMetricsF metrics(layout.font);
-        qreal baseline = y + (m_lineHeight - metrics.height()) / 2.0 + metrics.ascent();
+        qreal baseline = y + (rowHeight - metrics.height()) / 2.0 + metrics.ascent();
         if (run.style & MdStyleSub)
             baseline += 3.0;
         else if (run.style & MdStyleSup)
@@ -1553,10 +2240,10 @@ void EditorItem::paintMarkdownRuns(QPainter *painter, int lineIndex, const Markd
     }
 }
 
-void EditorItem::drawCheckbox(QPainter *painter, qreal x, qreal y, bool checked) const
+void EditorItem::drawCheckbox(QPainter *painter, qreal x, qreal y, qreal rowHeight, bool checked) const
 {
     const qreal size = 12.0;
-    const qreal top = y + (m_lineHeight - size) / 2.0;
+    const qreal top = y + (rowHeight - size) / 2.0;
     const QColor color = checked ? paletteRole(QStringLiteral("accent"), m_caretColor) : m_lineNumberColor;
     painter->setPen(QPen(color, 1.4));
     painter->setBrush(Qt::NoBrush);
@@ -1573,53 +2260,90 @@ void EditorItem::drawCheckbox(QPainter *painter, qreal x, qreal y, bool checked)
 void EditorItem::drawMarkdownTable(QPainter *painter, int lineIndex, const MarkdownLine &line,
                                    const MarkdownBlock &block, qreal y) const
 {
-    const qreal charW = markdownCharWidth();
+    if (line.tableSeparator)
+        return;
     const qreal startX = textLeft() - m_xOffset;
-    const int cols = qMax(block.tableWidths.size(), line.tableCells.size());
+    const qreal rowHeight = qMax(m_lineHeight, lineHeightAt(lineIndex));
+    QVector<qreal> widths = markdownTableColumnWidths(block);
+    const int cols = qMax(widths.size(), line.tableCells.size());
     if (cols <= 0)
         return;
-    QVector<int> widths(cols, 0);
-    int total = 0;
-    for (int c = 0; c < cols; ++c) {
-        widths[c] = qMax(1, block.tableWidths.value(c, 0)) + 2;
-        total += widths[c];
+    while (widths.size() < cols)
+        widths.append(qMax<qreal>(56.0, m_fontPixelSize * 4.5));
+    qreal totalWidth = 0.0;
+    for (qreal width : widths)
+        totalWidth += width;
+
+    int rowOrdinal = 0;
+    for (int row = qMax(0, block.startLine); row < lineIndex; ++row) {
+        const MarkdownLine &other = m_markdownPreview->line(row);
+        if (!other.tableSeparator && other.blockIndex == line.blockIndex)
+            ++rowOrdinal;
     }
-    const qreal totalWidth = total * charW;
-    if (line.tableSeparator) {
-        painter->fillRect(QRectF(startX, y + m_lineHeight / 2.0, totalWidth, 1.0),
-                          QColor::fromRgbF(m_foregroundColor.redF(), m_foregroundColor.greenF(),
-                                           m_foregroundColor.blueF(), 0.18));
-        return;
-    }
+
+    QVector<QVector<MarkdownRun>> preparedRuns(cols);
+    QVector<QVector<MarkdownRowLayout>> cellRows(cols);
+    int maxRows = 1;
     qreal colX = startX;
     for (int c = 0; c < cols; ++c) {
-        const qreal colWidth = widths.at(c) * charW;
-        painter->fillRect(QRectF(colX, y, 1.0, m_lineHeight),
-                          QColor::fromRgbF(m_foregroundColor.redF(), m_foregroundColor.greenF(),
-                                           m_foregroundColor.blueF(), 0.12));
-        if (c == cols - 1) {
-            painter->fillRect(QRectF(colX + colWidth - 1.0, y, 1.0, m_lineHeight),
-                              QColor::fromRgbF(m_foregroundColor.redF(), m_foregroundColor.greenF(),
-                                               m_foregroundColor.blueF(), 0.12));
+        const qreal colWidth = widths.at(c);
+        QVector<MarkdownRun> cellRuns = line.tableCells.value(c);
+        if (line.tableHeader) {
+            for (MarkdownRun &run : cellRuns) {
+                if (run.color == MdColorDefault && !run.customColor.isValid()
+                    && run.tokenKind == 0)
+                    run.style |= MdStyleBold;
+            }
         }
-        const QVector<MarkdownRun> cellRuns = line.tableCells.value(c);
+        preparedRuns[c] = cellRuns;
         if (!cellRuns.isEmpty()) {
             MarkdownLine cellLine;
             cellLine.runs = cellRuns;
-            qreal contentWidth = 0.0;
-            for (const MarkdownRun &run : cellRuns) {
-                const QFont font = markdownFont(run, 0, line.tableHeader);
-                contentWidth += QFontMetricsF(font).horizontalAdvance(run.text);
+            cellLine.align = block.tableAligns.value(c, 0);
+            const qreal inner = qMax<qreal>(20.0, colWidth - 2.0 * TableCellPadding);
+            cellRows[c] = layoutMarkdownRows(cellLine, colX + TableCellPadding, inner,
+                                             line.tableHeader);
+            maxRows = qMax(maxRows, cellRows.at(c).size());
+        }
+        colX += colWidth;
+    }
+    const qreal topPad = qMax<qreal>(0.0, (rowHeight - maxRows * m_lineHeight) / 2.0);
+
+    const auto fillAlpha = [&](const QRectF &rect, qreal alpha) {
+        painter->fillRect(rect, QColor::fromRgbF(m_foregroundColor.redF(),
+                                                 m_foregroundColor.greenF(),
+                                                 m_foregroundColor.blueF(), alpha));
+    };
+
+    if (line.tableHeader)
+        fillAlpha(QRectF(startX, y, totalWidth, rowHeight), 0.085);
+    else if (rowOrdinal % 2 == 0)
+        fillAlpha(QRectF(startX, y, totalWidth, rowHeight), 0.025);
+
+    fillAlpha(QRectF(startX, y, totalWidth, 1.0), line.tableHeader ? 0.2 : 0.085);
+    fillAlpha(QRectF(startX, y + rowHeight - 1.0, totalWidth, 1.0),
+              line.tableHeader ? 0.22 : 0.085);
+
+    colX = startX;
+    for (int c = 0; c < cols; ++c) {
+        const qreal colWidth = widths.at(c);
+        const qreal borderAlpha = line.tableHeader ? 0.16 : 0.09;
+        fillAlpha(QRectF(colX, y, 1.0, rowHeight), borderAlpha);
+        if (c == cols - 1)
+            fillAlpha(QRectF(colX + colWidth - 1.0, y, 1.0, rowHeight), borderAlpha);
+
+        const QVector<MarkdownRun> &cellRuns = preparedRuns.at(c);
+        const QVector<MarkdownRowLayout> &rows = cellRows.at(c);
+        if (!cellRuns.isEmpty() && !rows.isEmpty()) {
+            MarkdownLine cellLine;
+            cellLine.runs = cellRuns;
+            painter->save();
+            painter->setClipRect(QRectF(colX + 1.0, y, qMax<qreal>(0.0, colWidth - 2.0), rowHeight));
+            for (int r = 0; r < rows.size(); ++r) {
+                paintMarkdownRuns(painter, lineIndex, cellLine, cellRuns, rows.at(r).layouts,
+                                  y + topPad + r * m_lineHeight, m_lineHeight, line.tableHeader);
             }
-            const qreal inner = (widths.at(c) - 2) * charW;
-            qreal contentX = colX + charW;
-            const int align = block.tableAligns.value(c, 0);
-            if (align == 1)
-                contentX += qMax<qreal>(0.0, (inner - contentWidth) / 2.0);
-            else if (align == 2)
-                contentX += qMax<qreal>(0.0, inner - contentWidth);
-            const auto layouts = layoutMarkdownRuns(cellLine, contentX, line.tableHeader);
-            paintMarkdownRuns(painter, lineIndex, cellLine, cellRuns, layouts, y, line.tableHeader);
+            painter->restore();
         }
         colX += colWidth;
     }
@@ -1635,8 +2359,11 @@ void EditorItem::drawMarkdownLine(QPainter *painter, int lineIndex, qreal y,
     if (line.blockIndex < 0)
         return;
     const MarkdownBlock &block = m_markdownPreview->block(line.blockIndex);
+    const qreal rowHeight = markdownBaseRowHeight(lineIndex, line, block);
+    if (rowHeight <= 0.0)
+        return;
     if (line.horizontalRule || block.kind == MarkdownBlockKind::ThematicBreak) {
-        painter->fillRect(QRectF(textLeft() - m_xOffset, y + m_lineHeight / 2.0,
+        painter->fillRect(QRectF(textLeft() - m_xOffset, y + rowHeight / 2.0,
                                  qMax<qreal>(0.0, width() - textLeft() - rightPadding() + m_xOffset), 1.0),
                           QColor::fromRgbF(m_foregroundColor.redF(), m_foregroundColor.greenF(),
                                            m_foregroundColor.blueF(), 0.2));
@@ -1646,17 +2373,155 @@ void EditorItem::drawMarkdownLine(QPainter *painter, int lineIndex, qreal y,
         drawMarkdownTable(painter, lineIndex, line, block, y);
         return;
     }
-    if (block.kind == MarkdownBlockKind::Frontmatter
-        && (lineIndex == block.startLine || lineIndex == block.endLine))
+    if (block.kind == MarkdownBlockKind::Frontmatter) {
+        drawFrontmatterLine(painter, lineIndex, block, y);
         return;
+    }
+    if (block.kind == MarkdownBlockKind::CodeBlock && block.codeFenced
+        && lineIndex == block.startLine) {
+        if (!line.runs.isEmpty()) {
+            const QString label = line.runs.first().text;
+            QFont labelFont = m_font;
+            labelFont.setPixelSize(qMax(8, m_fontPixelSize - 1));
+            const QFontMetricsF labelMetrics(labelFont);
+            painter->setFont(labelFont);
+            painter->setPen(m_lineNumberColor);
+            const qreal baseline = y + (rowHeight - labelMetrics.height()) / 2.0
+                                   + labelMetrics.ascent();
+            painter->drawText(QPointF(width() - rightPadding() - labelMetrics.horizontalAdvance(label),
+                                      baseline),
+                              label);
+        }
+        return;
+    }
     const qreal charW = markdownCharWidth();
     qreal startX = textLeft() - m_xOffset + line.indentChars * charW;
     if (line.task) {
-        drawCheckbox(painter, startX, y, line.taskChecked);
+        drawCheckbox(painter, startX, y, rowHeight, line.taskChecked);
         startX += 3.0 * charW;
     }
-    const auto layouts = layoutMarkdownRuns(line, startX, false);
-    paintMarkdownRuns(painter, lineIndex, line, line.runs, layouts, y, false);
+    const qreal available = qMax<qreal>(40.0, width() - rightPadding() - startX);
+    if (markdownBlockWraps(block)) {
+        const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, startX, available, false);
+        for (int r = 0; r < rows.size(); ++r) {
+            paintMarkdownRuns(painter, lineIndex, line, line.runs, rows.at(r).layouts,
+                              y + r * rowHeight, rowHeight, false);
+        }
+    } else {
+        const auto layouts = layoutMarkdownRuns(line, startX, false);
+        paintMarkdownRuns(painter, lineIndex, line, line.runs, layouts, y, rowHeight, false);
+    }
+}
+
+void EditorItem::drawFrontmatterLine(QPainter *painter, int lineIndex,
+                                     const MarkdownBlock &block, qreal y) const
+{
+    if (!m_document)
+        return;
+    const qreal rowHeight = lineHeightAt(lineIndex);
+    if (rowHeight <= 0.0)
+        return;
+    const qreal charW = markdownCharWidth();
+    const qreal startX = textLeft() - m_xOffset + charW;
+    const QFontMetricsF metrics(m_font);
+    const qreal baseline = y + (rowHeight - metrics.height()) / 2.0 + metrics.ascent();
+    if (lineIndex == block.startLine) {
+        if (!m_frontmatterLabel.isEmpty()) {
+            QFont labelFont = m_font;
+            labelFont.setWeight(QFont::DemiBold);
+            const QFontMetricsF labelMetrics(labelFont);
+            painter->setFont(labelFont);
+            painter->setPen(m_lineNumberColor);
+            painter->drawText(QPointF(startX,
+                                      y + (rowHeight - labelMetrics.height()) / 2.0
+                                          + labelMetrics.ascent()),
+                              m_frontmatterLabel);
+        }
+        return;
+    }
+    const MarkdownProperty *property = nullptr;
+    for (const MarkdownProperty &candidate : block.frontmatterProperties) {
+        if (candidate.keyLine == lineIndex) {
+            property = &candidate;
+            break;
+        }
+        if (candidate.itemLines.contains(lineIndex))
+            return;
+    }
+    if (!property) {
+        const QString trimmed = m_document->lineText(lineIndex).trimmed();
+        if (!trimmed.isEmpty()) {
+            painter->setFont(m_font);
+            painter->setPen(m_lineNumberColor);
+            painter->drawText(QPointF(startX, baseline), trimmed);
+        }
+        return;
+    }
+
+    const qreal keyX = startX + 18.0;
+    const qreal valueX = startX + qMax<qreal>(150.0, 18.0 * charW);
+    const qreal iconMid = y + rowHeight / 2.0;
+    const QColor accent = paletteRole(QStringLiteral("accent"), m_caretColor);
+    painter->save();
+    painter->setPen(QPen(m_lineNumberColor, 1.2));
+    painter->setBrush(Qt::NoBrush);
+    if (property->isList) {
+        QPolygonF tag;
+        tag << QPointF(startX + 4.0, iconMid - 4.0) << QPointF(startX + 9.0, iconMid - 4.0)
+            << QPointF(startX + 14.0, iconMid + 1.0) << QPointF(startX + 9.0, iconMid + 5.0)
+            << QPointF(startX + 4.0, iconMid + 1.0);
+        painter->drawPolygon(tag);
+        painter->drawLine(QPointF(startX + 8.0, iconMid - 1.5),
+                          QPointF(startX + 8.5, iconMid - 1.0));
+    } else {
+        painter->drawLine(QPointF(startX + 3.0, iconMid - 3.5),
+                          QPointF(startX + 13.0, iconMid - 3.5));
+        painter->drawLine(QPointF(startX + 3.0, iconMid),
+                          QPointF(startX + 13.0, iconMid));
+        painter->drawLine(QPointF(startX + 3.0, iconMid + 3.5),
+                          QPointF(startX + 9.0, iconMid + 3.5));
+    }
+    painter->restore();
+
+    painter->setFont(m_font);
+    painter->setPen(m_lineNumberColor);
+    painter->drawText(QPointF(keyX, baseline), property->key);
+
+    auto drawChip = [&](const QString &text, qreal x) {
+        if (text.isEmpty())
+            return x;
+        QFont chipFont = m_font;
+        chipFont.setPixelSize(qMax(8, m_fontPixelSize - 1));
+        const QFontMetricsF chipMetrics(chipFont);
+        const qreal chipWidth = chipMetrics.horizontalAdvance(text) + 18.0;
+        const qreal chipHeight = qMin<qreal>(22.0, rowHeight - 4.0);
+        const QRectF chipRect(x, y + (rowHeight - chipHeight) / 2.0, chipWidth, chipHeight);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor::fromRgbF(accent.redF(), accent.greenF(), accent.blueF(), 0.13));
+        painter->drawRoundedRect(chipRect, chipHeight / 2.0, chipHeight / 2.0);
+        painter->setBrush(Qt::NoBrush);
+        painter->setPen(QPen(QColor::fromRgbF(accent.redF(), accent.greenF(), accent.blueF(), 0.32),
+                             1.0));
+        painter->drawRoundedRect(chipRect, chipHeight / 2.0, chipHeight / 2.0);
+        painter->setFont(chipFont);
+        painter->setPen(accent);
+        painter->drawText(QPointF(x + 9.0,
+                                  y + (rowHeight - chipMetrics.height()) / 2.0
+                                      + chipMetrics.ascent()),
+                          text);
+        return x + chipWidth + 6.0;
+    };
+
+    if (property->isList) {
+        qreal x = valueX;
+        for (const QString &item : property->listValues)
+            x = drawChip(item, x);
+        return;
+    }
+    if (!property->value.isEmpty()) {
+        painter->setPen(m_foregroundColor);
+        painter->drawText(QPointF(valueX, baseline), property->value);
+    }
 }
 
 qint64 EditorItem::renderedPositionAt(int lineIndex, const QPointF &point) const
@@ -1670,7 +2535,66 @@ qint64 EditorItem::renderedPositionAt(int lineIndex, const QPointF &point) const
     const MarkdownBlock &block = m_markdownPreview->block(line.blockIndex);
     const QString rawLine = m_document->lineText(lineIndex);
     const qreal charW = qMax<qreal>(1.0, markdownCharWidth());
-    if (block.kind == MarkdownBlockKind::Table || line.horizontalRule || line.tableSeparator) {
+    if (line.horizontalRule || line.tableSeparator) {
+        const int col = qBound(0, static_cast<int>(std::lround((point.x() - (textLeft() - m_xOffset)) / charW)),
+                               rawLine.size());
+        return lineStart + col;
+    }
+    if (block.kind == MarkdownBlockKind::Frontmatter) {
+        const qreal startX = textLeft() - m_xOffset + charW;
+        const int col = qBound(0, static_cast<int>(std::lround((point.x() - startX) / charW)),
+                               rawLine.size());
+        return lineStart + col;
+    }
+    if (block.kind == MarkdownBlockKind::Table) {
+        const QVector<qreal> widths = markdownTableColumnWidths(block);
+        if (!widths.isEmpty()) {
+            int col = 0;
+            qreal colX = textLeft() - m_xOffset;
+            while (col + 1 < widths.size() && point.x() > colX + widths.at(col)) {
+                colX += widths.at(col);
+                ++col;
+            }
+            const QVector<MarkdownRun> cellRuns = line.tableCells.value(col);
+            if (!cellRuns.isEmpty()) {
+                MarkdownLine cellLine;
+                cellLine.runs = cellRuns;
+                cellLine.align = block.tableAligns.value(col, 0);
+                const qreal inner = qMax<qreal>(20.0, widths.value(col) - 2.0 * TableCellPadding);
+                const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(
+                        cellLine, colX + TableCellPadding, inner, line.tableHeader);
+                if (!rows.isEmpty()) {
+                    const qreal cellTop = lineY(lineIndex) + 5.0;
+                    const int rowIndex = qBound(0,
+                            static_cast<int>(std::floor((point.y() - cellTop) / m_lineHeight)),
+                            rows.size() - 1);
+                    for (const MarkdownRunLayout &layout : rows.at(rowIndex).layouts) {
+                        if (layout.runIndex < 0 || layout.runIndex >= cellRuns.size())
+                            continue;
+                        const MarkdownRun &run = cellRuns.at(layout.runIndex);
+                        if (point.x() < layout.x || point.x() > layout.x + layout.width)
+                            continue;
+                        const QFontMetricsF metrics(layout.font);
+                        int best = 0;
+                        qreal bestDistance = 1e9;
+                        const QString &text = layout.text.isEmpty() ? run.text : layout.text;
+                        if (!layout.embed) {
+                            for (int k = 0; k <= text.size(); ++k) {
+                                const qreal w = k == 0 ? 0.0 : metrics.horizontalAdvance(text.left(k));
+                                const qreal distance = std::abs(point.x() - (layout.x + w));
+                                if (distance < bestDistance) {
+                                    bestDistance = distance;
+                                    best = k;
+                                }
+                            }
+                        }
+                        const int baseSource = layout.sourceStart >= 0 ? layout.sourceStart : run.sourceStart;
+                        const int sourceColumn = baseSource >= 0 ? baseSource + best : 0;
+                        return lineStart + qBound(0, sourceColumn, rawLine.size());
+                    }
+                }
+            }
+        }
         const int col = qBound(0, static_cast<int>(std::lround((point.x() - (textLeft() - m_xOffset)) / charW)),
                                rawLine.size());
         return lineStart + col;
@@ -1680,32 +2604,158 @@ qint64 EditorItem::renderedPositionAt(int lineIndex, const QPointF &point) const
     qreal startX = textLeft() - m_xOffset + line.indentChars * charW;
     if (line.task)
         startX += 3.0 * charW;
-    const auto layouts = layoutMarkdownRuns(line, startX, false);
-    for (int i = 0; i < layouts.size(); ++i) {
-        const MarkdownRunLayout &layout = layouts.at(i);
-        const MarkdownRun &run = line.runs.at(layout.runIndex);
-        if (point.x() >= layout.x && point.x() <= layout.x + layout.width) {
-            const QFontMetricsF metrics(layout.font);
-            int best = 0;
-            qreal bestDistance = 1e9;
-            const QString &text = layout.text.isEmpty() ? run.text : layout.text;
-            if (!layout.embed) {
-                for (int k = 0; k <= text.size(); ++k) {
-                    const qreal w = k == 0 ? 0.0 : metrics.horizontalAdvance(text.left(k));
-                    const qreal distance = std::abs(point.x() - (layout.x + w));
-                    if (distance < bestDistance) {
-                        bestDistance = distance;
-                        best = k;
-                    }
+    const auto resolveLayout = [&](const MarkdownRunLayout &layout,
+                                   const QVector<MarkdownRun> &runList) -> qint64 {
+        if (layout.runIndex < 0 || layout.runIndex >= runList.size())
+            return lineStart;
+        const MarkdownRun &run = runList.at(layout.runIndex);
+        if (point.x() < layout.x || point.x() > layout.x + layout.width)
+            return -1;
+        const QFontMetricsF metrics(layout.font);
+        int best = 0;
+        qreal bestDistance = 1e9;
+        const QString &text = layout.text.isEmpty() ? run.text : layout.text;
+        if (!layout.embed) {
+            for (int k = 0; k <= text.size(); ++k) {
+                const qreal w = k == 0 ? 0.0 : metrics.horizontalAdvance(text.left(k));
+                const qreal distance = std::abs(point.x() - (layout.x + w));
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    best = k;
                 }
             }
-            int sourceColumn = run.sourceStart >= 0 ? run.sourceStart + best : 0;
-            return lineStart + qBound(0, sourceColumn, rawLine.size());
         }
+        const int baseSource = layout.sourceStart >= 0 ? layout.sourceStart : run.sourceStart;
+        const int sourceColumn = baseSource >= 0 ? baseSource + best : 0;
+        return lineStart + qBound(0, sourceColumn, rawLine.size());
+    };
+    if (markdownBlockWraps(block)) {
+        const qreal rowHeight = markdownBaseRowHeight(lineIndex, line, block);
+        const qreal available = qMax<qreal>(40.0, width() - rightPadding() - startX);
+        const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, startX, available, false);
+        if (!rows.isEmpty()) {
+            const int rowIndex = qBound(0,
+                    static_cast<int>(std::floor((point.y() - lineY(lineIndex))
+                                                / qMax<qreal>(1.0, rowHeight))),
+                    rows.size() - 1);
+            for (const MarkdownRunLayout &layout : rows.at(rowIndex).layouts) {
+                const qint64 resolved = resolveLayout(layout, line.runs);
+                if (resolved >= 0)
+                    return resolved;
+            }
+            for (int r = rowIndex; r >= 0; --r) {
+                if (!rows.at(r).layouts.isEmpty()) {
+                    const MarkdownRunLayout &layout = rows.at(r).layouts.last();
+                    if (layout.sourceEnd >= 0)
+                        return lineStart + qBound(0, layout.sourceEnd, rawLine.size());
+                }
+            }
+        }
+        return lineStart;
+    }
+    const auto layouts = layoutMarkdownRuns(line, startX, false);
+    for (const MarkdownRunLayout &layout : layouts) {
+        const qint64 resolved = resolveLayout(layout, line.runs);
+        if (resolved >= 0)
+            return resolved;
     }
     const MarkdownRun &lastRun = line.runs.last();
     int sourceColumn = lastRun.sourceEnd >= 0 ? lastRun.sourceEnd : rawLine.size();
     return lineStart + qBound(0, sourceColumn, rawLine.size());
+}
+
+bool EditorItem::markdownInteractiveAt(const QPointF &point) const
+{
+    if (!m_document || !m_markdownPreview || !previewActive() || !markdownUsable())
+        return false;
+    const qreal contentY = point.y() - topPadding() + m_scrollY;
+    const int lineIndex = lineAtContentY(contentY);
+    const QSet<int> active = activeMarkdownBlocks();
+    if (!lineRenderedNow(lineIndex, active))
+        return false;
+    const MarkdownLine &line = m_markdownPreview->line(lineIndex);
+    if (line.blockIndex < 0)
+        return false;
+    const MarkdownBlock &block = m_markdownPreview->block(line.blockIndex);
+    const qreal rowHeight = lineHeightAt(lineIndex);
+    if (rowHeight <= 0.0)
+        return false;
+    const qreal rowTop = lineY(lineIndex);
+    if (point.y() < rowTop || point.y() > rowTop + rowHeight)
+        return false;
+    const qreal charW = markdownCharWidth();
+    qreal startX = textLeft() - m_xOffset + line.indentChars * charW;
+    if (line.task) {
+        if (point.x() >= startX && point.x() <= startX + 3.0 * charW)
+            return true;
+        startX += 3.0 * charW;
+    }
+    if (block.kind == MarkdownBlockKind::Table) {
+        const QVector<qreal> widths = markdownTableColumnWidths(block);
+        if (widths.isEmpty())
+            return false;
+        int col = 0;
+        qreal colX = textLeft() - m_xOffset;
+        while (col + 1 < widths.size() && point.x() > colX + widths.at(col)) {
+            colX += widths.at(col);
+            ++col;
+        }
+        const QVector<MarkdownRun> cellRuns = line.tableCells.value(col);
+        if (cellRuns.isEmpty())
+            return false;
+        MarkdownLine cellLine;
+        cellLine.runs = cellRuns;
+        cellLine.align = block.tableAligns.value(col, 0);
+        const qreal inner = qMax<qreal>(20.0, widths.value(col) - 2.0 * TableCellPadding);
+        const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(
+                cellLine, colX + TableCellPadding, inner, line.tableHeader);
+        if (rows.isEmpty())
+            return false;
+        const qreal cellTop = rowTop + 5.0;
+        const int rowIndex = qBound(0,
+                static_cast<int>(std::floor((point.y() - cellTop) / m_lineHeight)),
+                rows.size() - 1);
+        for (const MarkdownRunLayout &layout : rows.at(rowIndex).layouts) {
+            if (layout.runIndex < 0 || layout.runIndex >= cellRuns.size())
+                continue;
+            if (point.x() < layout.x || point.x() > layout.x + layout.width)
+                continue;
+            const MarkdownRun &run = cellRuns.at(layout.runIndex);
+            if ((run.style & (MdStyleWiki | MdStyleEmbed)) && !run.url.isEmpty())
+                return true;
+            if (!run.url.isEmpty())
+                return true;
+        }
+        return false;
+    }
+    if (line.runs.isEmpty())
+        return false;
+    QVector<MarkdownRunLayout> layouts;
+    if (markdownBlockWraps(block)) {
+        const qreal baseHeight = markdownBaseRowHeight(lineIndex, line, block);
+        const qreal available = qMax<qreal>(40.0, width() - rightPadding() - startX);
+        const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, startX, available, false);
+        if (!rows.isEmpty()) {
+            const int rowIndex = qBound(0,
+                    static_cast<int>(std::floor((point.y() - rowTop) / qMax<qreal>(1.0, baseHeight))),
+                    rows.size() - 1);
+            layouts = rows.at(rowIndex).layouts;
+        }
+    } else {
+        layouts = layoutMarkdownRuns(line, startX, false);
+    }
+    for (const MarkdownRunLayout &layout : layouts) {
+        if (layout.runIndex < 0 || layout.runIndex >= line.runs.size())
+            continue;
+        if (point.x() < layout.x || point.x() > layout.x + layout.width)
+            continue;
+        const MarkdownRun &run = line.runs.at(layout.runIndex);
+        if ((run.style & (MdStyleWiki | MdStyleEmbed)) && !run.url.isEmpty())
+            return true;
+        if (!run.url.isEmpty())
+            return true;
+    }
+    return false;
 }
 
 bool EditorItem::tryOpenMarkdownLink(int lineIndex, const QPointF &point)
@@ -1744,32 +2794,32 @@ bool EditorItem::tryOpenMarkdownLink(int lineIndex, const QPointF &point)
     };
 
     if (block.kind == MarkdownBlockKind::Table) {
-        const int cols = qMax(block.tableWidths.size(), line.tableCells.size());
+        QVector<qreal> widths = markdownTableColumnWidths(block);
+        const int cols = qMax(widths.size(), line.tableCells.size());
         if (cols <= 0)
             return false;
+        while (widths.size() < cols)
+            widths.append(qMax<qreal>(56.0, m_fontPixelSize * 4.5));
         const qreal startX = textLeft() - m_xOffset;
+        const qreal tableTop = lineY(lineIndex) + 5.0;
         qreal colX = startX;
         for (int c = 0; c < cols; ++c) {
-            const int widthChars = qMax(1, block.tableWidths.value(c, 0)) + 2;
-            const qreal colWidth = widthChars * charW;
+            const qreal colWidth = widths.at(c);
             const QVector<MarkdownRun> cellRuns = line.tableCells.value(c);
             if (!cellRuns.isEmpty()) {
                 MarkdownLine cellLine;
                 cellLine.runs = cellRuns;
-                qreal contentWidth = 0.0;
-                for (const MarkdownRun &run : cellRuns)
-                    contentWidth += QFontMetricsF(markdownFont(run, 0, line.tableHeader))
-                                        .horizontalAdvance(run.text);
-                const qreal inner = (widthChars - 2) * charW;
-                qreal contentX = colX + charW;
-                const int align = block.tableAligns.value(c, 0);
-                if (align == 1)
-                    contentX += qMax<qreal>(0.0, (inner - contentWidth) / 2.0);
-                else if (align == 2)
-                    contentX += qMax<qreal>(0.0, inner - contentWidth);
-                const auto layouts = layoutMarkdownRuns(cellLine, contentX, line.tableHeader);
-                if (openRunAt(cellRuns, layouts))
-                    return true;
+                cellLine.align = block.tableAligns.value(c, 0);
+                const qreal inner = qMax<qreal>(20.0, colWidth - 2.0 * TableCellPadding);
+                const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(
+                        cellLine, colX + TableCellPadding, inner, line.tableHeader);
+                if (!rows.isEmpty()) {
+                    const int rowIndex = qBound(0,
+                            static_cast<int>(std::floor((point.y() - tableTop) / m_lineHeight)),
+                            rows.size() - 1);
+                    if (openRunAt(cellRuns, rows.at(rowIndex).layouts))
+                        return true;
+                }
             }
             colX += colWidth;
         }
@@ -1780,6 +2830,19 @@ bool EditorItem::tryOpenMarkdownLink(int lineIndex, const QPointF &point)
     qreal startX = textLeft() - m_xOffset + line.indentChars * charW;
     if (line.task)
         startX += 3.0 * charW;
+    if (markdownBlockWraps(block)) {
+        const qreal baseHeight = markdownBaseRowHeight(lineIndex, line, block);
+        const qreal available = qMax<qreal>(40.0, width() - rightPadding() - startX);
+        const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, startX, available, false);
+        if (!rows.isEmpty()) {
+            const qreal rowTop = lineY(lineIndex);
+            const int rowIndex = qBound(0,
+                    static_cast<int>(std::floor((point.y() - rowTop) / qMax<qreal>(1.0, baseHeight))),
+                    rows.size() - 1);
+            return openRunAt(line.runs, rows.at(rowIndex).layouts);
+        }
+        return false;
+    }
     const auto layouts = layoutMarkdownRuns(line, startX, false);
     return openRunAt(line.runs, layouts);
 }
@@ -1852,8 +2915,9 @@ bool EditorItem::tryToggleMarkdownTask(int lineIndex, const QPointF &point)
     const MarkdownLine &line = m_markdownPreview->line(lineIndex);
     if (!line.task)
         return false;
-    const qreal rowTop = topPadding() + lineIndex * m_lineHeight - m_scrollY;
-    if (point.y() < rowTop || point.y() > rowTop + m_lineHeight)
+    const qreal rowTop = lineY(lineIndex);
+    const qreal rowHeight = lineHeightAt(lineIndex);
+    if (point.y() < rowTop || point.y() > rowTop + rowHeight)
         return false;
     const qreal charW = markdownCharWidth();
     const qreal left = textLeft() - m_xOffset + line.indentChars * charW;
@@ -1865,8 +2929,11 @@ bool EditorItem::tryToggleMarkdownTask(int lineIndex, const QPointF &point)
         return false;
     const qint64 offset = m_document->lineStart(lineIndex) + column;
     const QString replacement = checked ? QStringLiteral(" ") : QStringLiteral("x");
-    if (m_document->slice(offset, 1) != replacement)
+    if (m_document->slice(offset, 1) != replacement) {
+        m_suppressAutoEnsure = true;
         m_document->edit(offset, 1, replacement);
+        m_suppressAutoEnsure = false;
+    }
     return true;
 }
 
@@ -1879,15 +2946,16 @@ void EditorItem::paint(QPainter *painter)
     painter->setFont(m_font);
     painter->setRenderHint(QPainter::TextAntialiasing, true);
 
-    const int firstLine = qMax(0, static_cast<int>(std::floor(m_scrollY / m_lineHeight)) - 1);
-    const int lastLine = qMin(m_document->lineCount() - 1,
-                              static_cast<int>(std::ceil((m_scrollY + height()) / m_lineHeight)) + 1);
-    if (m_highlighter && lastLine >= firstLine)
-        m_highlighter->requestLines(firstLine, lastLine);
     if (previewActive() && m_markdownPreview)
         m_markdownPreview->ensureParsed();
     const bool preview = previewActive() && m_markdownPreview && m_markdownPreview->hasData()
                          && m_markdownPreview->lineCount() == m_document->lineCount();
+    ensureLineLayout();
+    const int firstLine = qMax(0, lineAtContentY(m_scrollY - topPadding()) - 1);
+    const int lastLine = qMin(m_document->lineCount() - 1,
+                              lineAtContentY(m_scrollY + height() - topPadding()) + 1);
+    if (m_highlighter && lastLine >= firstLine)
+        m_highlighter->requestLines(firstLine, lastLine);
     QSet<int> activeBlocks;
     if (preview)
         activeBlocks = activeMarkdownBlocks();
@@ -1899,9 +2967,15 @@ void EditorItem::paint(QPainter *painter)
 
     painter->save();
     painter->setClipRect(QRectF(gutter, 0.0, qMax<qreal>(0.0, width() - gutter), height()));
+    const qreal fieldLeft = textLeft() - m_xOffset - 8.0;
+    const qreal fieldWidth = qMax<qreal>(0.0, width() - gutter - leftPadding() - rightPadding() + 16.0);
     for (int line = firstLine; line <= lastLine; ++line) {
-        const qreal y = topPadding() + static_cast<qreal>(line) * m_lineHeight - m_scrollY;
-        if (y + m_lineHeight < 0.0 || y > height())
+        const qreal actualHeight = lineHeightAt(line);
+        if (actualHeight <= 0.0)
+            continue;
+        const qreal rowHeight = qMax(m_lineHeight, actualHeight);
+        const qreal y = lineY(line);
+        if (y + rowHeight <= 0.0 || y > height())
             continue;
         const bool rendered = preview && lineRenderedNow(line, activeBlocks);
         if (rendered) {
@@ -1909,52 +2983,96 @@ void EditorItem::paint(QPainter *painter)
             const MarkdownBlock &mb = m_markdownPreview->block(ml.blockIndex);
             if (mb.kind == MarkdownBlockKind::Callout) {
                 const QColor color = previewRoleColor(mb.calloutColor);
-                painter->fillRect(QRectF(gutter, y, width() - gutter, m_lineHeight),
+                painter->fillRect(QRectF(fieldLeft, y, fieldWidth, rowHeight),
                                   QColor::fromRgbF(color.redF(), color.greenF(), color.blueF(), 0.12));
-                painter->fillRect(QRectF(textLeft(), y + 1.0, 2.0, m_lineHeight - 2.0), color);
+                painter->fillRect(QRectF(textLeft() - m_xOffset, y + 1.0, 2.0, rowHeight - 2.0), color);
             } else if (mb.kind == MarkdownBlockKind::BlockQuote) {
-                painter->fillRect(QRectF(textLeft(), y + 1.0, 2.0, m_lineHeight - 2.0),
+                painter->fillRect(QRectF(textLeft() - m_xOffset, y + 1.0, 2.0, rowHeight - 2.0),
                                   QColor::fromRgbF(m_foregroundColor.redF(), m_foregroundColor.greenF(),
                                                    m_foregroundColor.blueF(), 0.25));
             } else if (mb.kind == MarkdownBlockKind::CodeBlock) {
-                const QRectF codeRect(gutter + 4.0, y, qMax<qreal>(0.0, width() - gutter - 20.0),
-                                      m_lineHeight);
-                painter->fillRect(codeRect, QColor::fromRgbF(m_foregroundColor.redF(),
-                                                             m_foregroundColor.greenF(),
-                                                             m_foregroundColor.blueF(), 0.05));
+                const bool fenceEnd = mb.codeFenced && line == mb.endLine && line > mb.startLine;
+                const bool fenceStart = mb.codeFenced && line == mb.startLine;
+                if (!fenceEnd) {
+                    const QRectF codeRect(fieldLeft, y, fieldWidth, rowHeight);
+                    const qreal alpha = fenceStart ? 0.07 : 0.05;
+                    painter->fillRect(codeRect, QColor::fromRgbF(m_foregroundColor.redF(),
+                                                                 m_foregroundColor.greenF(),
+                                                                 m_foregroundColor.blueF(), alpha));
+                }
+            } else if (mb.kind == MarkdownBlockKind::Frontmatter) {
+                painter->fillRect(QRectF(fieldLeft, y, fieldWidth, rowHeight),
+                                  QColor::fromRgbF(m_foregroundColor.redF(),
+                                                   m_foregroundColor.greenF(),
+                                                   m_foregroundColor.blueF(), 0.022));
             }
             drawMarkdownLine(painter, line, y, activeBlocks);
         } else {
-            if (line == caretLine && selStart == selEnd)
-                painter->fillRect(QRectF(gutter, y, width() - gutter, m_lineHeight), m_currentLineColor);
+            if (line == caretLine && selStart == selEnd) {
+                const QRectF activeRect = preview
+                        ? QRectF(fieldLeft, y, fieldWidth, rowHeight)
+                        : QRectF(gutter, y, width() - gutter, rowHeight);
+                painter->fillRect(activeRect, m_currentLineColor);
+            }
             drawLine(painter, line, selStart, selEnd);
         }
     }
 
     QPointF caret = cursorPoint();
+    const qreal caretRowHeight = qMax(m_lineHeight, lineHeightAt(caretLine));
     if (!m_preedit.isEmpty()) {
-        const qreal baseline = caret.y() + (m_lineHeight - metrics.height()) / 2.0 + metrics.ascent();
+        painter->setFont(m_font);
+        const qreal baseline = caret.y() + (caretRowHeight - metrics.height()) / 2.0 + metrics.ascent();
         painter->setPen(m_caretColor);
         painter->drawText(QPointF(caret.x(), baseline), m_preedit);
         const qreal preeditWidth = metrics.horizontalAdvance(m_preedit);
-        painter->fillRect(QRectF(caret.x(), caret.y() + m_lineHeight - 3.0, preeditWidth, 2.0), m_caretColor);
+        painter->fillRect(QRectF(caret.x(), caret.y() + caretRowHeight - 3.0, preeditWidth, 2.0), m_caretColor);
         caret.setX(caret.x() + preeditWidth);
     }
 
-    if (hasActiveFocus() && m_caretVisible)
-        painter->fillRect(QRectF(caret.x(), caret.y() + 3.0, 2.0, m_lineHeight - 6.0), m_caretColor);
+    const bool renderedCaret = preview && lineRenderedNow(caretLine, activeBlocks);
+    if (hasActiveFocus() && m_caretVisible && !renderedCaret) {
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(m_caretColor);
+        painter->drawRoundedRect(QRectF(caret.x(), caret.y() + 2.0, 2.0,
+                                        qMax<qreal>(2.0, caretRowHeight - 4.0)),
+                                 1.0, 1.0);
+    }
     painter->restore();
 
     if (gutter > 0.0) {
         painter->save();
-        painter->setClipRect(QRectF(0.0, 0.0, gutter, height()));
-        const qreal right = gutter - 14.0;
+        painter->setFont(m_font);
+        const qreal numberRight = textLeft() - 14.0;
+        painter->setClipRect(QRectF(0.0, 0.0, numberRight + 2.0, height()));
+        const qreal right = numberRight;
         for (int line = firstLine; line <= lastLine; ++line) {
-            const qreal y = topPadding() + static_cast<qreal>(line) * m_lineHeight - m_scrollY;
-            if (y + m_lineHeight < 0.0 || y > height())
+            const qreal actualHeight = lineHeightAt(line);
+            if (actualHeight <= 0.0)
                 continue;
+            const qreal rowHeight = qMax(m_lineHeight, actualHeight);
+            const qreal y = lineY(line);
+            if (y + rowHeight < 0.0 || y > height())
+                continue;
+            if (preview && lineRenderedNow(line, activeBlocks)) {
+                const MarkdownLine &ml = m_markdownPreview->line(line);
+                if (ml.blockIndex >= 0
+                    && m_markdownPreview->block(ml.blockIndex).kind == MarkdownBlockKind::Frontmatter) {
+                    continue;
+                }
+            }
+            qreal numberRowHeight = m_lineHeight;
+            if (preview && lineRenderedNow(line, activeBlocks)) {
+                const MarkdownLine &ml = m_markdownPreview->line(line);
+                if (ml.blockIndex >= 0) {
+                    const MarkdownBlock &mb = m_markdownPreview->block(ml.blockIndex);
+                    numberRowHeight = markdownBaseRowHeight(line, ml, mb);
+                }
+            }
+            if (numberRowHeight <= 0.0)
+                numberRowHeight = rowHeight;
             const QString number = QString::number(line + 1);
-            const qreal baseline = y + (m_lineHeight - metrics.height()) / 2.0 + metrics.ascent();
+            const qreal baseline = y + (numberRowHeight - metrics.height()) / 2.0 + metrics.ascent();
             const qreal numberWidth = metrics.horizontalAdvance(number);
             painter->setOpacity(line == caretLine ? 1.0 : 0.6);
             painter->setPen(line == caretLine ? m_foregroundColor : m_lineNumberColor);

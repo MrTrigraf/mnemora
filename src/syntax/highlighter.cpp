@@ -25,9 +25,9 @@ void Highlighter::setDocument(TextDocument *document)
         connect(m_document, &TextDocument::metadataChanged, this, [this] {
             if (!m_document)
                 return;
-            const bool large = m_document->isLargeFileMode();
-            if (large != m_lastLargeMode) {
-                m_lastLargeMode = large;
+            const bool disabled = m_document->isLargeFileMode() && !m_largeFileOverride;
+            if (disabled != m_lastDisabled) {
+                m_lastDisabled = disabled;
                 reset();
             }
         });
@@ -45,7 +45,16 @@ void Highlighter::setLanguage(LanguageId language)
 
 bool Highlighter::isEnabled() const
 {
-    return m_document && m_language != LanguageId::Plain && !m_document->isLargeFileMode();
+    return m_document && m_language != LanguageId::Plain
+           && (!m_document->isLargeFileMode() || m_largeFileOverride);
+}
+
+void Highlighter::setLargeFileOverride(bool allow)
+{
+    if (m_largeFileOverride == allow)
+        return;
+    m_largeFileOverride = allow;
+    reset();
 }
 
 void Highlighter::reset()
@@ -55,7 +64,7 @@ void Highlighter::reset()
     m_targetLine = -1;
     m_allowImmediate = true;
     if (m_document)
-        m_lastLargeMode = m_document->isLargeFileMode();
+        m_lastDisabled = m_document->isLargeFileMode() && !m_largeFileOverride;
     if (isEnabled())
         m_states.append(LexerState{});
     emit updated();

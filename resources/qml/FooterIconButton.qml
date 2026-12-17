@@ -22,10 +22,26 @@ Item {
         text: control.tooltip
     }
 
+    Rectangle {
+        anchors.centerIn: parent
+        width: 24
+        height: 24
+        radius: Math.min(4, theme.radius)
+        color: hitArea.pressed && control.enabled
+               ? theme.tint(theme.accent, 0.28)
+               : hitArea.containsMouse && control.enabled ? theme.tint(theme.accent, 0.16)
+               : "transparent"
+        border.width: hitArea.containsMouse && control.enabled ? 1 : 0
+        border.color: theme.tint(theme.accent, 0.32)
+
+        Behavior on color { ColorAnimation { duration: 90 } }
+    }
+
     LineIcon {
         anchors.fill: parent
         name: control.iconName
-        color: control.iconColor
+        color: hitArea.containsMouse && control.enabled ? theme.brightForeground : control.iconColor
+        opacity: hitArea.containsMouse && control.enabled ? 1 : 0.9
     }
 
     Rectangle {

@@ -15,6 +15,7 @@
 #include <QFileInfo>
 #include <QFont>
 #include <QGuiApplication>
+#include <QKeyEvent>
 #include <QLocalSocket>
 #include <QLocale>
 #include <QQmlApplicationEngine>
@@ -31,6 +32,45 @@
 #endif
 
 namespace {
+
+class ZoomKeyFilter : public QObject {
+public:
+    explicit ZoomKeyFilter(Settings *settings, QObject *parent = nullptr)
+        : QObject(parent), m_settings(settings)
+    {
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        Q_UNUSED(watched);
+        if (!m_settings || event->type() != QEvent::KeyPress)
+            return false;
+        const auto *keyEvent = static_cast<QKeyEvent *>(event);
+        const Qt::KeyboardModifiers modifiers = keyEvent->modifiers();
+        if (!modifiers.testFlag(Qt::ControlModifier)
+            || modifiers.testFlag(Qt::AltModifier)
+            || modifiers.testFlag(Qt::MetaModifier)) {
+            return false;
+        }
+        if (keyEvent->key() == Qt::Key_Equal || keyEvent->key() == Qt::Key_Plus) {
+            m_settings->zoomIn();
+            return true;
+        }
+        if (keyEvent->key() == Qt::Key_Minus) {
+            m_settings->zoomOut();
+            return true;
+        }
+        if (keyEvent->key() == Qt::Key_0) {
+            m_settings->resetZoom();
+            return true;
+        }
+        return false;
+    }
+
+private:
+    Settings *m_settings = nullptr;
+};
 
 void printUsage(QTextStream &out)
 {
@@ -191,10 +231,18 @@ int main(int argc, char **argv)
     qmlRegisterUncreatableType<GitService>(
         "Mnemora", 1, 0, "GitService",
         QStringLiteral("GitService is owned by AppController"));
+    qmlRegisterUncreatableType<FileBrowser>(
+        "Mnemora", 1, 0, "FileBrowser",
+        QStringLiteral("FileBrowser is owned by AppController"));
 
     Settings settings;
     Translator translator(QLocale::system().name());
     Theme theme;
+    theme.setTextScale(settings.textScale());
+    QObject::connect(&settings, &Settings::textScaleChanged, &theme,
+                     [&theme, &settings] { theme.setTextScale(settings.textScale()); });
+    ZoomKeyFilter zoomFilter(&settings);
+    app.installEventFilter(&zoomFilter);
     AppController controller(&settings);
 
     if (!initialPath.isEmpty()) {

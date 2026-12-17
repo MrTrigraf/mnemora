@@ -1,5 +1,6 @@
 #pragma once
 
+#include "filebrowser.h"
 #include "gitservice.h"
 #include "noteindex.h"
 #include "searchcontroller.h"
@@ -26,6 +27,7 @@ class AppController : public QObject {
     Q_PROPERTY(VaultController *vault READ vault CONSTANT)
     Q_PROPERTY(NoteIndex *notes READ notes CONSTANT)
     Q_PROPERTY(GitService *git READ git CONSTANT)
+    Q_PROPERTY(FileBrowser *picker READ picker CONSTANT)
     Q_PROPERTY(bool vaultOpen READ vaultOpen NOTIFY selectionChanged)
     Q_PROPERTY(bool pendingVaultOpen READ pendingVaultOpen NOTIFY pendingVaultOpenChanged)
     Q_PROPERTY(bool editorOpen READ editorOpen NOTIFY editorChanged)
@@ -38,6 +40,7 @@ class AppController : public QObject {
     Q_PROPERTY(int externalState READ externalState NOTIFY editorStateChanged)
     Q_PROPERTY(QString languageId READ languageId NOTIFY documentFactsChanged)
     Q_PROPERTY(bool highlightingEnabled READ highlightingEnabled NOTIFY documentFactsChanged)
+    Q_PROPERTY(bool largeFileHighlighting READ largeFileHighlighting NOTIFY documentFactsChanged)
     Q_PROPERTY(bool markdownPreviewAvailable READ markdownPreviewAvailable NOTIFY documentFactsChanged)
     Q_PROPERTY(bool markdownPreview READ markdownPreview NOTIFY previewModeChanged)
     Q_PROPERTY(qint64 fileSizeBytes READ fileSizeBytes NOTIFY documentFactsChanged)
@@ -66,6 +69,7 @@ public:
     VaultController *vault() const { return m_vault; }
     NoteIndex *notes() const { return m_notes; }
     GitService *git() const { return m_git; }
+    FileBrowser *picker() const { return m_picker; }
     bool vaultOpen() const { return m_selectedKind == QStringLiteral("folder") && m_vault && m_vault->isOpen(); }
     bool pendingVaultOpen() const { return !m_pendingOpenPath.isEmpty(); }
     bool editorOpen() const
@@ -82,6 +86,7 @@ public:
     int externalState() const { return m_document ? m_document->externalState() : 0; }
     QString languageId() const { return m_languageId; }
     bool highlightingEnabled() const { return m_highlightingEnabled; }
+    bool largeFileHighlighting() const { return m_largeFileHighlighting; }
     bool markdownPreviewAvailable() const
     {
         return m_document && !m_document->filePath().isEmpty()
@@ -109,6 +114,7 @@ public:
     Q_INVOKABLE void cancelPendingVaultOpen();
     Q_INVOKABLE void closeVaultFile();
     Q_INVOKABLE void toggleMarkdownPreview();
+    Q_INVOKABLE void toggleLargeFileHighlighting();
     Q_INVOKABLE int setNoteIcon(const QString &relPath, const QString &iconName, bool isDir);
     Q_INVOKABLE int createFileFromTemplate(const QString &parentRel, const QString &name,
                                            const QString &templateRel);
@@ -156,12 +162,14 @@ private:
     VaultController *m_vault = nullptr;
     NoteIndex *m_notes = nullptr;
     GitService *m_git = nullptr;
+    FileBrowser *m_picker = nullptr;
     QString m_selectedKind;
     QString m_selectedPath;
     QString m_errorKey;
     QString m_errorDetail;
     QString m_languageId = QStringLiteral("plain");
     bool m_highlightingEnabled = false;
+    bool m_largeFileHighlighting = false;
     bool m_markdownPreview = true;
     qint64 m_fileSizeBytes = 0;
 

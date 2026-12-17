@@ -118,7 +118,32 @@ QString decodeEntities(const QString &text)
     out.replace(QStringLiteral("&#39;"), QStringLiteral("'"));
     out.replace(QStringLiteral("&apos;"), QStringLiteral("'"));
     out.replace(QStringLiteral("&nbsp;"), QStringLiteral(" "));
-    return out;
+
+    static const QRegularExpression numericRe(QStringLiteral("&#(x?)([0-9A-Fa-f]+);"));
+    QString decoded;
+    decoded.reserve(out.size());
+    int last = 0;
+    auto it = numericRe.globalMatch(out);
+    while (it.hasNext()) {
+        const auto match = it.next();
+        decoded.append(out.mid(last, match.capturedStart(0) - last));
+        bool ok = false;
+        const uint codePoint = match.captured(2).toUInt(&ok, match.captured(1) == QStringLiteral("x") ? 16 : 10);
+        if (ok && codePoint > 0 && codePoint <= 0x10FFFF
+            && !(codePoint >= 0xD800 && codePoint <= 0xDFFF)) {
+            if (codePoint <= 0xFFFF) {
+                decoded.append(QChar(static_cast<ushort>(codePoint)));
+            } else {
+                const char32_t codePoint32 = static_cast<char32_t>(codePoint);
+                decoded.append(QString::fromUcs4(&codePoint32, 1));
+            }
+        } else {
+            decoded.append(match.captured(0));
+        }
+        last = match.capturedEnd(0);
+    }
+    decoded.append(out.mid(last));
+    return decoded;
 }
 
 struct HtmlTag {
@@ -406,14 +431,12 @@ int applyHtmlTag(const QString &literal, HtmlState &state)
     else if (tag.name == QStringLiteral("a")) {
         const QString href = tag.attrs.value(QStringLiteral("href")).trimmed();
         const QString lower = href.toLower();
-        const bool dangerous = lower.startsWith(QStringLiteral("javascript:"))
-                               || lower.startsWith(QStringLiteral("data:"))
-                               || lower.startsWith(QStringLiteral("vbscript:"));
-        if (!href.isEmpty() && !dangerous) {
+        const bool safe = lower.startsWith(QStringLiteral("http://"))
+                          || lower.startsWith(QStringLiteral("https://"))
+                          || lower.startsWith(QStringLiteral("mailto:"));
+        if (!href.isEmpty() && safe) {
             frame.style |= MdStyleLink | MdStyleUnderline;
-            if (lower.startsWith(QStringLiteral("http://")) || lower.startsWith(QStringLiteral("https://"))
-                || lower.startsWith(QStringLiteral("mailto:")))
-                frame.url = href;
+            frame.url = href;
         }
     }
 
@@ -764,9 +787,12 @@ void processCodeBlock(ParseContext &ctx, cmark_node *node)
         MarkdownLine &ld = ctx.lines[line];
         ld.indentChars = 1;
         ld.runs.clear();
+        const LanguageId fenceLanguage = LanguageRegistry::fromName(block.codeLanguage);
         if (showLanguage && !block.codeLanguage.isEmpty()) {
             MarkdownRun run;
-            run.text = block.codeLanguage;
+            run.text = fenceLanguage != LanguageId::Plain
+                           ? LanguageRegistry::displayName(fenceLanguage)
+                           : block.codeLanguage;
             run.style = MdStyleMuted;
             run.color = MdColorSecondary;
             ld.runs.append(run);
@@ -801,17 +827,35 @@ void processCodeBlock(ParseContext &ctx, cmark_node *node)
             }
             continue;
         }
-        for (const Token &token : tokens) {
-            const QString part = display.mid(token.start, token.length);
-            if (part.isEmpty())
-                continue;
+        int cursor = 0;
+        auto appendPlain = [&](int start, int length) {
+            if (length <= 0)
+                return;
             MarkdownRun run;
-            run.text = part;
-            run.tokenKind = static_cast<int>(token.kind);
-            run.sourceStart = token.start;
-            run.sourceEnd = token.start + token.length;
+            run.text = display.mid(start, length);
+            run.sourceStart = start;
+            run.sourceEnd = start + length;
             ld.runs.append(run);
+        };
+        for (const Token &token : tokens) {
+            const int tokenStart = qBound(0, token.start, static_cast<int>(display.size()));
+            const int tokenEnd = qBound(tokenStart, token.start + token.length,
+                                        static_cast<int>(display.size()));
+            if (tokenStart > cursor)
+                appendPlain(cursor, tokenStart - cursor);
+            const QString part = display.mid(tokenStart, tokenEnd - tokenStart);
+            if (!part.isEmpty()) {
+                MarkdownRun run;
+                run.text = part;
+                run.tokenKind = static_cast<int>(token.kind);
+                run.sourceStart = tokenStart;
+                run.sourceEnd = tokenEnd;
+                ld.runs.append(run);
+            }
+            cursor = qMax(cursor, tokenEnd);
         }
+        if (cursor < display.size())
+            appendPlain(cursor, display.size() - cursor);
     }
 }
 
@@ -819,6 +863,56 @@ bool looksLikeTableSeparator(const QString &raw)
 {
     static const QRegularExpression re(QStringLiteral("^\\s*\\|?\\s*:?-{1,}:?\\s*(\\|\\s*:?-{1,}:?\\s*)*\\|?\\s*$"));
     return re.match(raw).hasMatch();
+}
+
+QVector<QPair<int, int>> tableCellContentRanges(const QString &raw)
+{
+    QVector<QPair<int, int>> ranges;
+    const int n = raw.size();
+    int first = 0;
+    while (first < n && raw.at(first).isSpace())
+        ++first;
+    int last = n;
+    while (last > first && raw.at(last - 1).isSpace())
+        --last;
+    if (first >= last)
+        return ranges;
+
+    QVector<int> pipes;
+    for (int i = first; i < last; ++i) {
+        if (raw.at(i) != QLatin1Char('|'))
+            continue;
+        int backslashes = 0;
+        for (int k = i - 1; k >= 0 && raw.at(k) == QLatin1Char('\\'); --k)
+            ++backslashes;
+        if (backslashes % 2 == 0)
+            pipes.append(i);
+    }
+
+    auto appendSegment = [&](int start, int end) {
+        while (start < end && (raw.at(start) == QLatin1Char(' ') || raw.at(start) == QLatin1Char('\t')))
+            ++start;
+        while (end > start && (raw.at(end - 1) == QLatin1Char(' ') || raw.at(end - 1) == QLatin1Char('\t')))
+            --end;
+        ranges.append(qMakePair(start, end));
+    };
+
+    const bool leadingPipe = !pipes.isEmpty() && pipes.first() == first;
+    const bool trailingPipe = !pipes.isEmpty() && pipes.last() == last - 1;
+    int segmentStart = leadingPipe ? pipes.first() + 1 : first;
+    for (int pi = leadingPipe ? 1 : 0; pi < pipes.size(); ++pi) {
+        const int pipe = pipes.at(pi);
+        if (trailingPipe && pi == pipes.size() - 1) {
+            appendSegment(segmentStart, pipe);
+            segmentStart = pipe + 1;
+            break;
+        }
+        appendSegment(segmentStart, pipe);
+        segmentStart = pipe + 1;
+    }
+    if (!trailingPipe)
+        appendSegment(segmentStart, last);
+    return ranges;
 }
 
 void processTable(ParseContext &ctx, cmark_node *table)
@@ -850,11 +944,33 @@ void processTable(ParseContext &ctx, cmark_node *table)
         ld.tableHeader = rowType == QStringLiteral("table_header");
         ld.tableCells.clear();
         ld.runs.clear();
+        const QString rawRow = ctx.rawLines.value(rowLine);
+        const QVector<QPair<int, int>> cellRanges = tableCellContentRanges(rawRow);
         int col = 0;
         for (cmark_node *cell = cmark_node_first_child(row); cell; cell = cmark_node_next(cell)) {
             QVector<MarkdownRun> cellRuns;
             HtmlState html;
             processInlineChildren(ctx, cell, html, 0, MdColorDefault, QString(), &cellRuns);
+            if (col < cellRanges.size()) {
+                const int rangeStart = cellRanges.at(col).first;
+                const int rangeEnd = cellRanges.at(col).second;
+                int searchFrom = rangeStart;
+                for (MarkdownRun &run : cellRuns) {
+                    if (run.text.isEmpty())
+                        continue;
+                    int found = rawRow.indexOf(run.text, searchFrom);
+                    if (found < 0 || found + run.text.size() > rangeEnd)
+                        found = rawRow.indexOf(run.text, rangeStart);
+                    if (found >= rangeStart && found + run.text.size() <= rangeEnd) {
+                        run.sourceStart = found;
+                        run.sourceEnd = found + run.text.size();
+                        searchFrom = run.sourceEnd;
+                    } else {
+                        run.sourceStart = rangeStart;
+                        run.sourceEnd = rangeStart + qMin(run.text.size(), rangeEnd - rangeStart);
+                    }
+                }
+            }
             int width = 0;
             for (const MarkdownRun &run : cellRuns)
                 width += run.text.size();
@@ -950,6 +1066,15 @@ void processHtmlBlock(ParseContext &ctx, cmark_node *node)
                     applyHtmlTag(tagStr, state);
                 } else if (tag.name == QStringLiteral("br") && !tag.closing) {
                     if (!state.skipping()) {
+                        MarkdownRun space;
+                        space.text = QStringLiteral(" ");
+                        space.style = state.style;
+                        space.color = MdColorDefault;
+                        appendRun(ctx, line, space, nullptr);
+                    }
+                } else if (tag.name == QStringLiteral("li") && tag.closing) {
+                    if (!state.skipping()) {
+                        applyHtmlTag(tagStr, state);
                         MarkdownRun space;
                         space.text = QStringLiteral(" ");
                         space.style = state.style;
@@ -1239,6 +1364,7 @@ void fillFrontmatterRuns(ParseContext &ctx, int start, int end)
         const QString raw = ctx.rawLines.value(line);
         const QString trimmed = raw.trimmed();
         MarkdownLine &ld = ctx.lines[line];
+        ld.indentChars = 1;
         if (trimmed.isEmpty())
             continue;
         if (trimmed.startsWith(QStringLiteral("- "))) {
@@ -1266,7 +1392,7 @@ void fillFrontmatterRuns(ParseContext &ctx, int start, int end)
             keyRun.sourceEnd = keyRun.sourceStart + key.size();
             ld.runs.append(keyRun);
             MarkdownRun sep;
-            sep.text = QStringLiteral(" : ");
+            sep.text = QStringLiteral(": ");
             sep.style = MdStyleMuted;
             sep.color = MdColorSecondary;
             ld.runs.append(sep);
@@ -1284,6 +1410,62 @@ void fillFrontmatterRuns(ParseContext &ctx, int start, int end)
             run.sourceEnd = raw.size();
             ld.runs.append(run);
         }
+    }
+}
+
+QString unquoteYamlScalar(QString value)
+{
+    value = value.trimmed();
+    if (value.size() >= 2
+        && ((value.startsWith(QLatin1Char('"')) && value.endsWith(QLatin1Char('"')))
+            || (value.startsWith(QLatin1Char('\'')) && value.endsWith(QLatin1Char('\''))))) {
+        value = value.mid(1, value.size() - 2);
+    }
+    return value;
+}
+
+void parseFrontmatterProperties(const QStringList &rawLines, int start, int end,
+                                MarkdownBlock &block)
+{
+    block.frontmatterProperties.clear();
+    for (int i = start; i < end; ++i) {
+        const QString raw = rawLines.value(i);
+        const QString trimmed = raw.trimmed();
+        if (trimmed.isEmpty())
+            continue;
+        if (trimmed.startsWith(QStringLiteral("- ")) || trimmed == QStringLiteral("-")) {
+            if (!block.frontmatterProperties.isEmpty()) {
+                MarkdownProperty &prop = block.frontmatterProperties.last();
+                const QString item = trimmed.mid(2).trimmed();
+                if (!item.isEmpty())
+                    prop.listValues.append(unquoteYamlScalar(item));
+                prop.itemLines.append(i);
+                prop.isList = true;
+            }
+            continue;
+        }
+        const int colon = raw.indexOf(QLatin1Char(':'));
+        if (colon <= 0)
+            continue;
+        MarkdownProperty prop;
+        prop.key = raw.left(colon).trimmed();
+        prop.keyLine = i;
+        const QString value = raw.mid(colon + 1).trimmed();
+        if (value.startsWith(QLatin1Char('[')) && value.endsWith(QLatin1Char(']'))) {
+            const QStringList items = value.mid(1, value.size() - 2)
+                                          .split(QLatin1Char(','), Qt::SkipEmptyParts);
+            for (const QString &item : items) {
+                const QString cleaned = unquoteYamlScalar(item);
+                if (!cleaned.isEmpty())
+                    prop.listValues.append(cleaned);
+            }
+            prop.isList = true;
+        } else if (value.isEmpty()) {
+            prop.isList = true;
+        } else {
+            prop.value = unquoteYamlScalar(value);
+        }
+        block.frontmatterProperties.append(prop);
     }
 }
 
@@ -1314,8 +1496,10 @@ void parseDocument(ParseContext &ctx)
             const int bi = addBlock(ctx, MarkdownBlockKind::Frontmatter, 0, frontmatterEnd);
             if (bi >= 0) {
                 ctx.blocks[bi].alwaysRaw = !frontmatterValid;
-                if (frontmatterValid)
+                if (frontmatterValid) {
                     fillFrontmatterRuns(ctx, 0, frontmatterEnd);
+                    parseFrontmatterProperties(ctx.rawLines, 1, frontmatterEnd, ctx.blocks[bi]);
+                }
             }
             for (int i = 0; i <= frontmatterEnd; ++i)
                 bodyLines[i].clear();
@@ -1632,8 +1816,14 @@ QSet<int> MarkdownPreview::activeBlocks(int cursorLine, int selectionMinLine,
 {
     QSet<int> active;
     const int cursorBlock = blockForLine(cursorLine);
-    if (cursorBlock >= 0)
-        active.insert(cursorBlock);
+    if (cursorBlock >= 0) {
+        const MarkdownBlock &block = m_blocks.at(cursorBlock);
+        const bool frontmatterSeparator = block.kind == MarkdownBlockKind::Frontmatter
+                                          && (cursorLine == block.startLine
+                                              || cursorLine == block.endLine);
+        if (!frontmatterSeparator)
+            active.insert(cursorBlock);
+    }
     if (hasSelection) {
         for (int i = 0; i < m_blocks.size(); ++i) {
             const MarkdownBlock &b = m_blocks.at(i);

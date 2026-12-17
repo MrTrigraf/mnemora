@@ -5,6 +5,7 @@
 #include <QPointer>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
 #include <QVector>
 #include <memory>
@@ -83,6 +84,15 @@ struct MarkdownLine {
     int align = 0;
 };
 
+struct MarkdownProperty {
+    QString key;
+    QString value;
+    QStringList listValues;
+    QVector<int> itemLines;
+    int keyLine = -1;
+    bool isList = false;
+};
+
 struct MarkdownBlock {
     MarkdownBlockKind kind = MarkdownBlockKind::Paragraph;
     int startLine = 0;
@@ -102,6 +112,7 @@ struct MarkdownBlock {
     bool listOrdered = false;
     int listNumber = 0;
     bool alwaysRaw = false;
+    QVector<MarkdownProperty> frontmatterProperties;
 };
 
 class MarkdownPreview : public QObject {

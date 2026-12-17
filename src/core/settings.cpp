@@ -53,6 +53,24 @@ void Settings::load()
     const int sidebar = root.value(QStringLiteral("sidebarWidth")).toInt();
     if (sidebar >= 140 && sidebar <= 800)
         m_sidebarWidth = sidebar;
+
+    const QJsonValue scaleValue = root.value(QStringLiteral("textScale"));
+    if (scaleValue.isDouble()) {
+        const qreal scale = scaleValue.toDouble();
+        if (scale >= 0.7 && scale <= 2.0)
+            m_textScale = qRound(scale * 100.0) / 100.0;
+    }
+    if (root.value(QStringLiteral("showLineNumbers")).isBool()) {
+        const bool legacy = root.value(QStringLiteral("showLineNumbers")).toBool();
+        m_showLineNumbersMarkdown = legacy;
+        m_showLineNumbersCode = legacy;
+    }
+    if (root.value(QStringLiteral("showLineNumbersMarkdown")).isBool())
+        m_showLineNumbersMarkdown = root.value(QStringLiteral("showLineNumbersMarkdown")).toBool();
+    if (root.value(QStringLiteral("showLineNumbersCode")).isBool())
+        m_showLineNumbersCode = root.value(QStringLiteral("showLineNumbersCode")).toBool();
+    if (root.value(QStringLiteral("markdownPreviewDefault")).isBool())
+        m_markdownPreviewDefault = root.value(QStringLiteral("markdownPreviewDefault")).toBool();
 }
 
 bool Settings::save(QString *error) const
@@ -81,6 +99,10 @@ bool Settings::save(QString *error) const
     }
     if (m_sidebarWidth > 0)
         root.insert(QStringLiteral("sidebarWidth"), m_sidebarWidth);
+    root.insert(QStringLiteral("textScale"), m_textScale);
+    root.insert(QStringLiteral("showLineNumbersMarkdown"), m_showLineNumbersMarkdown);
+    root.insert(QStringLiteral("showLineNumbersCode"), m_showLineNumbersCode);
+    root.insert(QStringLiteral("markdownPreviewDefault"), m_markdownPreviewDefault);
 
     QSaveFile file(m_filePath);
     if (!file.open(QIODevice::WriteOnly)) {
@@ -167,4 +189,57 @@ void Settings::saveSidebarWidth(int width)
     m_sidebarWidth = width;
     save();
     emit sidebarWidthChanged();
+}
+
+void Settings::setTextScale(qreal scale)
+{
+    scale = qBound<qreal>(0.7, scale, 2.0);
+    scale = qRound(scale * 100.0) / 100.0;
+    if (qAbs(m_textScale - scale) < 0.001)
+        return;
+    m_textScale = scale;
+    save();
+    emit textScaleChanged();
+}
+
+void Settings::zoomIn()
+{
+    setTextScale(m_textScale + 0.1);
+}
+
+void Settings::zoomOut()
+{
+    setTextScale(m_textScale - 0.1);
+}
+
+void Settings::resetZoom()
+{
+    setTextScale(1.0);
+}
+
+void Settings::setShowLineNumbersMarkdown(bool enabled)
+{
+    if (m_showLineNumbersMarkdown == enabled)
+        return;
+    m_showLineNumbersMarkdown = enabled;
+    save();
+    emit showLineNumbersMarkdownChanged();
+}
+
+void Settings::setShowLineNumbersCode(bool enabled)
+{
+    if (m_showLineNumbersCode == enabled)
+        return;
+    m_showLineNumbersCode = enabled;
+    save();
+    emit showLineNumbersCodeChanged();
+}
+
+void Settings::setMarkdownPreviewDefault(bool enabled)
+{
+    if (m_markdownPreviewDefault == enabled)
+        return;
+    m_markdownPreviewDefault = enabled;
+    save();
+    emit markdownPreviewDefaultChanged();
 }

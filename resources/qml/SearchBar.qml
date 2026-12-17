@@ -2,14 +2,17 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Find, and with Ctrl+H replace. Literal text, styled like Plain's FindBar.
+// Floating find and replace bar.
 Rectangle {
     id: root
 
     signal closeRequested()
 
-    implicitHeight: column.implicitHeight + 12
+    implicitHeight: column.implicitHeight + 20
     color: theme.darkBackground
+    border.width: 1
+    border.color: theme.tint(theme.foreground, 0.18)
+    radius: Math.min(6, theme.radius + 4)
 
     function focusSearchField() {
         searchField.forceActiveFocus()
@@ -31,20 +34,17 @@ Rectangle {
     ColumnLayout {
         id: column
         anchors.fill: parent
-        anchors.margins: 6
-        anchors.leftMargin: 12
-        anchors.rightMargin: 12
-        spacing: 6
+        anchors.margins: 10
+        spacing: 8
 
-        GridLayout {
+        RowLayout {
             Layout.fillWidth: true
-            columns: 2
-            rowSpacing: 6
-            columnSpacing: 8
+            spacing: 6
 
             FindField {
                 id: searchField
                 Layout.fillWidth: true
+                Layout.preferredHeight: Math.round(theme.textSize * 2.7)
                 enabled: !root.busy
                 text: controller.search.query
                 placeholder: translator.t("search.placeholder")
@@ -72,50 +72,55 @@ Rectangle {
                 Keys.onBacktabPressed: if (controller.search.replaceMode) replaceField.forceActiveFocus()
             }
 
-            RowLayout {
-                Layout.alignment: Qt.AlignRight
-                spacing: 4
-
-                BarButton {
-                    text: "Aa"
-                    checkable: true
-                    checked: controller.search.caseSensitive
-                    enabled: !root.busy
-                    tooltip: translator.t("search.case_sensitive")
-                    onClicked: controller.search.setCaseSensitive(!controller.search.caseSensitive)
-                }
-                BarButton {
-                    text: translator.t("search.whole_word")
-                    checkable: true
-                    checked: controller.search.wholeWord
-                    enabled: !root.busy
-                    tooltip: translator.t("search.whole_word")
-                    onClicked: controller.search.setWholeWord(!controller.search.wholeWord)
-                }
-                BarButton {
-                    text: "\u2191"
-                    enabled: !root.busy
-                    tooltip: translator.t("search.previous")
-                    onClicked: controller.search.findPrevious()
-                }
-                BarButton {
-                    text: "\u2193"
-                    enabled: !root.busy
-                    tooltip: translator.t("search.next")
-                    onClicked: controller.search.findNext()
-                }
-                BarButton {
-                    text: "\u2715"
-                    enabled: !root.busy
-                    tooltip: translator.t("search.close")
-                    onClicked: root.closeRequested()
-                }
+            BarButton {
+                text: "Aa"
+                checkable: true
+                checked: controller.search.caseSensitive
+                enabled: !root.busy
+                tooltip: translator.t("search.case_sensitive")
+                onClicked: controller.search.setCaseSensitive(!controller.search.caseSensitive)
             }
+
+            BarButton {
+                text: translator.t("search.whole_word_short")
+                checkable: true
+                checked: controller.search.wholeWord
+                enabled: !root.busy
+                tooltip: translator.t("search.whole_word")
+                onClicked: controller.search.setWholeWord(!controller.search.wholeWord)
+            }
+
+            BarButton {
+                text: "\u2191"
+                enabled: !root.busy
+                tooltip: translator.t("search.previous")
+                onClicked: controller.search.findPrevious()
+            }
+
+            BarButton {
+                text: "\u2193"
+                enabled: !root.busy
+                tooltip: translator.t("search.next")
+                onClicked: controller.search.findNext()
+            }
+
+            BarButton {
+                text: "\u2715"
+                enabled: !root.busy
+                tooltip: translator.t("search.close")
+                onClicked: root.closeRequested()
+            }
+        }
+
+        RowLayout {
+            visible: controller.search.replaceMode
+            Layout.fillWidth: true
+            spacing: 6
 
             FindField {
                 id: replaceField
-                visible: controller.search.replaceMode
                 Layout.fillWidth: true
+                Layout.preferredHeight: Math.round(theme.textSize * 2.7)
                 enabled: !root.busy
                 text: controller.search.replacement
                 placeholder: translator.t("search.replace_placeholder")
@@ -133,21 +138,16 @@ Rectangle {
                 Keys.onBacktabPressed: searchField.forceActiveFocus()
             }
 
-            RowLayout {
-                visible: controller.search.replaceMode
-                Layout.alignment: Qt.AlignRight
-                spacing: 4
+            DialogButton {
+                text: translator.t("search.replace")
+                enabled: !root.busy && root.hasQuery
+                onClicked: controller.search.replaceCurrent()
+            }
 
-                BarButton {
-                    text: translator.t("search.replace")
-                    enabled: !root.busy && root.hasQuery
-                    onClicked: controller.search.replaceCurrent()
-                }
-                BarButton {
-                    text: translator.t("search.replace_all")
-                    enabled: !root.busy && root.hasQuery
-                    onClicked: controller.search.requestReplaceAll()
-                }
+            DialogButton {
+                text: translator.t("search.replace_all")
+                enabled: !root.busy && root.hasQuery
+                onClicked: controller.search.requestReplaceAll()
             }
         }
 

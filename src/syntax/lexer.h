@@ -71,4 +71,20 @@ LexerState lexHtml(const QString &line, const LexerState &state, QVector<Token> 
 LexerState lexCss(const QString &line, const LexerState &state, QVector<Token> *tokens);
 LexerState lexSql(const QString &line, const LexerState &state, QVector<Token> *tokens);
 LexerState lexMarkdown(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexTypeScript(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexKotlin(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexSwift(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexDart(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexScala(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexR(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexPowerShell(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexDockerfile(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexMakefile(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexNginx(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexGraphQL(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexProtobuf(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexTerraform(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexElixir(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexHaskell(const QString &line, const LexerState &state, QVector<Token> *tokens);
+LexerState lexZig(const QString &line, const LexerState &state, QVector<Token> *tokens);
 } // namespace LexerDetail

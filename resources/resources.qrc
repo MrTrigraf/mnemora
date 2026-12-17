@@ -16,6 +16,7 @@
         <file>qml/GitDiffOverlay.qml</file>
         <file>qml/GitCommitDialog.qml</file>
         <file>qml/GitAskpassDialog.qml</file>
+        <file>qml/PathPicker.qml</file>
         <file>qml/DialogPanel.qml</file>
         <file>qml/DialogBackground.qml</file>
         <file>qml/DialogButton.qml</file>
@@ -24,6 +25,8 @@
         <file>qml/Footer.qml</file>
         <file>qml/FooterIconButton.qml</file>
         <file>qml/HelpOverlay.qml</file>
+        <file>qml/SettingsOverlay.qml</file>
+        <file>qml/SettingToggle.qml</file>
         <file>qml/LineIcon.qml</file>
         <file>qml/ThinScrollBar.qml</file>
         <file>qml/Tip.qml</file>
