@@ -489,6 +489,7 @@ void appendStyledText(ParseContext &ctx, int line, const QString &text, int sour
         if (token.startsWith(QStringLiteral("![["))) {
             QString inner = token.mid(3, token.size() - 5);
             const int pipe = inner.indexOf(QLatin1Char('|'));
+            const QString rawTarget = (pipe >= 0 ? inner.left(pipe) : inner).trimmed();
             QString display = pipe >= 0 ? inner.mid(pipe + 1) : inner;
             const int hash = display.indexOf(QLatin1Char('#'));
             if (hash > 0 && pipe < 0)
@@ -496,20 +497,23 @@ void appendStyledText(ParseContext &ctx, int line, const QString &text, int sour
             if (display.trimmed().isEmpty())
                 display = inner;
             run.text = display.trimmed();
+            run.url = rawTarget;
             run.style |= MdStyleEmbed | MdStyleMuted;
             run.color = MdColorSecondary;
             run.customColor = QColor();
         } else if (token.startsWith(QStringLiteral("[["))) {
             QString inner = token.mid(2, token.size() - 4);
             const int pipe = inner.indexOf(QLatin1Char('|'));
-            QString targetName = pipe >= 0 ? inner.left(pipe) : inner;
+            const QString rawTarget = (pipe >= 0 ? inner.left(pipe) : inner).trimmed();
+            QString targetName = rawTarget;
             const int hash = targetName.indexOf(QLatin1Char('#'));
             if (hash > 0)
                 targetName = targetName.left(hash);
-            QString display = pipe >= 0 ? inner.mid(pipe + 1) : targetName;
+            QString display = pipe >= 0 ? inner.mid(pipe + 1) : rawTarget;
             if (display.trimmed().isEmpty())
-                display = targetName;
+                display = rawTarget;
             run.text = display.trimmed();
+            run.url = rawTarget;
             run.style |= MdStyleWiki | MdStyleLink;
             if (!customColor.isValid())
                 run.color = MdColorBlue;

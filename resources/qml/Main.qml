@@ -43,6 +43,54 @@ ApplicationWindow {
     property string moveDialogInitial: ""
     property var moveDialogFolders: []
 
+    property string templateMode: ""
+    property string templateTargetDir: ""
+    property string pendingTemplateRel: ""
+
+    function overlayOpen() {
+        return quickSwitcher.visible || vaultSearch.visible
+                || templatePicker.visible || iconPicker.visible
+    }
+
+    function currentNoteTitle() {
+        if (!controller.document)
+            return ""
+        return String(controller.document.fileName).replace(/\.md$/i, "")
+    }
+
+    function showSidebarMode(mode) {
+        if (!controller.vaultOpen)
+            return
+        sidebarVisible = true
+        vaultTree.setMode(mode)
+        vaultTree.takeFocus()
+    }
+
+    function openTemplatePicker(mode, targetRel) {
+        templateMode = mode
+        templateTargetDir = targetRel
+        templatePicker.open(mode === "newFile"
+                            ? translator.t("vault.dialog.new_file_from_template")
+                            : translator.t("templates.insert_title"))
+    }
+
+    function templateChosen(rel) {
+        const mode = templateMode
+        templateMode = ""
+        if (mode === "newFile") {
+            pendingTemplateRel = rel
+            window.openNameDialog("createFileFromTemplate", templateTargetDir, "")
+        } else if (mode === "insert") {
+            const result = controller.notes.renderTemplateResult(rel, window.currentNoteTitle())
+            if (result.ok) {
+                editorPane.insertTextAtCursor(result.text)
+                window.refocusEditor()
+            } else {
+                controller.reportError("error.template_failed", result.error)
+            }
+        }
+    }
+
     function folderName(path) {
         var trimmed = String(path).replace(/\/+$/, "")
         if (trimmed.length === 0)
@@ -84,7 +132,8 @@ ApplicationWindow {
     }
 
     function editorBlocked() {
-        return activeDialog.length > 0 || helpVisible || controller.encodingChoiceVisible
+        return activeDialog.length > 0 || helpVisible || overlayOpen()
+                || controller.encodingChoiceVisible
                 || controller.search.replaceAllRunning || controller.search.replaceAllConfirmVisible
     }
 
@@ -264,13 +313,16 @@ ApplicationWindow {
             return translator.t("vault.dialog.new_file")
         if (nameDialogMode === "createFolder")
             return translator.t("vault.dialog.new_folder")
+        if (nameDialogMode === "createFileFromTemplate")
+            return translator.t("vault.dialog.new_file_from_template")
         if (nameDialogMode === "conflictRename")
             return translator.t("vault.dialog.conflict_rename_title")
         return translator.t("vault.dialog.rename")
     }
 
     function nameDialogMessage() {
-        if (nameDialogMode === "createFile" || nameDialogMode === "createFolder") {
+        if (nameDialogMode === "createFile" || nameDialogMode === "createFolder"
+                || nameDialogMode === "createFileFromTemplate") {
             var where = nameDialogTarget.length > 0 ? nameDialogTarget : controller.vault.rootName
             return translator.t("vault.dialog.where").replace("%1", where)
         }
@@ -294,6 +346,8 @@ ApplicationWindow {
             code = controller.vault.createFile(nameDialogTarget, text)
         else if (mode === "createFolder")
             code = controller.vault.createFolder(nameDialogTarget, text)
+        else if (mode === "createFileFromTemplate")
+            code = controller.createFileFromTemplate(nameDialogTarget, text, pendingTemplateRel)
         else if (mode === "rename")
             code = controller.vault.renameItem(nameDialogTarget, text)
         else if (mode === "conflictRename")
@@ -305,7 +359,16 @@ ApplicationWindow {
                 activeDialog = "vaultConflict"
             else {
                 activeDialog = ""
-                window.restoreFocus()
+                if (mode === "createFileFromTemplate") {
+                    pendingTemplateRel = ""
+                    const rel = controller.vault.selectedRelPath
+                    if (rel.length > 0)
+                        controller.openVaultFile(rel)
+                    else
+                        window.restoreFocus()
+                } else {
+                    window.restoreFocus()
+                }
             }
         } else {
             nameDialogError = translator.t(controller.errorKey)
@@ -316,6 +379,7 @@ ApplicationWindow {
     function cancelNameDialog() {
         var mode = nameDialogMode
         nameDialogError = ""
+        pendingTemplateRel = ""
         activeDialog = ""
         if (mode === "conflictRename")
             controller.vault.resolveConflict(0, "")
@@ -383,7 +447,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+S"
         context: Qt.ApplicationShortcut
-        enabled: controller.editorOpen && window.activeDialog.length === 0 && !window.helpVisible
+        enabled: controller.editorOpen && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
         onActivated: window.trySave(0)
@@ -392,7 +456,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+F"
         context: Qt.ApplicationShortcut
-        enabled: controller.editorOpen && window.activeDialog.length === 0 && !window.helpVisible
+        enabled: controller.editorOpen && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
         onActivated: window.toggleSearch(false)
@@ -401,7 +465,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+H"
         context: Qt.ApplicationShortcut
-        enabled: controller.editorOpen && window.activeDialog.length === 0 && !window.helpVisible
+        enabled: controller.editorOpen && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
                  && !(controller.vaultOpen && vaultTree.treeFocused)
@@ -411,7 +475,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+W"
         context: Qt.ApplicationShortcut
-        enabled: controller.editorOpen && window.activeDialog.length === 0 && !window.helpVisible
+        enabled: controller.editorOpen && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
         onActivated: window.requestCloseFile()
@@ -420,7 +484,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+B"
         context: Qt.ApplicationShortcut
-        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible
+        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible
         onActivated: window.toggleSidebar()
     }
@@ -428,7 +492,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+N"
         context: Qt.ApplicationShortcut
-        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible
+        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible && !controller.search.replaceAllRunning
                  && !controller.search.replaceAllConfirmVisible
         onActivated: window.openNameDialog("createFile", controller.vault.targetDir(), "")
@@ -437,7 +501,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Shift+N"
         context: Qt.ApplicationShortcut
-        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible
+        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible && !controller.search.replaceAllRunning
                  && !controller.search.replaceAllConfirmVisible
         onActivated: window.openNameDialog("createFolder", controller.vault.targetDir(), "")
@@ -446,10 +510,58 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+E"
         context: Qt.ApplicationShortcut
-        enabled: controller.markdownPreviewAvailable && window.activeDialog.length === 0 && !window.helpVisible
+        enabled: controller.markdownPreviewAvailable && window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible && !controller.search.replaceAllRunning
                  && !controller.search.replaceAllConfirmVisible
         onActivated: controller.toggleMarkdownPreview()
+    }
+
+    Shortcut {
+        sequence: "Ctrl+O"
+        context: Qt.ApplicationShortcut
+        enabled: window.activeDialog.length === 0 && !window.helpVisible && !window.overlayOpen()
+                 && !controller.encodingChoiceVisible && !controller.search.replaceAllRunning
+                 && !controller.search.replaceAllConfirmVisible
+        onActivated: {
+            if (controller.vaultOpen)
+                quickSwitcher.open()
+            else
+                openFileDialog.open()
+        }
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Shift+F"
+        context: Qt.ApplicationShortcut
+        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible
+                 && !window.overlayOpen() && !controller.encodingChoiceVisible
+                 && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
+        onActivated: vaultSearch.open()
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Shift+B"
+        context: Qt.ApplicationShortcut
+        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible
+                 && !window.overlayOpen() && !controller.encodingChoiceVisible
+        onActivated: window.showSidebarMode(1)
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Shift+T"
+        context: Qt.ApplicationShortcut
+        enabled: controller.vaultOpen && window.activeDialog.length === 0 && !window.helpVisible
+                 && !window.overlayOpen() && !controller.encodingChoiceVisible
+        onActivated: window.showSidebarMode(2)
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Shift+M"
+        context: Qt.ApplicationShortcut
+        enabled: controller.vaultOpen && controller.editorOpen && window.activeDialog.length === 0
+                 && !window.helpVisible && !window.overlayOpen() && !controller.encodingChoiceVisible
+                 && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
+        onActivated: window.openTemplatePicker("insert", "")
     }
 
     Shortcut {
@@ -755,6 +867,13 @@ ApplicationWindow {
                 onMoveDialogRequested: function(targetRel) {
                     window.openMoveDialog(targetRel)
                 }
+                onTemplateDialogRequested: function(parentRel) {
+                    window.openTemplatePicker("newFile", parentRel)
+                }
+                onIconDialogRequested: function(relPath, isDir) {
+                    iconPicker.open(relPath, isDir,
+                                    controller.notes.iconNameForPath(relPath, isDir))
+                }
                 onHideRequested: window.hideSidebar()
                 onDone: window.refocusEditor()
             }
@@ -1016,6 +1135,41 @@ ApplicationWindow {
         }
     }
 
+    QuickSwitcher {
+        id: quickSwitcher
+        objectName: "quickSwitcher"
+        anchors.fill: parent
+        onAccepted: function(relPath) { controller.openVaultFile(relPath) }
+        onClosed: if (window.activeDialog.length === 0) window.restoreFocus()
+    }
+
+    VaultSearch {
+        id: vaultSearch
+        objectName: "vaultSearch"
+        anchors.fill: parent
+        onClosed: if (window.activeDialog.length === 0) window.restoreFocus()
+    }
+
+    TemplatePicker {
+        id: templatePicker
+        objectName: "templatePicker"
+        anchors.fill: parent
+        onAccepted: function(templateRel) { window.templateChosen(templateRel) }
+        onClosed: if (window.activeDialog.length === 0) window.restoreFocus()
+    }
+
+    IconPicker {
+        id: iconPicker
+        objectName: "iconPicker"
+        anchors.fill: parent
+        onAccepted: function(iconName) {
+            controller.setNoteIcon(iconPicker.targetRel, iconName, iconPicker.targetIsDir)
+            if (window.activeDialog.length === 0)
+                window.restoreFocus()
+        }
+        onClosed: if (window.activeDialog.length === 0) window.restoreFocus()
+    }
+
     Rectangle {
         visible: controller.encodingChoiceVisible
         anchors.fill: parent
@@ -1100,6 +1254,7 @@ ApplicationWindow {
         function onSelectionChanged() {
             if (controller.vaultOpen) {
                 window.sidebarVisible = true
+                vaultTree.setMode(0)
                 if (!controller.editorOpen && window.activeDialog.length === 0 && !controller.encodingChoiceVisible)
                     Qt.callLater(function() { window.restoreFocus() })
             }

@@ -376,6 +376,7 @@ void VaultController::refreshFromWatchers()
     reloadRecursive(QString());
     rebuildRows();
     armWatchers();
+    emit refreshed();
 }
 
 bool VaultController::open(const QString &path)
@@ -525,6 +526,7 @@ void VaultController::refresh()
     reloadRecursive(QString());
     rebuildRows();
     armWatchers();
+    emit refreshed();
 }
 
 void VaultController::toggleHidden()
@@ -663,6 +665,7 @@ int VaultController::createFile(const QString &parentRelPath, const QString &nam
     rebuildRows();
     armWatchers();
     selectItem(newRel);
+    emit refreshed();
     return 0;
 }
 
@@ -701,6 +704,7 @@ int VaultController::createFolder(const QString &parentRelPath, const QString &n
     rebuildRows();
     armWatchers();
     selectItem(newRel);
+    emit refreshed();
     return 0;
 }
 
@@ -808,6 +812,7 @@ int VaultController::duplicateItem(const QString &relPath)
     rebuildRows();
     armWatchers();
     selectItem(newRel);
+    emit refreshed();
     return 0;
 }
 

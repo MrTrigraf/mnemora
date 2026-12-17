@@ -14,6 +14,7 @@
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QRegularExpression>
 #include <QUrl>
 #include <QVariantMap>
 #include <QWheelEvent>
@@ -176,6 +177,11 @@ void EditorItem::setLanguage(LanguageId language)
     if (m_highlighter)
         m_highlighter->setLanguage(language);
     updateMarkdownPreviewState();
+    if (m_completionActive) {
+        m_completionActive = false;
+        emit completionDismissed();
+        emit completionChanged();
+    }
     emit languageChanged();
     update();
 }
@@ -233,6 +239,15 @@ void EditorItem::setPaletteColors(const QVariantMap &colors)
             m_paletteColors.insert(it.key(), color);
     }
     emit colorsChanged();
+    update();
+}
+
+void EditorItem::setNotes(NoteIndex *notes)
+{
+    if (m_notes == notes)
+        return;
+    m_notes = notes;
+    emit notesChanged();
     update();
 }
 
@@ -301,6 +316,9 @@ void EditorItem::resetView()
     m_xOffset = 0.0;
     m_preedit.clear();
     m_dragging = false;
+    m_completionActive = false;
+    m_completionSuppressed = false;
+    emit completionDismissed();
     clampScroll();
     emit scrollChanged();
     emit layoutChanged();
@@ -340,6 +358,7 @@ void EditorItem::updateCursorMetrics()
     if (m_search)
         m_search->setCursorOffset(m_cursor);
     emit cursorChanged();
+    updateCompletion();
 }
 
 void EditorItem::restartBlink()
@@ -429,6 +448,109 @@ void EditorItem::revealRange(qint64 start, qint64 length, bool focusEditor)
         forceActiveFocus(Qt::OtherFocusReason);
         restartBlink();
     }
+}
+
+void EditorItem::goToLine(int line)
+{
+    if (!m_document || m_document->lineCount() <= 0)
+        return;
+    line = qBound(0, line, m_document->lineCount() - 1);
+    setCaret(m_document->lineStart(line), false);
+}
+
+void EditorItem::insertTextAtCursor(const QString &text)
+{
+    if (!m_document || text.isEmpty())
+        return;
+    replaceSelection(text);
+}
+
+void EditorItem::applyWikiCompletion(const QString &text)
+{
+    if (!m_document || !m_completionActive)
+        return;
+    const qint64 start = qBound<qint64>(0, m_completionStart, m_document->length());
+    const qint64 end = qBound<qint64>(start, m_cursor, m_document->length());
+    m_suppressCompletionUpdate = true;
+    m_document->edit(start, end - start, text);
+    m_suppressCompletionUpdate = false;
+    m_cursor = start + text.size();
+    m_anchor = m_cursor;
+    m_preedit.clear();
+    m_completionActive = false;
+    m_completionSuppressed = false;
+    ensureCursorVisible();
+    updateCursorMetrics();
+    restartBlink();
+    update();
+}
+
+void EditorItem::cancelCompletion()
+{
+    if (!m_completionActive)
+        return;
+    m_completionActive = false;
+    m_completionSuppressed = true;
+    emit completionDismissed();
+    emit completionChanged();
+}
+
+void EditorItem::updateCompletion()
+{
+    if (m_suppressCompletionUpdate)
+        return;
+    if (!m_document || m_languageId != LanguageId::Markdown) {
+        if (m_completionActive) {
+            m_completionActive = false;
+            emit completionDismissed();
+            emit completionChanged();
+        }
+        return;
+    }
+    const int line = m_document->lineForOffset(m_cursor);
+    const qint64 lineStart = m_document->lineStart(line);
+    const QString prefix = m_document->slice(lineStart, m_cursor - lineStart);
+    const int open = prefix.lastIndexOf(QStringLiteral("[["));
+    bool found = false;
+    bool headingMode = false;
+    QString notePart;
+    QString headingPart;
+    qint64 startOffset = 0;
+    if (open >= 0) {
+        const QString after = prefix.mid(open + 2);
+        if (!after.contains(QLatin1Char(']')) && !after.contains(QLatin1Char('|'))
+            && !after.contains(QLatin1Char('\n'))) {
+            found = true;
+            startOffset = lineStart + open;
+            const int hash = after.indexOf(QLatin1Char('#'));
+            if (hash >= 0) {
+                headingMode = true;
+                notePart = after.left(hash).trimmed();
+                headingPart = after.mid(hash + 1);
+            } else {
+                notePart = after.trimmed();
+            }
+        }
+    }
+    if (!found)
+        m_completionSuppressed = false;
+    if (!found || m_completionSuppressed) {
+        if (m_completionActive) {
+            m_completionActive = false;
+            emit completionDismissed();
+            emit completionChanged();
+        }
+        return;
+    }
+    m_completionStart = startOffset;
+    m_completionNote = notePart;
+    m_completionHeadingMode = headingMode;
+    if (!m_completionActive) {
+        m_completionActive = true;
+        emit completionChanged();
+    }
+    emit completionRequested(notePart, headingPart, headingMode,
+                             QRectF(cursorPoint(), QSizeF(2.0, m_lineHeight)));
 }
 
 qint64 EditorItem::selectionStart() const
@@ -648,6 +770,7 @@ void EditorItem::replaceSelection(const QString &text)
 {
     if (!m_document)
         return;
+    m_completionSuppressed = false;
     QString normalized = text;
     normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
     normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
@@ -671,6 +794,7 @@ void EditorItem::deleteSelection()
 {
     if (!m_document)
         return;
+    m_completionSuppressed = false;
     const qint64 start = selectionStart();
     const qint64 end = selectionEnd();
     if (start == end)
@@ -761,6 +885,28 @@ void EditorItem::keyPressEvent(QKeyEvent *event)
     const int line = m_document->lineForOffset(m_cursor);
     const qint64 lineStart = m_document->lineStart(line);
     const qint64 lineEnd = m_document->lineEnd(line);
+
+    if (m_completionActive) {
+        if (event->key() == Qt::Key_Escape) {
+            m_completionActive = false;
+            m_completionSuppressed = true;
+            emit completionDismissed();
+            emit completionChanged();
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Down || event->key() == Qt::Key_Up) {
+            emit completionNavigate(event->key() == Qt::Key_Up ? -1 : 1);
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter
+            || event->key() == Qt::Key_Tab) {
+            emit completionAccept();
+            event->accept();
+            return;
+        }
+    }
 
     switch (event->key()) {
     case Qt::Key_Z:
@@ -876,6 +1022,7 @@ void EditorItem::keyPressEvent(QKeyEvent *event)
             deleteSelection();
         } else if (m_cursor > 0) {
             const qint64 previous = previousCharacter(m_cursor);
+            m_completionSuppressed = false;
             m_document->edit(previous, m_cursor - previous, QString());
             m_cursor = previous;
             m_anchor = previous;
@@ -891,6 +1038,7 @@ void EditorItem::keyPressEvent(QKeyEvent *event)
             deleteSelection();
         } else if (m_cursor < length) {
             const qint64 next = nextCharacter(m_cursor);
+            m_completionSuppressed = false;
             m_document->edit(m_cursor, next - m_cursor, QString());
             m_preedit.clear();
             ensureCursorVisible();
@@ -933,24 +1081,30 @@ void EditorItem::mousePressEvent(QMouseEvent *event)
         return;
     }
     forceActiveFocus(Qt::MouseFocusReason);
+    bool previewRendered = false;
+    int clickLine = 0;
     if (previewActive() && m_markdownPreview) {
         m_markdownPreview->ensureParsed();
         if (markdownUsable()) {
             const qreal contentY = event->position().y() - topPadding() + m_scrollY;
-            const int clickLine = qBound(0, static_cast<int>(std::floor(contentY / m_lineHeight)),
-                                         m_document->lineCount() - 1);
-            if (lineRenderedNow(clickLine, activeMarkdownBlocks())) {
-                if (event->modifiers().testFlag(Qt::ControlModifier)
-                    && tryOpenMarkdownLink(clickLine, event->position())) {
-                    event->accept();
-                    return;
-                }
-                if (tryToggleMarkdownTask(clickLine, event->position())) {
-                    event->accept();
-                    return;
-                }
-            }
+            clickLine = qBound(0, static_cast<int>(std::floor(contentY / m_lineHeight)),
+                               m_document->lineCount() - 1);
+            previewRendered = lineRenderedNow(clickLine, activeMarkdownBlocks());
         }
+    }
+    if (event->modifiers().testFlag(Qt::ControlModifier)) {
+        if (previewRendered && tryOpenMarkdownLink(clickLine, event->position())) {
+            event->accept();
+            return;
+        }
+        if (!previewRendered && tryOpenRawNoteLink(clickLine, event->position())) {
+            event->accept();
+            return;
+        }
+    }
+    if (previewRendered && tryToggleMarkdownTask(clickLine, event->position())) {
+        event->accept();
+        return;
     }
     const qint64 pos = positionAt(event->position());
     if (event->modifiers().testFlag(Qt::ShiftModifier)) {
@@ -1281,7 +1435,22 @@ QVector<EditorItem::MarkdownRunLayout> EditorItem::layoutMarkdownRuns(
         MarkdownRunLayout item;
         item.runIndex = i;
         item.font = markdownFont(run, line.headingLevel, forceBold);
-        item.width = QFontMetricsF(item.font).horizontalAdvance(run.text);
+        if (run.style & MdStyleEmbed) {
+            item.embed = true;
+            item.embedTarget = run.url.isEmpty() ? run.text : run.url;
+            if (m_notes && m_document)
+                item.embedExcerpt = m_notes->embedExcerptForTarget(run.url, m_document->filePath());
+            const QFontMetricsF metrics(item.font);
+            item.embedTargetWidth = metrics.horizontalAdvance(item.embedTarget);
+            item.embedExcerptWidth = item.embedExcerpt.isEmpty()
+                                         ? 0.0
+                                         : metrics.horizontalAdvance(item.embedExcerpt);
+            item.width = 18.0 + item.embedTargetWidth
+                         + (item.embedExcerpt.isEmpty() ? 0.0 : 10.0 + item.embedExcerptWidth) + 6.0;
+        } else {
+            item.text = run.text;
+            item.width = QFontMetricsF(item.font).horizontalAdvance(run.text);
+        }
         item.x = total;
         total += item.width;
         layouts.append(item);
@@ -1312,6 +1481,32 @@ void EditorItem::paintMarkdownRuns(QPainter *painter, int lineIndex, const Markd
             continue;
         const MarkdownRun &run = runs.at(layout.runIndex);
         const QColor color = markdownColor(run, line.headingLevel);
+        if (layout.embed) {
+            const QColor accent = paletteRole(QStringLiteral("accent"), m_caretColor);
+            painter->fillRect(QRectF(layout.x, y + 2.0, layout.width, m_lineHeight - 4.0),
+                              QColor::fromRgbF(accent.redF(), accent.greenF(), accent.blueF(), 0.10));
+            painter->save();
+            painter->setPen(QPen(accent, 1.3));
+            painter->setBrush(Qt::NoBrush);
+            const QRectF page(layout.x + 5.0, y + (m_lineHeight - 11.0) / 2.0, 9.0, 11.0);
+            painter->drawRoundedRect(page, 1.0, 1.0);
+            painter->drawLine(QPointF(page.left() + 2.5, page.top() + 4.5),
+                              QPointF(page.right() - 2.5, page.top() + 4.5));
+            painter->drawLine(QPointF(page.left() + 2.5, page.top() + 7.0),
+                              QPointF(page.right() - 2.5, page.top() + 7.0));
+            painter->restore();
+            const QFontMetricsF metrics(layout.font);
+            const qreal baseline = y + (m_lineHeight - metrics.height()) / 2.0 + metrics.ascent();
+            painter->setFont(layout.font);
+            painter->setPen(m_foregroundColor);
+            painter->drawText(QPointF(layout.x + 18.0, baseline), layout.embedTarget);
+            if (!layout.embedExcerpt.isEmpty()) {
+                painter->setPen(m_lineNumberColor);
+                painter->drawText(QPointF(layout.x + 18.0 + layout.embedTargetWidth + 10.0, baseline),
+                                  layout.embedExcerpt);
+            }
+            continue;
+        }
         if (run.background.isValid()) {
             painter->fillRect(QRectF(layout.x - 1.0, y + 1.0, layout.width + 2.0, m_lineHeight - 2.0),
                               run.background);
@@ -1354,7 +1549,7 @@ void EditorItem::paintMarkdownRuns(QPainter *painter, int lineIndex, const Markd
             baseline -= 3.0;
         painter->setFont(layout.font);
         painter->setPen(color);
-        painter->drawText(QPointF(layout.x, baseline), run.text);
+        painter->drawText(QPointF(layout.x, baseline), layout.text);
     }
 }
 
@@ -1493,12 +1688,15 @@ qint64 EditorItem::renderedPositionAt(int lineIndex, const QPointF &point) const
             const QFontMetricsF metrics(layout.font);
             int best = 0;
             qreal bestDistance = 1e9;
-            for (int k = 0; k <= run.text.size(); ++k) {
-                const qreal w = k == 0 ? 0.0 : metrics.horizontalAdvance(run.text.left(k));
-                const qreal distance = std::abs(point.x() - (layout.x + w));
-                if (distance < bestDistance) {
-                    bestDistance = distance;
-                    best = k;
+            const QString &text = layout.text.isEmpty() ? run.text : layout.text;
+            if (!layout.embed) {
+                for (int k = 0; k <= text.size(); ++k) {
+                    const qreal w = k == 0 ? 0.0 : metrics.horizontalAdvance(text.left(k));
+                    const qreal distance = std::abs(point.x() - (layout.x + w));
+                    if (distance < bestDistance) {
+                        bestDistance = distance;
+                        best = k;
+                    }
                 }
             }
             int sourceColumn = run.sourceStart >= 0 ? run.sourceStart + best : 0;
@@ -1510,7 +1708,7 @@ qint64 EditorItem::renderedPositionAt(int lineIndex, const QPointF &point) const
     return lineStart + qBound(0, sourceColumn, rawLine.size());
 }
 
-bool EditorItem::tryOpenMarkdownLink(int lineIndex, const QPointF &point) const
+bool EditorItem::tryOpenMarkdownLink(int lineIndex, const QPointF &point)
 {
     if (!m_markdownPreview || lineIndex < 0 || lineIndex >= m_markdownPreview->lineCount())
         return false;
@@ -1525,6 +1723,13 @@ bool EditorItem::tryOpenMarkdownLink(int lineIndex, const QPointF &point) const
             if (point.x() < layout.x || point.x() > layout.x + layout.width)
                 continue;
             const MarkdownRun &run = runs.at(layout.runIndex);
+            if (run.style & (MdStyleWiki | MdStyleEmbed)) {
+                if (!run.url.isEmpty()) {
+                    emit noteLinkActivated(run.url);
+                    return true;
+                }
+                continue;
+            }
             if (run.url.isEmpty())
                 continue;
             const QUrl url(run.url);
@@ -1577,6 +1782,67 @@ bool EditorItem::tryOpenMarkdownLink(int lineIndex, const QPointF &point) const
         startX += 3.0 * charW;
     const auto layouts = layoutMarkdownRuns(line, startX, false);
     return openRunAt(line.runs, layouts);
+}
+
+bool EditorItem::tryOpenRawNoteLink(int lineIndex, const QPointF &point)
+{
+    if (!m_document || lineIndex < 0 || lineIndex >= m_document->lineCount())
+        return false;
+    const QString raw = m_document->lineText(lineIndex);
+    if (!raw.contains(QStringLiteral("[[")))
+        return false;
+    const qreal charW = qMax<qreal>(1.0, markdownCharWidth());
+    const int clickColumn = qBound(0,
+                                   static_cast<int>(std::lround((point.x() - (textLeft() - m_xOffset)) / charW)),
+                                   raw.size());
+    QString masked = raw;
+    int i = 0;
+    while (i < masked.size()) {
+        if (masked.at(i) != QLatin1Char('`')) {
+            ++i;
+            continue;
+        }
+        int fenceEnd = i;
+        while (fenceEnd < masked.size() && masked.at(fenceEnd) == QLatin1Char('`'))
+            ++fenceEnd;
+        const int fenceLen = fenceEnd - i;
+        int close = -1;
+        int j = fenceEnd;
+        while (j < masked.size()) {
+            if (masked.at(j) == QLatin1Char('`')) {
+                int k = j;
+                while (k < masked.size() && masked.at(k) == QLatin1Char('`'))
+                    ++k;
+                if (k - j == fenceLen) {
+                    close = j;
+                    break;
+                }
+                j = k;
+            } else {
+                ++j;
+            }
+        }
+        if (close < 0) {
+            i = fenceEnd;
+            continue;
+        }
+        for (int k = i; k < close + fenceLen; ++k)
+            masked[k] = QLatin1Char(' ');
+        i = close + fenceLen;
+    }
+    static const QRegularExpression re(QStringLiteral("!?\\[\\[([^\\[\\]\\n]+)\\]\\]"));
+    auto it = re.globalMatch(masked);
+    while (it.hasNext()) {
+        const auto match = it.next();
+        if (clickColumn < match.capturedStart(0) || clickColumn > match.capturedEnd(0))
+            continue;
+        const QString inner = match.captured(1).trimmed();
+        if (inner.isEmpty())
+            continue;
+        emit noteLinkActivated(inner);
+        return true;
+    }
+    return false;
 }
 
 bool EditorItem::tryToggleMarkdownTask(int lineIndex, const QPointF &point)

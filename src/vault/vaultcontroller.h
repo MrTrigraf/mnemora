@@ -91,6 +91,7 @@ signals:
     void pendingDeleteChanged();
     void pathMoved(const QString &oldAbsPath, const QString &newAbsPath);
     void pathRemoved(const QString &absPath);
+    void refreshed();
     void errorOccurred(const QString &key, const QString &detail = QString());
 
 private:

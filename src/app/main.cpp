@@ -1,6 +1,7 @@
 #include "appcontroller.h"
 #include "editoritem.h"
 #include "searchcontroller.h"
+#include "noteindex.h"
 #include "settings.h"
 #include "textdocument.h"
 #include "theme.h"
@@ -115,6 +116,9 @@ int main(int argc, char **argv)
     qmlRegisterUncreatableType<VaultController>(
         "Mnemora", 1, 0, "VaultController",
         QStringLiteral("VaultController is owned by AppController"));
+    qmlRegisterUncreatableType<NoteIndex>(
+        "Mnemora", 1, 0, "NoteIndex",
+        QStringLiteral("NoteIndex is owned by AppController"));
 
     Settings settings;
     Translator translator(QLocale::system().name());

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "noteindex.h"
 #include "searchcontroller.h"
 #include "textdocument.h"
 #include "vaultcontroller.h"
@@ -22,6 +23,7 @@ class AppController : public QObject {
     Q_PROPERTY(QString errorDetail READ errorDetail NOTIFY errorKeyChanged)
     Q_PROPERTY(TextDocument *document READ document NOTIFY documentChanged)
     Q_PROPERTY(VaultController *vault READ vault CONSTANT)
+    Q_PROPERTY(NoteIndex *notes READ notes CONSTANT)
     Q_PROPERTY(bool vaultOpen READ vaultOpen NOTIFY selectionChanged)
     Q_PROPERTY(bool pendingVaultOpen READ pendingVaultOpen NOTIFY pendingVaultOpenChanged)
     Q_PROPERTY(bool editorOpen READ editorOpen NOTIFY editorChanged)
@@ -60,6 +62,7 @@ public:
 
     TextDocument *document() const { return m_document; }
     VaultController *vault() const { return m_vault; }
+    NoteIndex *notes() const { return m_notes; }
     bool vaultOpen() const { return m_selectedKind == QStringLiteral("folder") && m_vault && m_vault->isOpen(); }
     bool pendingVaultOpen() const { return !m_pendingOpenPath.isEmpty(); }
     bool editorOpen() const
@@ -96,11 +99,17 @@ public:
     Q_INVOKABLE void goHome();
 
     Q_INVOKABLE int openVaultFile(const QString &relPath);
+    Q_INVOKABLE int openVaultFileAtLine(const QString &relPath, int line);
+    Q_INVOKABLE int openNoteLink(const QString &target);
     Q_INVOKABLE int openPendingVaultFile();
     Q_INVOKABLE int discardPendingVaultFile();
     Q_INVOKABLE void cancelPendingVaultOpen();
     Q_INVOKABLE void closeVaultFile();
     Q_INVOKABLE void toggleMarkdownPreview();
+    Q_INVOKABLE int setNoteIcon(const QString &relPath, const QString &iconName, bool isDir);
+    Q_INVOKABLE int createFileFromTemplate(const QString &parentRel, const QString &name,
+                                           const QString &templateRel);
+    Q_INVOKABLE void reportError(const QString &key, const QString &detail = QString());
 
     Q_INVOKABLE void confirmEncoding(const QString &encodingId);
     Q_INVOKABLE void cancelEncodingChoice();
@@ -121,6 +130,7 @@ signals:
     void encodingChoiceChanged();
     void pendingVaultOpenChanged();
     void previewModeChanged();
+    void revealLineRequested(int line);
 
 private:
     static QString localPath(const QString &pathOrUrl);
@@ -131,6 +141,8 @@ private:
                              std::optional<TextCodec::Encoding> forcedEncoding,
                              bool vaultMode);
     int openInVault(const QString &absPath);
+    int openVaultFileInternal(const QString &relPath, int line, const QString &heading);
+    void applyPendingReveal();
     void closeDocumentInternal();
     void buildEncodingChoices();
     void refreshDocumentFacts();
@@ -139,6 +151,7 @@ private:
     TextDocument *m_document = nullptr;
     SearchController *m_search = nullptr;
     VaultController *m_vault = nullptr;
+    NoteIndex *m_notes = nullptr;
     QString m_selectedKind;
     QString m_selectedPath;
     QString m_errorKey;
@@ -149,6 +162,8 @@ private:
     qint64 m_fileSizeBytes = 0;
 
     QString m_pendingOpenPath;
+    QString m_pendingHeading;
+    int m_pendingOpenLine = -1;
     QString m_pendingEncodingPath;
     TextCodec::Encoding m_suggestedEncoding = TextCodec::Encoding::Utf8;
     QVariantList m_encodingChoices;

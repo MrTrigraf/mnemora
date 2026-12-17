@@ -2,6 +2,7 @@
 
 #include "language.h"
 #include "markdownpreview.h"
+#include "noteindex.h"
 #include "searchcontroller.h"
 #include "textdocument.h"
 
@@ -30,6 +31,8 @@ class EditorItem : public QQuickPaintedItem {
     Q_PROPERTY(QString languageId READ languageId WRITE setLanguageId NOTIFY languageChanged)
     Q_PROPERTY(QVariantMap syntaxColors READ syntaxColors WRITE setSyntaxColors NOTIFY syntaxColorsChanged)
     Q_PROPERTY(QVariantMap paletteColors READ paletteColors WRITE setPaletteColors NOTIFY colorsChanged)
+    Q_PROPERTY(NoteIndex *notes READ notes WRITE setNotes NOTIFY notesChanged)
+    Q_PROPERTY(bool completionActive READ completionActive NOTIFY completionChanged)
     Q_PROPERTY(SearchController *search READ search WRITE setSearch NOTIFY searchChanged)
     Q_PROPERTY(QString fontFamily READ fontFamily WRITE setFontFamily NOTIFY fontChanged)
     Q_PROPERTY(int fontPixelSize READ fontPixelSize WRITE setFontPixelSize NOTIFY fontChanged)
@@ -73,6 +76,9 @@ public:
     void setSyntaxColors(const QVariantMap &colors);
     QVariantMap paletteColors() const;
     void setPaletteColors(const QVariantMap &colors);
+    NoteIndex *notes() const { return m_notes; }
+    void setNotes(NoteIndex *notes);
+    bool completionActive() const { return m_completionActive; }
 
     SearchController *search() const { return m_search; }
     void setSearch(SearchController *search);
@@ -96,6 +102,10 @@ public:
     Q_INVOKABLE void ensureCursorVisible();
     Q_INVOKABLE void revealRange(qint64 start, qint64 length, bool focusEditor);
     Q_INVOKABLE QString selectedText() const;
+    Q_INVOKABLE void goToLine(int line);
+    Q_INVOKABLE void insertTextAtCursor(const QString &text);
+    Q_INVOKABLE void applyWikiCompletion(const QString &text);
+    Q_INVOKABLE void cancelCompletion();
 
     void paint(QPainter *painter) override;
 
@@ -107,6 +117,14 @@ signals:
     void searchChanged();
     void fontChanged();
     void previewEnabledChanged();
+    void notesChanged();
+    void completionChanged();
+    void noteLinkActivated(const QString &target);
+    void completionRequested(const QString &notePart, const QString &headingPart,
+                             bool headingMode, const QRectF &cursorRect);
+    void completionDismissed();
+    void completionNavigate(int delta);
+    void completionAccept();
     void scrollChanged();
     void layoutChanged();
     void cursorChanged();
@@ -178,6 +196,12 @@ private:
         qreal x = 0.0;
         qreal width = 0.0;
         QFont font;
+        QString text;
+        bool embed = false;
+        QString embedTarget;
+        QString embedExcerpt;
+        qreal embedTargetWidth = 0.0;
+        qreal embedExcerptWidth = 0.0;
     };
     QVector<MarkdownRunLayout> layoutMarkdownRuns(const MarkdownLine &line,
                                                   qreal startX, bool forceBold = false) const;
@@ -191,15 +215,24 @@ private:
                            const MarkdownBlock &block, qreal y) const;
     void drawCheckbox(QPainter *painter, qreal x, qreal y, bool checked) const;
     qint64 renderedPositionAt(int lineIndex, const QPointF &point) const;
-    bool tryOpenMarkdownLink(int lineIndex, const QPointF &point) const;
+    bool tryOpenMarkdownLink(int lineIndex, const QPointF &point);
+    bool tryOpenRawNoteLink(int lineIndex, const QPointF &point);
     bool tryToggleMarkdownTask(int lineIndex, const QPointF &point);
+    void updateCompletion();
 
     QPointer<TextDocument> m_document;
     QPointer<SearchController> m_search;
     Highlighter *m_highlighter = nullptr;
     MarkdownPreview *m_markdownPreview = nullptr;
+    NoteIndex *m_notes = nullptr;
     QHash<QString, QColor> m_paletteColors;
     QVariantMap m_paletteColorsMap;
+    bool m_completionActive = false;
+    bool m_completionSuppressed = false;
+    bool m_suppressCompletionUpdate = false;
+    qint64 m_completionStart = 0;
+    QString m_completionNote;
+    bool m_completionHeadingMode = false;
     QColor m_backgroundColor{QStringLiteral("#16161A")};
     QColor m_foregroundColor{QStringLiteral("#C8C8D0")};
     QColor m_lineNumberColor{QStringLiteral("#8E8E9A")};

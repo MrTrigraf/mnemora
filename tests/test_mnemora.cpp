@@ -7,6 +7,7 @@
 #include "lexer.h"
 #include "literalsearch.h"
 #include "markdownpreview.h"
+#include "noteindex.h"
 #include "piecetable.h"
 #include "searchcontroller.h"
 #include "settings.h"
@@ -185,6 +186,11 @@ private slots:
     void markdownPreviewSafetyAndFrontmatter();
     void markdownPreviewEditorAndModes();
     void markdownPreviewPaintAndAsync();
+    void noteIndexWikiLinksBacklinksTags();
+    void noteIndexSearchQuickSwitchIconsTemplates();
+    void noteIndexLinkRewrites();
+    void appControllerNoteLinksTemplatesAndIcons();
+    void editorItemWikiCompletionAndLinks();
 };
 
 void TestMnemora::defaultThemeLoads()
@@ -2365,6 +2371,331 @@ void TestMnemora::markdownPreviewPaintAndAsync()
     QCOMPARE(preview.lineCount(), document.lineCount());
     document.edit(0, 1, QStringLiteral("X"));
     QTRY_VERIFY_WITH_TIMEOUT(preview.line(0).runs.value(0).text.startsWith(QStringLiteral("X")), 5000);
+}
+
+void TestMnemora::noteIndexWikiLinksBacklinksTags()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/folder")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/other")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/Note.md"), QByteArray("# Note\nHello world\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/folder/Dup.md"), QByteArray("# Folder dup\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/other/Dup.md"), QByteArray("# Other dup\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/Linker.md"), QByteArray(
+        "# Linker\n"
+        "Links: [[Note]] [[Note#Note|Alias]] [[folder/Dup]] [[#Linker]] ![[Note]]\n"
+        "#tag1 #nested/tag `#code` https://example.com/#url\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/other/Same.md"), QByteArray("[[Dup]]\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/folder/Same.md"), QByteArray("[[Dup]]\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/Meta.md"), QByteArray(
+        "---\n"
+        "tags: [alpha, #beta]\n"
+        "---\n"
+        "Body #gamma\n")));
+
+    NoteIndex index;
+    index.setVaultRoot(root);
+    QCOMPARE(index.resolveWikiTarget(QStringLiteral("Note"), QStringLiteral("Linker.md")),
+             QStringLiteral("Note.md"));
+    QCOMPARE(index.resolveWikiTarget(QStringLiteral("folder/Dup"), QStringLiteral("Linker.md")),
+             QStringLiteral("folder/Dup.md"));
+    QCOMPARE(index.resolveWikiTarget(QStringLiteral("Dup"), QStringLiteral("other/Same.md")),
+             QStringLiteral("other/Dup.md"));
+    QCOMPARE(index.resolveWikiTarget(QStringLiteral("Dup"), QStringLiteral("folder/Same.md")),
+             QStringLiteral("folder/Dup.md"));
+    QCOMPARE(index.resolveWikiTarget(QStringLiteral("Dup"), QStringLiteral("Linker.md")),
+             QStringLiteral("other/Dup.md"));
+    QVERIFY(index.resolveWikiTarget(QStringLiteral("Missing"), QStringLiteral("Linker.md")).isEmpty());
+    QCOMPARE(index.headingLine(QStringLiteral("Note.md"), QStringLiteral("note")), 0);
+    QCOMPARE(index.headingLine(QStringLiteral("Note.md"), QStringLiteral("Hello")), -1);
+
+    const QVariantList backlinks = index.backlinksForPath(root + QStringLiteral("/Note.md"));
+    QVERIFY(!backlinks.isEmpty());
+    bool foundNoteLink = false;
+    bool foundEmbed = false;
+    for (const QVariant &value : backlinks) {
+        const QVariantMap map = value.toMap();
+        QCOMPARE(map.value(QStringLiteral("relPath")).toString(), QStringLiteral("Linker.md"));
+        QCOMPARE(map.value(QStringLiteral("line")).toInt(), 2);
+        if (map.value(QStringLiteral("snippet")).toString().contains(QStringLiteral("[[Note]]")))
+            foundNoteLink = true;
+        if (map.value(QStringLiteral("snippet")).toString().contains(QStringLiteral("![[Note]]")))
+            foundEmbed = true;
+    }
+    QVERIFY(foundNoteLink);
+    QVERIFY(foundEmbed);
+
+    const QVariantList tags = index.tags();
+    QStringList tagNames;
+    for (const QVariant &value : tags)
+        tagNames << value.toMap().value(QStringLiteral("tag")).toString().toLower();
+    QVERIFY(tagNames.contains(QStringLiteral("tag1")));
+    QVERIFY(tagNames.contains(QStringLiteral("nested/tag")));
+    QVERIFY(tagNames.contains(QStringLiteral("alpha")));
+    QVERIFY(tagNames.contains(QStringLiteral("beta")));
+    QVERIFY(tagNames.contains(QStringLiteral("gamma")));
+    QVERIFY(!tagNames.contains(QStringLiteral("code")));
+    QVERIFY(!tagNames.contains(QStringLiteral("url")));
+    const QVariantList matches = index.tagMatches(QStringLiteral("tag1"));
+    QVERIFY(!matches.isEmpty());
+    QCOMPARE(matches.first().toMap().value(QStringLiteral("relPath")).toString(), QStringLiteral("Linker.md"));
+    QCOMPARE(matches.first().toMap().value(QStringLiteral("line")).toInt(), 3);
+
+    QCOMPARE(index.embedExcerptForTarget(QStringLiteral("Note"), root + QStringLiteral("/Linker.md")),
+             QStringLiteral("Note"));
+
+    const QVariantList dupSuggestions = index.wikiSuggestions(
+        QStringLiteral("Dup"), QString(), false, root + QStringLiteral("/Linker.md"));
+    QCOMPARE(dupSuggestions.size(), 2);
+    const QString dupLabel = dupSuggestions.first().toMap().value(QStringLiteral("label")).toString();
+    QVERIFY(dupLabel.contains(QStringLiteral("other")) || dupLabel.contains(QStringLiteral("folder")));
+    const QVariantList headingSuggestions = index.wikiSuggestions(
+        QStringLiteral("Note"), QString(), true, root + QStringLiteral("/Linker.md"));
+    QVERIFY(!headingSuggestions.isEmpty());
+    QCOMPARE(headingSuggestions.first().toMap().value(QStringLiteral("insertText")).toString(),
+             QStringLiteral("[[Note#Note]]"));
+}
+
+void TestMnemora::noteIndexSearchQuickSwitchIconsTemplates()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/folder")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/Templates")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/Note.md"), QByteArray("one needle line\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/folder/Cpp.cpp"), QByteArray("int needle = 1;\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/folder/Child.md"), QByteArray("# Child\nchild excerpt\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/image.png"), QByteArray("png")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/.secret.md"), QByteArray("needle\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/Templates/basic.md"), QByteArray(
+        "# {{title}}\n{{date}} {{time}} {{date:YYYY/MM/DD}} {{time:HH-mm:ss}} {{unknown}}\n")));
+
+    NoteIndex index;
+    index.setVaultRoot(root);
+    QVariantList files = index.quickSwitchFiles(QStringLiteral("note"));
+    QCOMPARE(files.size(), 1);
+    QCOMPARE(files.first().toMap().value(QStringLiteral("relPath")).toString(), QStringLiteral("Note.md"));
+    QCOMPARE(files.first().toMap().value(QStringLiteral("iconName")).toString(), QStringLiteral("file"));
+    QVERIFY(index.quickSwitchFiles(QStringLiteral("secret")).isEmpty());
+    index.setShowHidden(true);
+    QVERIFY(!index.quickSwitchFiles(QStringLiteral("secret")).isEmpty());
+    index.setShowHidden(false);
+    QVERIFY(index.quickSwitchFiles(QStringLiteral("image")).isEmpty());
+
+    QSignalSpy resultsSpy(&index, &NoteIndex::searchResultsChanged);
+    index.startSearch(QStringLiteral("needle"), false);
+    QTRY_VERIFY_WITH_TIMEOUT(!index.searchRunning() && !index.searchResults().isEmpty(), 4000);
+    QCOMPARE(index.searchResults().size(), 2);
+    QVariantMap first = index.searchResults().first().toMap();
+    QVERIFY(first.value(QStringLiteral("match")).toString() == QStringLiteral("needle"));
+    QVERIFY(!first.value(QStringLiteral("before")).toString().isEmpty());
+    QVERIFY(resultsSpy.count() > 0);
+    index.startSearch(QStringLiteral("NEEDLE"), true);
+    QTRY_VERIFY_WITH_TIMEOUT(!index.searchRunning(), 4000);
+    QVERIFY(index.searchResults().isEmpty());
+    index.startSearch(QStringLiteral("NEEDLE"), false);
+    QTRY_VERIFY_WITH_TIMEOUT(!index.searchRunning() && index.searchResults().size() == 2, 4000);
+    index.cancelSearch();
+
+    QString error;
+    QVERIFY(index.setIcon(QStringLiteral("Note.md"), QStringLiteral("star"), false, &error));
+    QCOMPARE(index.iconNameForPath(QStringLiteral("Note.md"), false), QStringLiteral("star"));
+    QVERIFY(readBytes(root + QStringLiteral("/Note.md")).startsWith("---\nicon: star\n---\n"));
+    QVERIFY(index.setIcon(QStringLiteral("Note.md"), QString(), false, &error));
+    QCOMPARE(index.iconNameForPath(QStringLiteral("Note.md"), false), QStringLiteral("file"));
+    QVERIFY(index.setIcon(QStringLiteral("folder"), QStringLiteral("book"), true, &error));
+    QCOMPARE(index.iconNameForPath(QStringLiteral("folder"), true), QStringLiteral("book"));
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/.mnemora/icons.json")));
+    QVERIFY(index.setIcon(QStringLiteral("folder"), QString(), true, &error));
+    QCOMPARE(index.iconNameForPath(QStringLiteral("folder"), true), QStringLiteral("folder"));
+    QVERIFY(!index.setIcon(QStringLiteral("Note.md"), QStringLiteral("no-such-icon"), false, &error));
+
+    const QVariantList templates = index.templates();
+    QCOMPARE(templates.size(), 1);
+    QCOMPARE(templates.first().toMap().value(QStringLiteral("relPath")).toString(),
+             QStringLiteral("Templates/basic.md"));
+    const QString rendered = index.renderTemplate(QStringLiteral("Templates/basic.md"),
+                                                 QStringLiteral("My Title"), &error);
+    QVERIFY(error.isEmpty());
+    QVERIFY(rendered.startsWith(QStringLiteral("# My Title\n")));
+    QVERIFY(rendered.contains(QStringLiteral("{{unknown}}")));
+    QVERIFY(!rendered.contains(QStringLiteral("{{title}}")));
+    QVERIFY(!index.renderTemplate(QStringLiteral("../Note.md"), QStringLiteral("x"), &error).size());
+    QVERIFY(!error.isEmpty());
+    QVERIFY(index.embedExcerptForTarget(QStringLiteral("folder/Child"), root + QStringLiteral("/Note.md")).contains(QStringLiteral("Child")));
+}
+
+void TestMnemora::noteIndexLinkRewrites()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/folder")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/Note.md"), QByteArray("# Note\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/folder/PathNote.md"), QByteArray("# Path\n")));
+    const QByteArray oldContent(
+        "[[Note]] [[Note|Alias]] [[Note#Heading]] ![[Note]] [[folder/PathNote]] `[[Note]]`\n"
+        "```\n[[Note]]\n```\n");
+    QVERIFY(writeTextFile(root + QStringLiteral("/Other.md"), oldContent));
+    QVERIFY(writeTextFile(root + QStringLiteral("/Crlf.md"),
+                          QByteArray("[[Note]]\r\nsecond\r\n")));
+
+    NoteIndex index;
+    index.setVaultRoot(root);
+    QString updated;
+    QStringList errors;
+    QVERIFY(QFile::rename(root + QStringLiteral("/Note.md"), root + QStringLiteral("/Renamed.md")));
+    QVERIFY(index.rewriteLinksAfterMove(root + QStringLiteral("/Note.md"),
+                                        root + QStringLiteral("/Renamed.md"),
+                                        QString(), false, QString(), &updated, &errors));
+    QVERIFY(errors.isEmpty());
+    QByteArray rewritten = readBytes(root + QStringLiteral("/Other.md"));
+    QVERIFY(rewritten.contains("[[Renamed]] [[Renamed|Alias]] [[Renamed#Heading]] ![[Renamed]]"));
+    QVERIFY(rewritten.contains("`[[Note]]`"));
+    QVERIFY(rewritten.contains("```\n[[Note]]\n```"));
+    QVERIFY(readBytes(root + QStringLiteral("/Crlf.md")).startsWith("[[Renamed]]\r\nsecond\r\n"));
+
+    QVERIFY(QFile::rename(root + QStringLiteral("/folder/PathNote.md"),
+                          root + QStringLiteral("/PromptNote.md")));
+    QVERIFY(index.rewriteLinksAfterMove(root + QStringLiteral("/folder/PathNote.md"),
+                                        root + QStringLiteral("/PromptNote.md"),
+                                        QString(), false, QString(), &updated, &errors));
+    QVERIFY(errors.isEmpty());
+    QVERIFY(readBytes(root + QStringLiteral("/Other.md")).contains("[[PromptNote]]"));
+
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/folder2")));
+    QVERIFY(QFile::rename(root + QStringLiteral("/PromptNote.md"),
+                          root + QStringLiteral("/folder2/PromptNote.md")));
+    QVERIFY(index.rewriteLinksAfterMove(root + QStringLiteral("/PromptNote.md"),
+                                        root + QStringLiteral("/folder2/PromptNote.md"),
+                                        QString(), false, QString(), &updated, &errors));
+    QVERIFY(errors.isEmpty());
+    // A simple basename link still resolves and is left untouched by the move.
+    QVERIFY(readBytes(root + QStringLiteral("/Other.md")).contains("[[PromptNote]]"));
+
+    // Modified open buffer is updated in memory and the disk file is left alone.
+    QVERIFY(writeTextFile(root + QStringLiteral("/Open.md"), QByteArray("[[Note2]] and unsaved\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/Note2.md"), QByteArray("# N2\n")));
+    QVERIFY(QFile::rename(root + QStringLiteral("/Note2.md"), root + QStringLiteral("/Moved.md")));
+    QVERIFY(index.rewriteLinksAfterMove(root + QStringLiteral("/Note2.md"),
+                                        root + QStringLiteral("/Moved.md"),
+                                        root + QStringLiteral("/Open.md"), true,
+                                        QStringLiteral("[[Note2]] and unsaved\n"), &updated, &errors));
+    QCOMPARE(updated, QStringLiteral("[[Moved]] and unsaved\n"));
+    QCOMPARE(readBytes(root + QStringLiteral("/Open.md")), QByteArray("[[Note2]] and unsaved\n"));
+}
+
+void TestMnemora::appControllerNoteLinksTemplatesAndIcons()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/Templates")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/Linker.md"), QByteArray("[[Missing]]\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/Target.md"), QByteArray("# Intro\nBody\n# Tail\n")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/Templates/t.md"), QByteArray("# {{title}}\n{{date}}\n")));
+
+    Settings settings(dir.filePath(QStringLiteral("config/settings.json")));
+    AppController controller(&settings);
+    controller.selectFolder(root);
+    QCOMPARE(controller.openVaultFile(QStringLiteral("Linker.md")), 0);
+    QSignalSpy revealSpy(&controller, &AppController::revealLineRequested);
+
+    // Existing note with a heading.
+    QCOMPARE(controller.openNoteLink(QStringLiteral("Target#Tail")), 0);
+    QCOMPARE(controller.selectedKind(), QStringLiteral("folder"));
+    QCOMPARE(QFileInfo(controller.document()->filePath()).fileName(), QStringLiteral("Target.md"));
+    QTRY_VERIFY_WITH_TIMEOUT(revealSpy.count() > 0, 1000);
+    QCOMPARE(revealSpy.last().at(0).toInt(), 2);
+
+    // Missing note is created next to the current note and opened.
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/Target.md")));
+    QCOMPARE(controller.openVaultFile(QStringLiteral("Linker.md")), 0);
+    QCOMPARE(controller.openNoteLink(QStringLiteral("Missing")), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/Missing.md")));
+    QCOMPARE(QFileInfo(controller.document()->filePath()).fileName(), QStringLiteral("Missing.md"));
+
+    // Missing heading reports an error.
+    QCOMPARE(controller.openNoteLink(QStringLiteral("Target#NoSuch")), 0);
+    QCOMPARE(controller.errorKey(), QStringLiteral("error.heading_not_found"));
+
+    // Template creation.
+    QCOMPARE(controller.createFileFromTemplate(QString(), QStringLiteral("FromTemplate.md"),
+                                               QStringLiteral("Templates/t.md")), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/FromTemplate.md")));
+    QByteArray created = readBytes(root + QStringLiteral("/FromTemplate.md"));
+    QVERIFY(created.startsWith("# FromTemplate\n"));
+    QVERIFY(!created.contains("{{"));
+
+    // Icons.
+    QCOMPARE(controller.setNoteIcon(QStringLiteral("Target.md"), QStringLiteral("star"), false), 0);
+    QCOMPARE(controller.vault()->absolutePath(QStringLiteral("Target.md")),
+             controller.vault()->absolutePath(QStringLiteral("Target.md")));
+    QCOMPARE(controller.notes()->iconNameForPath(QStringLiteral("Target.md"), false), QStringLiteral("star"));
+    QCOMPARE(controller.setNoteIcon(QStringLiteral("Target.md"), QStringLiteral("bad-icon"), false), 2);
+    QCOMPARE(controller.errorKey(), QStringLiteral("error.icon_failed"));
+
+    // Renaming a note updates links in another file on disk.
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/Missing.md")));
+    QVERIFY(writeTextFile(root + QStringLiteral("/Referrer.md"), QByteArray("See [[Missing]].\n")));
+    controller.vault()->refresh();
+    QCOMPARE(controller.vault()->renameItem(QStringLiteral("Missing.md"), QStringLiteral("Renamed.md")), 0);
+    QVERIFY(readBytes(root + QStringLiteral("/Referrer.md")).contains("[[Renamed]]"));
+
+    // Modified open referring note is rewritten in memory and saved later.
+    QVERIFY(writeTextFile(root + QStringLiteral("/OtherRef.md"), QByteArray("See [[Target]]\n")));
+    controller.vault()->refresh();
+    QCOMPARE(controller.openVaultFile(QStringLiteral("OtherRef.md")), 0);
+    controller.document()->edit(controller.document()->length(), 0, QStringLiteral("unsaved\n"));
+    QVERIFY(controller.editorModified());
+    QCOMPARE(controller.vault()->renameItem(QStringLiteral("Target.md"),
+                                            QStringLiteral("TargetRenamed.md")), 0);
+    QVERIFY(controller.document()->text().contains(QStringLiteral("[[TargetRenamed]]")));
+    QVERIFY(controller.document()->text().contains(QStringLiteral("unsaved")));
+    QVERIFY(!readBytes(root + QStringLiteral("/OtherRef.md")).contains("TargetRenamed"));
+    QCOMPARE(controller.saveDocument(), 0);
+    QVERIFY(readBytes(root + QStringLiteral("/OtherRef.md")).contains("[[TargetRenamed]]"));
+}
+
+void TestMnemora::editorItemWikiCompletionAndLinks()
+{
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(QStringLiteral("[[No")));
+    EditorItem editor;
+    editor.setDocument(&document);
+    editor.setSize(QSizeF(600, 300));
+    editor.setFontPixelSize(12);
+    editor.setLanguageId(QStringLiteral("markdown"));
+    editor.setPreviewEnabled(true);
+
+    QSignalSpy completionSpy(&editor, &EditorItem::completionRequested);
+    QKeyEvent toEnd(QEvent::KeyPress, Qt::Key_End, Qt::ControlModifier);
+    QCoreApplication::sendEvent(&editor, &toEnd);
+    QVERIFY(completionSpy.count() > 0);
+    const QList<QVariant> lastArgs = completionSpy.last();
+    QCOMPARE(lastArgs.at(0).toString(), QStringLiteral("No"));
+    QCOMPARE(lastArgs.at(2).toBool(), false);
+    editor.applyWikiCompletion(QStringLiteral("[[Note]]"));
+    QCOMPARE(document.text(), QStringLiteral("[[Note]]"));
+
+    QVERIFY(document.loadSynthetic(QStringLiteral("[[Other]]")));
+    editor.setPreviewEnabled(false);
+    QSignalSpy noteLinkSpy(&editor, &EditorItem::noteLinkActivated);
+    const QPointF textPoint(72.0, 26.0);
+    QMouseEvent press(QEvent::MouseButtonPress, textPoint, textPoint, textPoint,
+                      Qt::LeftButton, Qt::LeftButton, Qt::ControlModifier);
+    QCoreApplication::sendEvent(&editor, &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, textPoint, textPoint, textPoint,
+                        Qt::LeftButton, Qt::NoButton, Qt::ControlModifier);
+    QCoreApplication::sendEvent(&editor, &release);
+    QVERIFY(noteLinkSpy.count() > 0);
+    QCOMPARE(noteLinkSpy.last().at(0).toString(), QStringLiteral("Other"));
+
+    QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &escape);
 }
 
 QTEST_MAIN(TestMnemora)

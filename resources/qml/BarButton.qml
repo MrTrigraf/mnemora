@@ -43,10 +43,6 @@ Item {
         anchors.fill: parent
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        onClicked: {
-            if (button.checkable)
-                button.checked = !button.checked
-            button.clicked()
-        }
+        onClicked: button.clicked()
     }
 }

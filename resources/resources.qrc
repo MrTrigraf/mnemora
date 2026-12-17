@@ -9,6 +9,10 @@
         <file>qml/SearchBar.qml</file>
         <file>qml/TextInputDialog.qml</file>
         <file>qml/FolderPicker.qml</file>
+        <file>qml/QuickSwitcher.qml</file>
+        <file>qml/VaultSearch.qml</file>
+        <file>qml/TemplatePicker.qml</file>
+        <file>qml/IconPicker.qml</file>
         <file>qml/DialogPanel.qml</file>
         <file>qml/DialogBackground.qml</file>
         <file>qml/DialogButton.qml</file>

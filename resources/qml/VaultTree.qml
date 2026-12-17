@@ -19,23 +19,75 @@ FocusScope {
     property bool typingJump: false
     property string typed: ""
     property string currentPath: ""
+    property int mode: 0
+    property int notesRevision: controller.notes.revision
+    property var backlinksEntries: []
+    property var tagsEntries: []
+    property var tagMatchesEntries: []
+    property string selectedTag: ""
 
     readonly property var vault: controller.vault
     readonly property int rowInset: 6
-    readonly property bool treeFocused: list.activeFocus
+    readonly property bool treeFocused: mode === 0 && list.activeFocus
     readonly property string openRelPath: controller.document && controller.document.filePath.length > 0
                                       ? vault.relativePath(controller.document.filePath) : ""
 
     signal backRequested()
     signal nameDialogRequested(string mode, string targetRel, string initialText)
     signal moveDialogRequested(string targetRel)
+    signal templateDialogRequested(string parentRel)
+    signal iconDialogRequested(string relPath, bool isDir)
     signal hideRequested()
     signal done()
 
     function takeFocus() {
-        if (list.currentIndex < 0 && list.count > 0)
-            list.currentIndex = 0
-        list.forceActiveFocus()
+        if (mode === 0) {
+            if (list.currentIndex < 0 && list.count > 0)
+                list.currentIndex = 0
+            list.forceActiveFocus()
+        } else if (mode === 1) {
+            backlinksList.forceActiveFocus()
+        } else {
+            tagsList.forceActiveFocus()
+        }
+    }
+
+    function setMode(newMode) {
+        root.mode = newMode
+        if (newMode === 1)
+            root.refreshBacklinks()
+        else if (newMode === 2)
+            root.refreshTags()
+    }
+
+    function refreshBacklinks() {
+        backlinksEntries = controller.notes.backlinksForPath(controller.document ? controller.document.filePath : "")
+    }
+
+    function refreshTags() {
+        tagsEntries = controller.notes.tags()
+        if (selectedTag.length > 0) {
+            tagMatchesEntries = controller.notes.tagMatches(selectedTag)
+            let found = false
+            for (let i = 0; i < tagsEntries.length; ++i) {
+                if (tagsEntries[i].canonical === selectedTag.toLowerCase())
+                    found = true
+            }
+            if (!found)
+                selectedTag = ""
+        }
+    }
+
+    function chooseTag(tag) {
+        selectedTag = tag
+        tagMatchesEntries = controller.notes.tagMatches(tag)
+        takeFocus()
+    }
+
+    function clearTag() {
+        selectedTag = ""
+        tagMatchesEntries = []
+        takeFocus()
     }
 
     function renameSelected() {
@@ -146,6 +198,10 @@ FocusScope {
         var saved = settings.sidebarWidth
         if (saved >= 140 && saved <= 800)
             preferredWidth = saved
+        if (root.mode === 1)
+            refreshBacklinks()
+        else if (root.mode === 2)
+            refreshTags()
     }
 
     onVisibleChanged: if (!visible) root.cancelDrag()
@@ -238,6 +294,25 @@ FocusScope {
         }
     }
 
+    Connections {
+        target: controller.notes
+        function onChanged() {
+            root.notesRevision = controller.notes.revision
+            if (root.mode === 1)
+                root.refreshBacklinks()
+            else if (root.mode === 2)
+                root.refreshTags()
+        }
+    }
+
+    Connections {
+        target: controller
+        function onDocumentChanged() {
+            if (root.mode === 1)
+                root.refreshBacklinks()
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -249,6 +324,7 @@ FocusScope {
             clip: true
 
             MouseArea {
+                visible: root.mode === 0
                 anchors.fill: parent
                 acceptedButtons: Qt.RightButton
                 onPressed: function(mouse) {
@@ -263,6 +339,7 @@ FocusScope {
             ListView {
                 id: list
                 objectName: "vaultFileList"
+                visible: root.mode === 0
                 anchors.fill: parent
                 topMargin: 13
                 bottomMargin: 8
@@ -393,7 +470,10 @@ FocusScope {
                             width: 15
                             height: 15
                             anchors.verticalCenter: parent.verticalCenter
-                            name: rowDelegate.isDir ? "folder" : "file"
+                            name: {
+                                root.notesRevision
+                                return controller.notes.iconNameForPath(rowDelegate.relPath, rowDelegate.isDir)
+                            }
                             color: rowDelegate.open ? theme.accent : theme.secondaryForeground
                             opacity: rowDelegate.open ? 1 : rowDelegate.name.startsWith(".") ? 0.5 : 0.8
                         }
@@ -482,7 +562,7 @@ FocusScope {
             }
 
             Text {
-                visible: list.count === 0
+                visible: root.mode === 0 && list.count === 0
                 anchors.centerIn: parent
                 text: translator.t("vault.empty")
                 color: theme.secondaryForeground
@@ -490,8 +570,273 @@ FocusScope {
                 font.pixelSize: theme.textSize
             }
 
+            Item {
+                id: backlinksPanel
+                visible: root.mode === 1
+                anchors.fill: parent
+
+                Text {
+                    id: backlinksTitle
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.leftMargin: 20
+                    anchors.topMargin: 12
+                    text: translator.t("sidebar.backlinks")
+                    color: theme.secondaryForeground
+                    font.pixelSize: theme.textSize
+                    elide: Text.ElideRight
+                }
+
+                ListView {
+                    id: backlinksList
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: backlinksTitle.bottom
+                    anchors.bottom: parent.bottom
+                    anchors.topMargin: 8
+                    anchors.bottomMargin: 8
+                    clip: true
+                    model: root.backlinksEntries
+                    boundsBehavior: Flickable.StopAtBounds
+                    focus: true
+
+                    ScrollBar.vertical: ThinScrollBar {
+                        ratio: backlinksList.visibleArea.heightRatio
+                    }
+
+                    Keys.onEscapePressed: root.mode = 0
+
+                    delegate: Rectangle {
+                        width: backlinksList.width - (root.rowInset * 2)
+                        x: root.rowInset
+                        height: Math.round(theme.textSize * 3.4)
+                        radius: Math.min(3, theme.radius)
+                        color: entryMouse.containsMouse ? theme.tint(theme.foreground, 0.04) : "transparent"
+
+                        MouseArea {
+                            id: entryMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            onClicked: controller.openVaultFileAtLine(modelData.relPath, modelData.line - 1)
+                        }
+
+                        Column {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.leftMargin: 6
+                            anchors.rightMargin: 6
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 1
+
+                            Text {
+                                width: parent.width
+                                text: modelData.name + " : " + modelData.line
+                                color: theme.foreground
+                                font.pixelSize: theme.textSize
+                                elide: Text.ElideRight
+                            }
+
+                            Text {
+                                width: parent.width
+                                text: modelData.path + "  " + modelData.snippet
+                                color: theme.secondaryForeground
+                                opacity: 0.7
+                                font.pixelSize: theme.textSize
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    visible: root.backlinksEntries.length === 0
+                    anchors.centerIn: parent
+                    width: Math.min(parent.width - 32, 240)
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    text: controller.document && controller.document.filePath.length > 0
+                          ? translator.t("sidebar.backlinks_empty")
+                          : translator.t("sidebar.open_note")
+                    color: theme.secondaryForeground
+                    opacity: 0.7
+                    font.pixelSize: theme.textSize
+                }
+            }
+
+            Item {
+                id: tagsPanel
+                visible: root.mode === 2
+                anchors.fill: parent
+
+                Rectangle {
+                    id: tagsHeader
+                    visible: root.selectedTag.length > 0
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.topMargin: 6
+                    height: Math.round(theme.textSize * 2)
+
+                    MouseArea {
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: root.clearTag()
+                    }
+
+                    Row {
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.left: parent.left
+                        anchors.leftMargin: 20
+                        spacing: 6
+
+                        LineIcon {
+                            width: 13
+                            height: 13
+                            name: "chevron"
+                            color: theme.secondaryForeground
+                            rotation: 180
+                        }
+
+                        Text {
+                            text: root.selectedTag
+                            color: theme.foreground
+                            font.pixelSize: theme.textSize
+                        }
+                    }
+                }
+
+                Text {
+                    id: tagsTitle
+                    visible: root.selectedTag.length === 0
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.leftMargin: 20
+                    anchors.topMargin: 12
+                    text: translator.t("sidebar.tags")
+                    color: theme.secondaryForeground
+                    font.pixelSize: theme.textSize
+                }
+
+                ListView {
+                    id: tagsList
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: root.selectedTag.length > 0 ? tagsHeader.bottom : tagsTitle.bottom
+                    anchors.bottom: parent.bottom
+                    anchors.topMargin: 8
+                    anchors.bottomMargin: 8
+                    clip: true
+                    model: root.selectedTag.length > 0 ? root.tagMatchesEntries : root.tagsEntries
+                    boundsBehavior: Flickable.StopAtBounds
+                    focus: true
+
+                    ScrollBar.vertical: ThinScrollBar {
+                        ratio: tagsList.visibleArea.heightRatio
+                    }
+
+                    Keys.onEscapePressed: {
+                        if (root.selectedTag.length > 0)
+                            root.clearTag()
+                        else
+                            root.mode = 0
+                    }
+
+                    delegate: Rectangle {
+                        width: tagsList.width - (root.rowInset * 2)
+                        x: root.rowInset
+                        height: root.selectedTag.length > 0
+                                ? Math.round(theme.textSize * 3.4)
+                                : Math.round(theme.textSize * 2)
+                        radius: Math.min(3, theme.radius)
+                        color: tagMouse.containsMouse ? theme.tint(theme.foreground, 0.04) : "transparent"
+
+                        MouseArea {
+                            id: tagMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            onClicked: {
+                                if (root.selectedTag.length > 0)
+                                    controller.openVaultFileAtLine(modelData.relPath, modelData.line - 1)
+                                else
+                                    root.chooseTag(modelData.tag)
+                            }
+                        }
+
+                        Row {
+                            visible: root.selectedTag.length === 0
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.leftMargin: 6
+                            anchors.rightMargin: 6
+
+                            Text {
+                                width: parent.width - countLabel.width
+                                text: "#" + modelData.tag
+                                color: theme.foreground
+                                font.pixelSize: theme.textSize
+                                elide: Text.ElideRight
+                            }
+
+                            Text {
+                                id: countLabel
+                                text: String(modelData.count)
+                                color: theme.secondaryForeground
+                                opacity: 0.55
+                                font.pixelSize: theme.textSize
+                            }
+                        }
+
+                        Column {
+                            visible: root.selectedTag.length > 0
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.leftMargin: 6
+                            anchors.rightMargin: 6
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 1
+
+                            Text {
+                                width: parent.width
+                                text: modelData.name + " : " + modelData.line
+                                color: theme.foreground
+                                font.pixelSize: theme.textSize
+                                elide: Text.ElideRight
+                            }
+
+                            Text {
+                                width: parent.width
+                                text: modelData.path + "  " + modelData.snippet
+                                color: theme.secondaryForeground
+                                opacity: 0.7
+                                font.pixelSize: theme.textSize
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    visible: root.selectedTag.length === 0
+                             ? root.tagsEntries.length === 0 : root.tagMatchesEntries.length === 0
+                    anchors.centerIn: parent
+                    width: Math.min(parent.width - 32, 240)
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    text: root.selectedTag.length === 0
+                          ? translator.t("sidebar.tags_empty")
+                          : translator.t("sidebar.tag_matches_empty")
+                    color: theme.secondaryForeground
+                    opacity: 0.7
+                    font.pixelSize: theme.textSize
+                }
+            }
+
             DropArea {
                 id: externalDrop
+                visible: root.mode === 0
                 anchors.fill: parent
 
                 onDropped: function(drop) {
@@ -506,7 +851,7 @@ FocusScope {
             }
 
             MouseArea {
-                visible: root.dragging
+                visible: root.dragging && root.mode === 0
                 anchors.fill: parent
                 z: 40
                 acceptedButtons: Qt.LeftButton
@@ -528,6 +873,37 @@ FocusScope {
         Item {
             Layout.fillWidth: true
             implicitHeight: 32
+
+            Row {
+                anchors.left: parent.left
+                anchors.leftMargin: 14
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 10
+
+                FooterIconButton {
+                    iconName: "file"
+                    iconColor: root.mode === 0 ? theme.accent : theme.secondaryForeground
+                    opacity: root.mode === 0 ? 0.9 : 0.55
+                    tooltip: translator.t("sidebar.files")
+                    onClicked: root.setMode(0)
+                }
+
+                FooterIconButton {
+                    iconName: "link"
+                    iconColor: root.mode === 1 ? theme.accent : theme.secondaryForeground
+                    opacity: root.mode === 1 ? 0.9 : 0.55
+                    tooltip: translator.t("sidebar.backlinks_tooltip")
+                    onClicked: root.setMode(1)
+                }
+
+                FooterIconButton {
+                    iconName: "tag"
+                    iconColor: root.mode === 2 ? theme.accent : theme.secondaryForeground
+                    opacity: root.mode === 2 ? 0.9 : 0.55
+                    tooltip: translator.t("sidebar.tags_tooltip")
+                    onClicked: root.setMode(2)
+                }
+            }
 
             FooterIconButton {
                 anchors.right: parent.right
@@ -686,6 +1062,20 @@ FocusScope {
                                                    : vault.parentRel(contextMenu.targetRel))
                 root.nameDialogRequested("createFolder", dir, "")
             }
+        }
+        RowMenuItem {
+            text: translator.t("vault.new_from_template")
+            onTriggered: {
+                var dir = contextMenu.isRoot ? ""
+                        : (contextMenu.targetIsDir ? contextMenu.targetRel
+                                                   : vault.parentRel(contextMenu.targetRel))
+                root.templateDialogRequested(dir)
+            }
+        }
+        RowMenuItem {
+            text: translator.t("vault.choose_icon")
+            visible: !contextMenu.isRoot
+            onTriggered: root.iconDialogRequested(contextMenu.targetRel, contextMenu.targetIsDir)
         }
         RowMenuItem {
             text: translator.t("vault.rename")

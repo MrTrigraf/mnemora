@@ -1,20 +1,32 @@
 #include "appcontroller.h"
 #include "language.h"
 #include "settings.h"
+#include "vaultutils.h"
 
 #include <QDir>
 #include <QFileInfo>
+#include <QSaveFile>
 #include <QUrl>
 #include <QVariantMap>
 
 AppController::AppController(Settings *settings, QObject *parent)
     : QObject(parent), m_settings(settings), m_document(new TextDocument(this)),
-      m_search(new SearchController(m_document, this)), m_vault(new VaultController(this))
+      m_search(new SearchController(m_document, this)), m_vault(new VaultController(this)),
+      m_notes(new NoteIndex(this))
 {
     if (m_settings) {
         connect(m_settings, &Settings::recentFoldersChanged,
                 this, &AppController::recentFoldersChanged);
     }
+
+    connect(m_vault, &VaultController::showHiddenChanged, this, [this] {
+        if (m_notes)
+            m_notes->setShowHidden(m_vault->showHidden());
+    });
+    connect(m_vault, &VaultController::refreshed, this, [this] {
+        if (m_notes)
+            m_notes->notifyVaultChanged();
+    });
 
     connect(m_document, &TextDocument::modifiedChanged,
             this, &AppController::editorStateChanged);
@@ -37,30 +49,58 @@ AppController::AppController(Settings *settings, QObject *parent)
             [this](const QString &key, const QString &detail) { setError(key, detail); });
     connect(m_vault, &VaultController::pathMoved, this,
             [this](const QString &oldAbsPath, const QString &newAbsPath) {
-                if (!m_document || m_document->filePath().isEmpty())
-                    return;
-                const QString current = QDir::cleanPath(
-                    QFileInfo(m_document->filePath()).absoluteFilePath());
-                const QString oldPath = QDir::cleanPath(
-                    QFileInfo(oldAbsPath).absoluteFilePath());
-                const QString newPath = QDir::cleanPath(
-                    QFileInfo(newAbsPath).absoluteFilePath());
-                QString target;
-                if (current == oldPath) {
-                    target = newPath;
-                } else if (current.startsWith(oldPath + QLatin1Char('/'))) {
-                    target = newPath + current.mid(oldPath.size());
-                } else {
-                    return;
+                if (m_document && !m_document->filePath().isEmpty()) {
+                    const QString current = QDir::cleanPath(
+                        QFileInfo(m_document->filePath()).absoluteFilePath());
+                    const QString oldPath = QDir::cleanPath(
+                        QFileInfo(oldAbsPath).absoluteFilePath());
+                    const QString newPath = QDir::cleanPath(
+                        QFileInfo(newAbsPath).absoluteFilePath());
+                    QString target;
+                    if (current == oldPath) {
+                        target = newPath;
+                    } else if (current.startsWith(oldPath + QLatin1Char('/'))) {
+                        target = newPath + current.mid(oldPath.size());
+                    }
+                    if (!target.isEmpty()) {
+                        m_document->retargetFile(target);
+                        if (m_selectedKind == QStringLiteral("file"))
+                            setSelection(QStringLiteral("file"), target);
+                        refreshDocumentFacts();
+                        emit editorStateChanged();
+                    }
                 }
-                m_document->retargetFile(target);
-                if (m_selectedKind == QStringLiteral("file"))
-                    setSelection(QStringLiteral("file"), target);
-                refreshDocumentFacts();
-                emit editorStateChanged();
+                if (m_notes && vaultOpen()) {
+                    const bool openExists = m_document && !m_document->filePath().isEmpty();
+                    const QString openAbs = openExists
+                                                ? QDir::cleanPath(QFileInfo(m_document->filePath()).absoluteFilePath())
+                                                : QString();
+                    const bool openModified = openExists && m_document->isModified();
+                    const QString openText = openExists ? m_document->text() : QString();
+                    QString updatedOpen;
+                    QStringList errors;
+                    m_notes->rewriteLinksAfterMove(oldAbsPath, newAbsPath, openAbs,
+                                                   openModified, openText, &updatedOpen, &errors);
+                    if (openExists && openModified && !updatedOpen.isEmpty() && updatedOpen != openText) {
+                        m_document->beginEditGroup();
+                        m_document->edit(0, m_document->length(), updatedOpen);
+                        m_document->endEditGroup();
+                        emit editorStateChanged();
+                    } else if (openExists && !openModified
+                               && openAbs.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+                        if (m_document->reloadFromDisk()) {
+                            refreshDocumentFacts();
+                            emit editorStateChanged();
+                        }
+                    }
+                    if (!errors.isEmpty())
+                        setError(QStringLiteral("error.links_update_failed"), errors.join(QStringLiteral("; ")));
+                }
             });
     connect(m_vault, &VaultController::pathRemoved, this,
             [this](const QString &absPath) {
+                if (m_notes)
+                    m_notes->notifyVaultChanged();
                 if (!m_document || m_document->filePath().isEmpty())
                     return;
                 const QString current = QDir::cleanPath(
@@ -149,6 +189,11 @@ void AppController::clearError()
     clearErrorInternal();
 }
 
+void AppController::reportError(const QString &key, const QString &detail)
+{
+    setError(key, detail);
+}
+
 void AppController::setSelection(const QString &kind, const QString &path)
 {
     const bool wasEditor = editorOpen();
@@ -188,9 +233,12 @@ int AppController::openFileWithEncoding(const QString &path,
         if (vaultMode) {
             if (m_selectedKind != QStringLiteral("folder"))
                 setSelection(QStringLiteral("folder"), m_vault->rootPath());
+            applyPendingReveal();
         } else {
             if (m_vault && m_vault->isOpen())
                 m_vault->close();
+            if (m_notes)
+                m_notes->setVaultRoot(QString());
             setSelection(QStringLiteral("file"), m_document->filePath());
         }
         emit editorStateChanged();
@@ -240,7 +288,7 @@ int AppController::openInVault(const QString &absPath)
     return openFileWithEncoding(absPath, std::nullopt, true);
 }
 
-int AppController::openVaultFile(const QString &relPath)
+int AppController::openVaultFileInternal(const QString &relPath, int line, const QString &heading)
 {
     if (!vaultOpen() || !m_vault)
         return 2;
@@ -256,14 +304,114 @@ int AppController::openVaultFile(const QString &relPath)
     }
     const QString cleanAbs = QDir::cleanPath(info.absoluteFilePath());
     if (editorOpen() && !m_document->filePath().isEmpty()
-        && QDir::cleanPath(QFileInfo(m_document->filePath()).absoluteFilePath()) == cleanAbs)
+        && QDir::cleanPath(QFileInfo(m_document->filePath()).absoluteFilePath()) == cleanAbs) {
+        if (line >= 0 || !heading.isEmpty()) {
+            m_pendingOpenLine = line;
+            m_pendingHeading = heading;
+            applyPendingReveal();
+        }
         return 0;
+    }
+    m_pendingOpenLine = line;
+    m_pendingHeading = heading;
     if (editorOpen() && m_document->isModified()) {
         m_pendingOpenPath = cleanAbs;
         emit pendingVaultOpenChanged();
         return 1;
     }
     return openInVault(cleanAbs);
+}
+
+int AppController::openVaultFile(const QString &relPath)
+{
+    return openVaultFileInternal(relPath, -1, QString());
+}
+
+int AppController::openVaultFileAtLine(const QString &relPath, int line)
+{
+    return openVaultFileInternal(relPath, qMax(0, line), QString());
+}
+
+int AppController::openNoteLink(const QString &target)
+{
+    if (!vaultOpen() || !m_vault || !m_notes)
+        return 2;
+    QString raw = target.trimmed();
+    const int pipe = raw.indexOf(QLatin1Char('|'));
+    if (pipe >= 0)
+        raw = raw.left(pipe);
+    QString noteTarget = raw;
+    QString heading;
+    const int hash = raw.indexOf(QLatin1Char('#'));
+    if (hash >= 0) {
+        noteTarget = raw.left(hash).trimmed();
+        heading = raw.mid(hash + 1).trimmed();
+    } else {
+        noteTarget = raw.trimmed();
+    }
+    const QString currentRel = (!m_document->filePath().isEmpty())
+                                   ? m_vault->relativePath(m_document->filePath())
+                                   : QString();
+    QString rel;
+    if (noteTarget.isEmpty()) {
+        if (currentRel.isEmpty()) {
+            setError(QStringLiteral("error.note_not_found"));
+            return 2;
+        }
+        rel = currentRel;
+    } else {
+        rel = m_notes->resolveWikiTarget(noteTarget, currentRel);
+        if (rel.isEmpty()) {
+            const QString last = noteTarget.mid(noteTarget.lastIndexOf(QLatin1Char('/')) + 1);
+            const int dot = last.lastIndexOf(QLatin1Char('.'));
+            if (dot > 0 && !last.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive))
+                return 2;
+            QString stem = last;
+            if (stem.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive))
+                stem.chop(3);
+            const QString fileName = stem + QStringLiteral(".md");
+            if (stem.isEmpty() || !VaultUtils::isValidName(fileName)) {
+                setError(QStringLiteral("error.vault.invalid_name"));
+                return 2;
+            }
+            const int slash = currentRel.lastIndexOf(QLatin1Char('/'));
+            const QString parent = slash < 0 ? QString() : currentRel.left(slash);
+            const int created = m_vault->createFile(parent, fileName);
+            if (created != 0)
+                return 2;
+            rel = m_vault->selectedRelPath();
+            if (rel.isEmpty()) {
+                setError(QStringLiteral("error.vault.create_failed"));
+                return 2;
+            }
+        }
+    }
+    return openVaultFileInternal(rel, -1, heading);
+}
+
+void AppController::applyPendingReveal()
+{
+    if (m_pendingHeading.isEmpty() && m_pendingOpenLine < 0)
+        return;
+    if (!m_pendingHeading.isEmpty()) {
+        const QString heading = m_pendingHeading;
+        m_pendingHeading.clear();
+        m_pendingOpenLine = -1;
+        const QString rel = (vaultOpen() && !m_document->filePath().isEmpty())
+                                ? m_vault->relativePath(m_document->filePath())
+                                : QString();
+        const int line = (!rel.isEmpty() && m_notes) ? m_notes->headingLine(rel, heading) : -1;
+        if (line >= 0)
+            emit revealLineRequested(line);
+        else
+            setError(QStringLiteral("error.heading_not_found"), heading);
+        return;
+    }
+    if (m_pendingOpenLine >= 0) {
+        const int line = m_pendingOpenLine;
+        m_pendingOpenLine = -1;
+        emit revealLineRequested(line);
+    }
 }
 
 int AppController::openPendingVaultFile()
@@ -273,7 +421,12 @@ int AppController::openPendingVaultFile()
     const QString path = m_pendingOpenPath;
     m_pendingOpenPath.clear();
     emit pendingVaultOpenChanged();
-    return openInVault(path);
+    const int result = openInVault(path);
+    if (result != 0) {
+        m_pendingHeading.clear();
+        m_pendingOpenLine = -1;
+    }
+    return result;
 }
 
 int AppController::discardPendingVaultFile()
@@ -283,22 +436,33 @@ int AppController::discardPendingVaultFile()
     const QString path = m_pendingOpenPath;
     m_pendingOpenPath.clear();
     emit pendingVaultOpenChanged();
-    return openInVault(path);
+    const int result = openInVault(path);
+    if (result != 0) {
+        m_pendingHeading.clear();
+        m_pendingOpenLine = -1;
+    }
+    return result;
 }
 
 void AppController::cancelPendingVaultOpen()
 {
-    if (m_pendingOpenPath.isEmpty())
-        return;
+    const bool hadPending = !m_pendingOpenPath.isEmpty();
     m_pendingOpenPath.clear();
-    emit pendingVaultOpenChanged();
+    m_pendingHeading.clear();
+    m_pendingOpenLine = -1;
+    if (hadPending)
+        emit pendingVaultOpenChanged();
 }
 
 void AppController::closeVaultFile()
 {
     if (!vaultOpen())
         return;
+    m_pendingHeading.clear();
+    m_pendingOpenLine = -1;
     closeDocumentInternal();
+    if (m_notes)
+        m_notes->notifyVaultChanged();
 }
 
 void AppController::toggleMarkdownPreview()
@@ -307,6 +471,86 @@ void AppController::toggleMarkdownPreview()
         return;
     m_markdownPreview = !m_markdownPreview;
     emit previewModeChanged();
+}
+
+int AppController::setNoteIcon(const QString &relPath, const QString &iconName, bool isDir)
+{
+    if (!vaultOpen() || !m_vault || !m_notes)
+        return 2;
+    const QString abs = m_vault->absolutePath(relPath);
+    if (abs.isEmpty()) {
+        setError(QStringLiteral("error.vault.invalid_target"));
+        return 2;
+    }
+    const bool openSame = editorOpen() && !m_document->filePath().isEmpty()
+                          && QDir::cleanPath(QFileInfo(m_document->filePath()).absoluteFilePath())
+                                 == QDir::cleanPath(QFileInfo(abs).absoluteFilePath());
+    if (openSame && m_document->isModified()) {
+        setError(QStringLiteral("error.icon_unsaved"));
+        return 2;
+    }
+    QString error;
+    if (!m_notes->setIcon(relPath, iconName, isDir, &error)) {
+        setError(QStringLiteral("error.icon_failed"), error);
+        return 2;
+    }
+    if (openSame) {
+        if (m_document->reloadFromDisk()) {
+            refreshDocumentFacts();
+            emit editorStateChanged();
+        }
+    }
+    clearErrorInternal();
+    return 0;
+}
+
+int AppController::createFileFromTemplate(const QString &parentRelPath, const QString &name,
+                                          const QString &templateRel)
+{
+    if (!vaultOpen() || !m_vault || !m_notes)
+        return 2;
+    const QString trimmed = name.trimmed();
+    if (!VaultUtils::isValidName(trimmed)) {
+        setError(QStringLiteral("error.vault.invalid_name"));
+        return 2;
+    }
+    QString title = trimmed;
+    if (title.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive))
+        title.chop(3);
+    QString templateError;
+    const QString content = m_notes->renderTemplate(templateRel, title, &templateError);
+    if (!templateError.isEmpty()) {
+        setError(QStringLiteral("error.template_failed"), templateError);
+        return 2;
+    }
+    const int created = m_vault->createFile(parentRelPath, trimmed);
+    if (created != 0)
+        return created;
+    const QString newRel = m_vault->selectedRelPath();
+    const QString abs = m_vault->absolutePath(newRel);
+    if (abs.isEmpty()) {
+        setError(QStringLiteral("error.vault.create_failed"));
+        return 2;
+    }
+    QSaveFile file(abs);
+    if (!file.open(QIODevice::WriteOnly)) {
+        setError(QStringLiteral("error.vault.create_failed"), file.errorString());
+        QFile::remove(abs);
+        m_vault->refresh();
+        return 2;
+    }
+    file.write(content.toUtf8());
+    if (!file.commit()) {
+        setError(QStringLiteral("error.vault.create_failed"), file.errorString());
+        QFile::remove(abs);
+        m_vault->refresh();
+        return 2;
+    }
+    m_vault->refresh();
+    m_vault->selectItem(newRel);
+    m_notes->notifyVaultChanged();
+    clearErrorInternal();
+    return 0;
 }
 
 void AppController::buildEncodingChoices()
@@ -347,6 +591,8 @@ void AppController::cancelEncodingChoice()
         return;
     m_pendingEncodingPath.clear();
     m_encodingChoices.clear();
+    m_pendingHeading.clear();
+    m_pendingOpenLine = -1;
     emit encodingChoiceChanged();
 }
 
@@ -365,6 +611,12 @@ void AppController::selectFolder(const QString &pathOrUrl)
     if (!m_vault->open(canonical)) {
         setError(QStringLiteral("error.folder_not_found"));
         return;
+    }
+    m_pendingHeading.clear();
+    m_pendingOpenLine = -1;
+    if (m_notes) {
+        m_notes->setVaultRoot(canonical);
+        m_notes->setShowHidden(m_vault->showHidden());
     }
     if (m_settings)
         m_settings->addRecentFolder(canonical);
@@ -390,6 +642,10 @@ void AppController::selectClone()
     closeDocumentInternal();
     if (m_vault && m_vault->isOpen())
         m_vault->close();
+    if (m_notes)
+        m_notes->setVaultRoot(QString());
+    m_pendingHeading.clear();
+    m_pendingOpenLine = -1;
     clearErrorInternal();
     setSelection(QStringLiteral("clone"), QString());
 }
@@ -405,6 +661,10 @@ void AppController::goHome()
     closeDocumentInternal();
     if (m_vault && m_vault->isOpen())
         m_vault->close();
+    if (m_notes)
+        m_notes->setVaultRoot(QString());
+    m_pendingHeading.clear();
+    m_pendingOpenLine = -1;
     clearErrorInternal();
     setSelection(QString(), QString());
 }
@@ -433,6 +693,8 @@ int AppController::saveDocument(int flags)
         emit editorStateChanged();
         if (m_vault && m_vault->isOpen())
             m_vault->refresh();
+        if (m_notes)
+            m_notes->notifyVaultChanged();
         return 0;
     case TextDocument::SaveStatus::Conflict:
         setError(QStringLiteral("error.save_conflict"), outcome.error);

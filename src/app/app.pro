@@ -12,7 +12,7 @@ OBJECTS_DIR = $$OUT_PWD/obj
 MOC_DIR = $$OUT_PWD/moc
 RCC_DIR = $$OUT_PWD/rcc
 
-INCLUDEPATH += $$PWD/../core $$PWD/../text $$PWD/../editor $$PWD/../syntax $$PWD/../vault $$PWD/../markdown
+INCLUDEPATH += $$PWD/../core $$PWD/../text $$PWD/../editor $$PWD/../syntax $$PWD/../vault $$PWD/../markdown $$PWD/../notes
 LIBS += -L$$OUT_PWD/../../lib -lmnemora_core
 PRE_TARGETDEPS += $$OUT_PWD/../../lib/libmnemora_core.a
 

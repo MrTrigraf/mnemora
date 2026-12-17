@@ -11,6 +11,14 @@ Item {
     property bool blocked: false
     property alias editor: editor
     property alias searchBar: searchBar
+    property var completionEntries: []
+    property int completionIndex: 0
+    property bool completionVisible: false
+    property string completionHeadingPart: ""
+    property bool completionHeadingMode: false
+    property string completionNotePart: ""
+    property real completionX: 4
+    property real completionY: 4
 
     signal saveRequested(int flags)
 
@@ -27,6 +35,52 @@ Item {
         return editor.selectedText()
     }
 
+    function insertTextAtCursor(text) {
+        editor.insertTextAtCursor(text)
+        root.focusEditor()
+    }
+
+    function handleCompletion(notePart, headingPart, headingMode, cursorRect) {
+        const entries = controller.notes.wikiSuggestions(
+            notePart, headingPart, headingMode,
+            controller.document ? controller.document.filePath : "")
+        if (entries.length === 0) {
+            root.completionVisible = false
+            editor.cancelCompletion()
+            return
+        }
+        root.completionEntries = entries
+        root.completionIndex = 0
+        root.completionNotePart = notePart
+        root.completionHeadingPart = headingPart
+        root.completionHeadingMode = headingMode
+        const popupWidth = Math.min(380, Math.max(220, editorArea.width - 24))
+        const rowHeight = Math.round(theme.textSize * 2)
+        const popupHeight = Math.min(entries.length * rowHeight + 8, Math.round(theme.textSize * 14))
+        root.completionX = Math.max(4, Math.min(cursorRect.x, editorArea.width - popupWidth - 4))
+        let y = cursorRect.y + cursorRect.height + 2
+        if (y + popupHeight > editorArea.height - 4)
+            y = Math.max(4, cursorRect.y - popupHeight - 2)
+        root.completionY = y
+        root.completionVisible = true
+    }
+
+    function moveCompletion(delta) {
+        if (completionEntries.length === 0)
+            return
+        root.completionIndex = (root.completionIndex + delta + completionEntries.length) % completionEntries.length
+        completionList.positionViewAtIndex(root.completionIndex, ListView.Contain)
+    }
+
+    function applyCompletionIndex(index) {
+        if (index < 0 || index >= completionEntries.length)
+            return
+        const text = completionEntries[index].insertText
+        root.completionVisible = false
+        editor.applyWikiCompletion(text)
+        root.focusEditor()
+    }
+
     Layout.fillWidth: true
     Layout.fillHeight: true
 
@@ -40,6 +94,10 @@ Item {
         function onDocumentChanged() {
             if (root.visible && controller.editorOpen && !root.blocked)
                 root.focusEditor()
+        }
+        function onRevealLineRequested(line) {
+            editor.goToLine(line)
+            root.focusEditor()
         }
     }
 
@@ -179,6 +237,7 @@ Item {
         }
 
         Item {
+            id: editorArea
             Layout.fillWidth: true
             Layout.fillHeight: true
 
@@ -192,6 +251,7 @@ Item {
                 languageId: controller.languageId
                 syntaxColors: theme.syntaxColors
                 paletteColors: theme.paletteColors
+                notes: controller.notes
                 search: controller.search
                 backgroundColor: theme.background
                 foregroundColor: theme.foreground
@@ -204,6 +264,13 @@ Item {
                 lineNumberColor: theme.secondaryForeground
                 previewEnabled: controller.markdownPreview
                 onSaveRequested: root.saveRequested(0)
+                onNoteLinkActivated: function(target) { controller.openNoteLink(target) }
+                onCompletionRequested: function(notePart, headingPart, headingMode, cursorRect) {
+                    root.handleCompletion(notePart, headingPart, headingMode, cursorRect)
+                }
+                onCompletionDismissed: root.completionVisible = false
+                onCompletionNavigate: function(delta) { root.moveCompletion(delta) }
+                onCompletionAccept: function() { root.applyCompletionIndex(root.completionIndex) }
             }
 
             Text {
@@ -213,6 +280,76 @@ Item {
                 color: theme.secondaryForeground
                 opacity: 0.7
                 font.pixelSize: theme.textSize
+            }
+
+            Rectangle {
+                id: completionPopup
+                visible: root.completionVisible
+                x: root.completionX
+                y: root.completionY
+                z: 120
+                width: Math.min(380, Math.max(220, editorArea.width - 24))
+                height: Math.min(root.completionEntries.length * Math.round(theme.textSize * 2) + 8,
+                                 Math.round(theme.textSize * 14))
+                color: theme.background
+                border.width: 1
+                border.color: theme.tint(theme.foreground, 0.16)
+                radius: theme.radius
+
+                ListView {
+                    id: completionList
+                    anchors.fill: parent
+                    anchors.margins: 4
+                    clip: true
+                    model: root.completionEntries
+                    currentIndex: root.completionIndex
+                    highlightFollowsCurrentItem: false
+                    boundsBehavior: Flickable.StopAtBounds
+
+                    ScrollBar.vertical: ThinScrollBar {
+                        ratio: completionList.visibleArea.heightRatio
+                    }
+
+                    delegate: Rectangle {
+                        width: completionList.width
+                        height: Math.round(theme.textSize * 2)
+                        radius: Math.min(3, theme.radius)
+                        color: index === root.completionIndex ? theme.tint(theme.accent, 0.22)
+                              : completionMouse.containsMouse ? theme.tint(theme.foreground, 0.04) : "transparent"
+
+                        Row {
+                            anchors.fill: parent
+                            anchors.leftMargin: 6
+                            anchors.rightMargin: 6
+                            spacing: 7
+
+                            LineIcon {
+                                width: 15
+                                height: 15
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: modelData.iconName ? modelData.iconName : "file"
+                                color: theme.secondaryForeground
+                                opacity: 0.8
+                            }
+
+                            Text {
+                                width: parent.width - 22
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: modelData.label
+                                color: theme.foreground
+                                font.pixelSize: theme.textSize
+                                elide: Text.ElideMiddle
+                            }
+                        }
+
+                        MouseArea {
+                            id: completionMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            onClicked: root.applyCompletionIndex(index)
+                        }
+                    }
+                }
             }
         }
     }

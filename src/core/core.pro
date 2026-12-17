@@ -12,7 +12,7 @@ OBJECTS_DIR = $$OUT_PWD/obj
 MOC_DIR = $$OUT_PWD/moc
 RCC_DIR = $$OUT_PWD/rcc
 
-INCLUDEPATH += $$PWD $$PWD/../text $$PWD/../editor $$PWD/../syntax $$PWD/../vault $$PWD/../markdown $$PWD/../markdown/cmark-gfm
+INCLUDEPATH += $$PWD $$PWD/../text $$PWD/../editor $$PWD/../syntax $$PWD/../vault $$PWD/../markdown $$PWD/../markdown/cmark-gfm $$PWD/../notes
 
 HEADERS += \
     appcontroller.h \
@@ -34,7 +34,8 @@ HEADERS += \
     ../vault/vaultcontroller.h \
     ../vault/vaulttreemodel.h \
     ../vault/vaultutils.h \
-    ../markdown/markdownpreview.h
+    ../markdown/markdownpreview.h \
+    ../notes/noteindex.h
 
 SOURCES += \
     appcontroller.cpp \
@@ -60,6 +61,7 @@ SOURCES += \
     ../vault/vaultcontroller.cpp \
     ../vault/vaulttreemodel.cpp \
     ../markdown/markdownpreview.cpp \
+    ../notes/noteindex.cpp \
     ../markdown/cmark-gfm/arena.c \
     ../markdown/cmark-gfm/autolink.c \
     ../markdown/cmark-gfm/blocks.c \
