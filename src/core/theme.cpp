@@ -328,6 +328,21 @@ QColor Theme::role(const QString &key) const
     return m_roles.value(key, QColor(QStringLiteral("#888888")));
 }
 
+QVariantMap Theme::syntaxColors() const
+{
+    static const QStringList keys{
+        QStringLiteral("keyword"), QStringLiteral("string"), QStringLiteral("comment"),
+        QStringLiteral("number"), QStringLiteral("function"), QStringLiteral("type"),
+        QStringLiteral("operator"), QStringLiteral("heading"), QStringLiteral("link"),
+        QStringLiteral("code"), QStringLiteral("quote"), QStringLiteral("tag"),
+        QStringLiteral("markup"), QStringLiteral("invalid")
+    };
+    QVariantMap colors;
+    for (const QString &key : keys)
+        colors.insert(key, m_roles.value(QStringLiteral("syntax.") + key));
+    return colors;
+}
+
 void Theme::rearmWatch()
 {
     QStringList wanted;

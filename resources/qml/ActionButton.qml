@@ -40,6 +40,8 @@ AbstractButton {
                 return theme.accent
             }
             if (root.quiet) {
+                if (root.checked)
+                    return theme.selection
                 if (root.down)
                     return theme.surfaceAlt
                 if (root.hovered)
@@ -50,8 +52,8 @@ AbstractButton {
                 return theme.surfaceAlt
             return theme.surface
         }
-        border.width: root.activeFocus ? 2 : 1
-        border.color: root.activeFocus ? theme.accent
+        border.width: root.activeFocus || (root.quiet && root.checked) ? 2 : 1
+        border.color: root.activeFocus || (root.quiet && root.checked) ? theme.accent
                                        : (root.primary ? theme.accent : theme.border)
         opacity: root.enabled ? 1.0 : 0.55
     }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "searchcontroller.h"
 #include "textdocument.h"
 
 #include <QObject>
@@ -27,6 +28,10 @@ class AppController : public QObject {
     Q_PROPERTY(QString lineEndingLabel READ lineEndingLabel NOTIFY editorStateChanged)
     Q_PROPERTY(bool mixedLineEndings READ mixedLineEndings NOTIFY editorStateChanged)
     Q_PROPERTY(int externalState READ externalState NOTIFY editorStateChanged)
+    Q_PROPERTY(QString languageId READ languageId NOTIFY documentFactsChanged)
+    Q_PROPERTY(bool highlightingEnabled READ highlightingEnabled NOTIFY documentFactsChanged)
+    Q_PROPERTY(qint64 fileSizeBytes READ fileSizeBytes NOTIFY documentFactsChanged)
+    Q_PROPERTY(SearchController *search READ search CONSTANT)
     Q_PROPERTY(bool encodingChoiceVisible READ encodingChoiceVisible NOTIFY encodingChoiceChanged)
     Q_PROPERTY(QVariantList encodingChoices READ encodingChoices NOTIFY encodingChoiceChanged)
 
@@ -56,6 +61,10 @@ public:
     QString lineEndingLabel() const { return m_document ? m_document->lineEndingName() : QString(); }
     bool mixedLineEndings() const { return m_document && m_document->hasMixedLineEndings(); }
     int externalState() const { return m_document ? m_document->externalState() : 0; }
+    QString languageId() const { return m_languageId; }
+    bool highlightingEnabled() const { return m_highlightingEnabled; }
+    qint64 fileSizeBytes() const { return m_fileSizeBytes; }
+    SearchController *search() const { return m_search; }
     bool encodingChoiceVisible() const { return !m_pendingEncodingPath.isEmpty(); }
     QVariantList encodingChoices() const;
 
@@ -81,6 +90,7 @@ signals:
     void documentChanged();
     void editorChanged();
     void editorStateChanged();
+    void documentFactsChanged();
     void encodingChoiceChanged();
 
 private:
@@ -91,13 +101,18 @@ private:
     void openFileWithEncoding(const QString &path,
                               std::optional<TextCodec::Encoding> forcedEncoding);
     void buildEncodingChoices();
+    void refreshDocumentFacts();
 
     Settings *m_settings = nullptr;
     TextDocument *m_document = nullptr;
+    SearchController *m_search = nullptr;
     QString m_selectedKind;
     QString m_selectedPath;
     QString m_errorKey;
     QString m_errorDetail;
+    QString m_languageId = QStringLiteral("plain");
+    bool m_highlightingEnabled = false;
+    qint64 m_fileSizeBytes = 0;
 
     QString m_pendingEncodingPath;
     TextCodec::Encoding m_suggestedEncoding = TextCodec::Encoding::Utf8;

@@ -47,8 +47,42 @@ ApplicationWindow {
     }
 
     function refocusEditor() {
-        if (controller.editorOpen && activeDialog.length === 0 && !controller.encodingChoiceVisible)
+        if (controller.editorOpen && activeDialog.length === 0 && !controller.encodingChoiceVisible
+                && !controller.search.active && !controller.search.replaceAllRunning
+                && !controller.search.replaceAllConfirmVisible)
             editor.forceActiveFocus()
+    }
+
+    function formatFileSize(bytes) {
+        var value = Number(bytes)
+        if (!isFinite(value) || value < 0)
+            value = 0
+        if (value < 1024)
+            return String(value) + " B"
+        if (value < 1024 * 1024)
+            return (value / 1024).toFixed(1) + " KiB"
+        return (value / (1024 * 1024)).toFixed(1) + " MiB"
+    }
+
+    function openSearch(replaceMode) {
+        if (!controller.editorOpen || controller.search.replaceAllRunning
+                || controller.search.replaceAllConfirmVisible)
+            return
+        if (window.activeDialog.length > 0 || controller.encodingChoiceVisible)
+            return
+        var selected = editor.selectedText()
+        if (selected.length > 0 && selected.indexOf("\n") < 0 && selected.indexOf("\r") < 0)
+            controller.search.setQuery(selected)
+        if (replaceMode)
+            controller.search.openReplace()
+        else
+            controller.search.openFind()
+        Qt.callLater(function() { searchBar.focusSearchField() })
+    }
+
+    function closeSearch() {
+        controller.search.close()
+        window.refocusEditor()
     }
 
     function cancelDialog() {
@@ -76,6 +110,8 @@ ApplicationWindow {
     }
 
     function trySave(flags) {
+        if (controller.search.replaceAllRunning || controller.search.replaceAllConfirmVisible)
+            return
         var result = controller.saveDocument(flags)
         if (result === 0) {
             if (!afterLeavingEditor())
@@ -96,6 +132,8 @@ ApplicationWindow {
     }
 
     function requestBack() {
+        if (controller.search.replaceAllRunning || controller.search.replaceAllConfirmVisible)
+            return
         if (controller.editorModified) {
             pendingBack = true
             pendingClose = false
@@ -119,9 +157,37 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+S"
         onActivated: {
-            if (controller.editorOpen && window.activeDialog.length === 0 && !controller.encodingChoiceVisible)
+            if (controller.editorOpen && window.activeDialog.length === 0 && !controller.encodingChoiceVisible
+                    && !controller.search.replaceAllRunning
+                    && !controller.search.replaceAllConfirmVisible)
                 window.trySave(0)
         }
+    }
+
+    Shortcut {
+        sequence: "Ctrl+F"
+        enabled: controller.editorOpen && window.activeDialog.length === 0
+                 && !controller.encodingChoiceVisible
+                 && !controller.search.replaceAllRunning
+                 && !controller.search.replaceAllConfirmVisible
+        onActivated: window.openSearch(false)
+    }
+
+    Shortcut {
+        sequence: "Ctrl+H"
+        enabled: controller.editorOpen && window.activeDialog.length === 0
+                 && !controller.encodingChoiceVisible
+                 && !controller.search.replaceAllRunning
+                 && !controller.search.replaceAllConfirmVisible
+        onActivated: window.openSearch(true)
+    }
+
+    Shortcut {
+        sequence: "Escape"
+        enabled: controller.editorOpen && controller.search.active
+                 && window.activeDialog.length === 0 && !controller.encodingChoiceVisible
+                 && !controller.search.replaceAllConfirmVisible
+        onActivated: window.closeSearch()
     }
 
     FileDialog {
@@ -503,7 +569,8 @@ ApplicationWindow {
                         compact: true
                         quiet: true
                         text: translator.t("editor.undo")
-                        enabled: controller.canUndo
+                        enabled: controller.canUndo && !controller.search.replaceAllRunning
+                                 && !controller.search.replaceAllConfirmVisible
                         Layout.preferredWidth: 92
                         Layout.preferredHeight: 32
                         onClicked: controller.undoDocument()
@@ -513,7 +580,8 @@ ApplicationWindow {
                         compact: true
                         quiet: true
                         text: translator.t("editor.redo")
-                        enabled: controller.canRedo
+                        enabled: controller.canRedo && !controller.search.replaceAllRunning
+                                 && !controller.search.replaceAllConfirmVisible
                         Layout.preferredWidth: 92
                         Layout.preferredHeight: 32
                         onClicked: controller.redoDocument()
@@ -523,10 +591,39 @@ ApplicationWindow {
                         compact: true
                         primary: controller.editorModified
                         text: translator.t("editor.save")
+                        enabled: !controller.search.replaceAllRunning
+                                 && !controller.search.replaceAllConfirmVisible
                         Layout.preferredWidth: 104
                         Layout.preferredHeight: 32
                         onClicked: window.trySave(0)
                     }
+                }
+            }
+
+            SearchBar {
+                id: searchBar
+                visible: controller.search.active
+                enabled: !controller.search.replaceAllConfirmVisible
+                Layout.fillWidth: true
+                Layout.preferredHeight: visible ? implicitHeight : 0
+                onCloseRequested: window.closeSearch()
+            }
+
+            Rectangle {
+                visible: controller.document ? controller.document.largeFileMode : false
+                Layout.fillWidth: true
+                Layout.preferredHeight: visible ? 36 : 0
+                color: theme.surfaceAlt
+
+                Text {
+                    anchors.fill: parent
+                    anchors.leftMargin: 14
+                    anchors.rightMargin: 14
+                    verticalAlignment: Text.AlignVCenter
+                    text: translator.t("editor.big_file_banner")
+                    color: theme.yellow
+                    font.pixelSize: 12
+                    elide: Text.ElideRight
                 }
             }
 
@@ -631,13 +728,20 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 enabled: window.activeDialog.length === 0 && !controller.encodingChoiceVisible
+                         && !controller.search.replaceAllRunning
+                         && !controller.search.replaceAllConfirmVisible
                 focus: enabled
                 document: controller.document
+                languageId: controller.languageId
+                syntaxColors: theme.syntaxColors
+                search: controller.search
                 backgroundColor: theme.background
                 foregroundColor: theme.foreground
                 selectionColor: theme.selection
                 caretColor: theme.accent
                 currentLineColor: theme.surface
+                matchColor: Qt.rgba(theme.yellow.r, theme.yellow.g, theme.yellow.b, 0.30)
+                currentMatchColor: Qt.rgba(theme.yellow.r, theme.yellow.g, theme.yellow.b, 0.75)
                 onSaveRequested: window.trySave(0)
                 Component.onCompleted: forceActiveFocus()
             }
@@ -651,21 +755,35 @@ ApplicationWindow {
                     anchors.fill: parent
                     anchors.leftMargin: 14
                     anchors.rightMargin: 14
-                    spacing: 14
+                    spacing: 10
 
                     Text {
                         text: translator.t("editor.cursor")
                               .replace("%1", String(editor.cursorLine))
                               .replace("%2", String(editor.cursorColumn))
                         color: theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: 11
                     }
 
                     Text {
-                        visible: editor.selectionLength > 0
-                        text: translator.t("editor.selected").replace("%1", String(editor.selectionLength))
+                        visible: editor.selectionCharacters > 0
+                        text: translator.t("editor.selected").replace("%1", String(editor.selectionCharacters))
                         color: theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: 11
+                    }
+
+                    Text {
+                        text: translator.t("editor.lines")
+                              .replace("%1", String(controller.document ? controller.document.lineCount : 0))
+                        color: theme.muted
+                        font.pixelSize: 11
+                    }
+
+                    Text {
+                        text: translator.t("editor.size")
+                              .replace("%1", window.formatFileSize(controller.fileSizeBytes))
+                        color: theme.muted
+                        font.pixelSize: 11
                     }
 
                     Item {
@@ -673,10 +791,28 @@ ApplicationWindow {
                     }
 
                     Text {
+                        text: controller.languageId
+                        color: theme.foreground
+                        font.pixelSize: 11
+                    }
+
+                    Text {
+                        text: controller.highlightingEnabled
+                              ? translator.t("editor.highlighting_on")
+                              : (controller.document && controller.document.largeFileMode
+                                 ? translator.t("editor.highlighting_disabled")
+                                 : translator.t("editor.highlighting_off"))
+                        color: controller.highlightingEnabled ? theme.muted
+                                                              : (controller.document && controller.document.largeFileMode
+                                                                 ? theme.yellow : theme.muted)
+                        font.pixelSize: 11
+                    }
+
+                    Text {
                         visible: controller.document ? controller.document.largeFileMode : false
                         text: translator.t("editor.large_mode")
                         color: theme.yellow
-                        font.pixelSize: 12
+                        font.pixelSize: 11
                     }
 
                     Text {
@@ -684,13 +820,13 @@ ApplicationWindow {
                               ? controller.lineEndingLabel + " / mixed"
                               : controller.lineEndingLabel
                         color: controller.mixedLineEndings ? theme.yellow : theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: 11
                     }
 
                     Text {
                         text: controller.encodingLabel + (controller.document && controller.document.hasBom ? " BOM" : "")
                         color: theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: 11
                     }
                 }
             }
@@ -827,6 +963,32 @@ ApplicationWindow {
         ]
     }
 
+    DialogPanel {
+        id: replaceAllDialog
+        visible: controller.search.replaceAllConfirmVisible
+        titleText: translator.t("dialog.replace_all.title")
+        messageText: translator.t("dialog.replace_all.message")
+                       .replace("%1", String(controller.search.replaceAllCount))
+        actions: [
+            {
+                label: translator.t("search.replace_all"),
+                primary: true,
+                width: 170,
+                action: function() {
+                    controller.search.confirmReplaceAll()
+                }
+            },
+            {
+                label: translator.t("dialog.cancel"),
+                width: 110,
+                action: function() {
+                    controller.search.cancelReplaceAll()
+                    Qt.callLater(function() { searchBar.focusSearchField() })
+                }
+            }
+        ]
+    }
+
     Rectangle {
         visible: controller.encodingChoiceVisible
         anchors.fill: parent
@@ -902,6 +1064,8 @@ ApplicationWindow {
         function onEditorChanged() {
             if (controller.editorOpen)
                 Qt.callLater(function() { window.refocusEditor() })
+            else if (controller.search.active)
+                controller.search.close()
         }
     }
 }

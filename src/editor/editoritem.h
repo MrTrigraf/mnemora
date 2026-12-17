@@ -1,12 +1,18 @@
 #pragma once
 
+#include "language.h"
+#include "searchcontroller.h"
 #include "textdocument.h"
 
 #include <QColor>
 #include <QFont>
+#include <QHash>
 #include <QPointer>
 #include <QQuickPaintedItem>
 #include <QTimer>
+#include <QVariantMap>
+
+class Highlighter;
 
 class EditorItem : public QQuickPaintedItem {
     Q_OBJECT
@@ -16,6 +22,11 @@ class EditorItem : public QQuickPaintedItem {
     Q_PROPERTY(QColor selectionColor READ selectionColor WRITE setSelectionColor NOTIFY colorsChanged)
     Q_PROPERTY(QColor caretColor READ caretColor WRITE setCaretColor NOTIFY colorsChanged)
     Q_PROPERTY(QColor currentLineColor READ currentLineColor WRITE setCurrentLineColor NOTIFY colorsChanged)
+    Q_PROPERTY(QColor matchColor READ matchColor WRITE setMatchColor NOTIFY colorsChanged)
+    Q_PROPERTY(QColor currentMatchColor READ currentMatchColor WRITE setCurrentMatchColor NOTIFY colorsChanged)
+    Q_PROPERTY(QString languageId READ languageId WRITE setLanguageId NOTIFY languageChanged)
+    Q_PROPERTY(QVariantMap syntaxColors READ syntaxColors WRITE setSyntaxColors NOTIFY syntaxColorsChanged)
+    Q_PROPERTY(SearchController *search READ search WRITE setSearch NOTIFY searchChanged)
     Q_PROPERTY(QString fontFamily READ fontFamily WRITE setFontFamily NOTIFY fontChanged)
     Q_PROPERTY(int fontPixelSize READ fontPixelSize WRITE setFontPixelSize NOTIFY fontChanged)
     Q_PROPERTY(qreal scrollY READ scrollY WRITE setScrollY NOTIFY scrollChanged)
@@ -24,6 +35,7 @@ class EditorItem : public QQuickPaintedItem {
     Q_PROPERTY(int cursorLine READ cursorLine NOTIFY cursorChanged)
     Q_PROPERTY(int cursorColumn READ cursorColumn NOTIFY cursorChanged)
     Q_PROPERTY(int selectionLength READ selectionLength NOTIFY cursorChanged)
+    Q_PROPERTY(int selectionCharacters READ selectionCharacters NOTIFY cursorChanged)
 
 public:
     explicit EditorItem(QQuickItem *parent = nullptr);
@@ -36,11 +48,24 @@ public:
     QColor selectionColor() const { return m_selectionColor; }
     QColor caretColor() const { return m_caretColor; }
     QColor currentLineColor() const { return m_currentLineColor; }
+    QColor matchColor() const { return m_matchColor; }
+    QColor currentMatchColor() const { return m_currentMatchColor; }
     void setBackgroundColor(const QColor &color);
     void setForegroundColor(const QColor &color);
     void setSelectionColor(const QColor &color);
     void setCaretColor(const QColor &color);
     void setCurrentLineColor(const QColor &color);
+    void setMatchColor(const QColor &color);
+    void setCurrentMatchColor(const QColor &color);
+
+    QString languageId() const { return m_languageIdName; }
+    void setLanguageId(const QString &id);
+    void setLanguage(LanguageId language);
+    QVariantMap syntaxColors() const;
+    void setSyntaxColors(const QVariantMap &colors);
+
+    SearchController *search() const { return m_search; }
+    void setSearch(SearchController *search);
 
     QString fontFamily() const { return m_fontFamily; }
     int fontPixelSize() const { return m_fontPixelSize; }
@@ -55,15 +80,21 @@ public:
     int cursorLine() const;
     int cursorColumn() const;
     int selectionLength() const;
+    int selectionCharacters() const;
 
     Q_INVOKABLE void focusEditor();
     Q_INVOKABLE void ensureCursorVisible();
+    Q_INVOKABLE void revealRange(qint64 start, qint64 length, bool focusEditor);
+    Q_INVOKABLE QString selectedText() const;
 
     void paint(QPainter *painter) override;
 
 signals:
     void documentChanged();
     void colorsChanged();
+    void languageChanged();
+    void syntaxColorsChanged();
+    void searchChanged();
     void fontChanged();
     void scrollChanged();
     void layoutChanged();
@@ -116,14 +147,23 @@ private:
     qint64 wordRight(qint64 pos) const;
     QPointF cursorPoint() const;
     void selectWordAt(qint64 pos);
+    QColor colorForToken(int kind) const;
     void drawLine(QPainter *painter, int line, qint64 selStart, qint64 selEnd);
 
     QPointer<TextDocument> m_document;
+    QPointer<SearchController> m_search;
+    Highlighter *m_highlighter = nullptr;
     QColor m_backgroundColor{QStringLiteral("#16161A")};
     QColor m_foregroundColor{QStringLiteral("#C8C8D0")};
     QColor m_selectionColor{QStringLiteral("#343441")};
     QColor m_caretColor{QStringLiteral("#FFD60A")};
     QColor m_currentLineColor{QStringLiteral("#1D1D24")};
+    QColor m_matchColor{QStringLiteral("#55E0AF68")};
+    QColor m_currentMatchColor{QStringLiteral("#CCFFD60A")};
+    LanguageId m_languageId = LanguageId::Plain;
+    QString m_languageIdName = QStringLiteral("plain");
+    QHash<QString, QColor> m_syntaxColors;
+    QVariantMap m_syntaxColorsMap;
 
     QFont m_font;
     QString m_fontFamily;

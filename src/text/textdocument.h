@@ -74,9 +74,17 @@ public:
     bool undo();
     bool redo();
 
-    bool isModified() const { return m_undoIndex != m_savedIndex; }
-    bool canUndo() const { return m_undoIndex > 0; }
-    bool canRedo() const { return m_undoIndex < m_undo.size(); }
+    void beginEditGroup();
+    void endEditGroup();
+    void cancelEditGroup();
+    bool isEditGroupActive() const { return m_editGroupActive; }
+
+    bool isModified() const
+    {
+        return m_undoIndex != m_savedIndex || (m_editGroupActive && !m_groupChanges.isEmpty());
+    }
+    bool canUndo() const { return !m_editGroupActive && m_undoIndex > 0; }
+    bool canRedo() const { return !m_editGroupActive && m_undoIndex < m_undo.size(); }
 
     QString filePath() const { return m_path; }
     QString fileName() const;
@@ -108,6 +116,7 @@ public:
 
 signals:
     void contentChanged();
+    void contentInvalidatedFrom(qint64 offset);
     void documentReset();
     void modifiedChanged();
     void undoStateChanged();
@@ -121,6 +130,10 @@ private:
         QString inserted;
     };
 
+    struct EditEntry {
+        QVector<Change> changes;
+    };
+
     void resetFromDecoded(const QByteArray &originalBytes, const FileIO::FileIdentity &identity,
                           const QString &decodedText, TextCodec::Encoding encoding, bool bom);
     void analyzeAndNormalize(const QString &decodedText, QString *normalized);
@@ -128,11 +141,14 @@ private:
     void rearmWatch();
     void setExternalState(FileIO::ExternalState state);
     void notifyAfterBufferChange();
+    void trimUndoHistory();
 
     PieceTable m_buffer;
-    QVector<Change> m_undo;
+    QVector<EditEntry> m_undo;
     int m_undoIndex = 0;
     int m_savedIndex = 0;
+    bool m_editGroupActive = false;
+    QVector<Change> m_groupChanges;
 
     QString m_path;
     QByteArray m_originalBytes;

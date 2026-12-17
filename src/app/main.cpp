@@ -1,5 +1,6 @@
 #include "appcontroller.h"
 #include "editoritem.h"
+#include "searchcontroller.h"
 #include "settings.h"
 #include "textdocument.h"
 #include "theme.h"
@@ -99,6 +100,9 @@ int main(int argc, char **argv)
     qmlRegisterType<EditorItem>("Mnemora", 1, 0, "Editor");
     qmlRegisterUncreatableType<TextDocument>("Mnemora", 1, 0, "TextDocument",
                                              QStringLiteral("TextDocument is owned by AppController"));
+    qmlRegisterUncreatableType<SearchController>(
+        "Mnemora", 1, 0, "SearchController",
+        QStringLiteral("SearchController is owned by AppController"));
 
     Settings settings;
     Translator translator(QLocale::system().name());

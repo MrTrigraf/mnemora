@@ -6,5 +6,6 @@
         <file>qml/Main.qml</file>
         <file>qml/ActionButton.qml</file>
         <file>qml/DialogPanel.qml</file>
+        <file>qml/SearchBar.qml</file>
     </qresource>
 </RCC>

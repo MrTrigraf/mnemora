@@ -27,3 +27,7 @@ check_smoke_log "$smoke_dir/welcome.log"
 printf '# Sample\n\nHello, Mnemora!\nSecond line.\n' >"$smoke_dir/sample.md"
 MNEMORA_SMOKE_TEST=1 MNEMORA_CONFIG_DIR="$smoke_dir/config-editor" "$build/mnemora" "$smoke_dir/sample.md" >"$smoke_dir/editor.log" 2>&1
 check_smoke_log "$smoke_dir/editor.log"
+
+printf 'int main() {\n    return 0; // smoke test\n}\n' >"$smoke_dir/sample.cpp"
+MNEMORA_SMOKE_TEST=1 MNEMORA_CONFIG_DIR="$smoke_dir/config-cpp" "$build/mnemora" "$smoke_dir/sample.cpp" >"$smoke_dir/cpp.log" 2>&1
+check_smoke_log "$smoke_dir/cpp.log"

@@ -2,13 +2,19 @@
 #include "editoritem.h"
 #include "encoding.h"
 #include "fileio.h"
+#include "highlighter.h"
+#include "language.h"
+#include "lexer.h"
+#include "literalsearch.h"
 #include "piecetable.h"
+#include "searchcontroller.h"
 #include "settings.h"
 #include "textdocument.h"
 #include "theme.h"
 #include "translator.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QInputMethodEvent>
@@ -18,6 +24,7 @@
 #include <QRegularExpression>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QtTest>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -84,6 +91,45 @@ void verifyLineIndex(const PieceTable &table)
     }
 }
 
+bool hasTokenKind(const QVector<Token> &tokens, TokenKind kind)
+{
+    for (const Token &token : tokens) {
+        if (token.kind == kind)
+            return true;
+    }
+    return false;
+}
+
+int tokenCount(const QVector<Token> &tokens, TokenKind kind)
+{
+    int count = 0;
+    for (const Token &token : tokens) {
+        if (token.kind == kind)
+            ++count;
+    }
+    return count;
+}
+
+QString tokenTexts(const QString &line, const QVector<Token> &tokens, TokenKind kind)
+{
+    QStringList parts;
+    for (const Token &token : tokens) {
+        if (token.kind == kind)
+            parts.append(line.mid(token.start, token.length));
+    }
+    return parts.join(QLatin1Char('|'));
+}
+
+QVector<Token> lexSingle(LanguageId language, const QString &line, LexerState *state = nullptr)
+{
+    QVector<Token> tokens;
+    LexerState in = state ? *state : LexerState{};
+    LexerState out = lexLine(language, line, in, &tokens);
+    if (state)
+        *state = out;
+    return tokens;
+}
+
 } // namespace
 
 class TestMnemora : public QObject {
@@ -111,6 +157,18 @@ private slots:
     void controllerEncodingChoiceAndSave();
     void documentWatchesExternalChanges();
     void editorItemInputUndoSelectionAndIme();
+    void languageRegistryDetectsAll();
+    void lexersProduceRepresentativeTokens();
+    void highlighterMultilineStateAndInvalidation();
+    void highlighterLargeFileAndLongLine();
+    void documentEditGroupsUndoRedoCancel();
+    void literalSearchAndLineMatches();
+    void searchControllerNavigationAndReplace();
+    void searchControllerReplaceAllUndoRedo();
+    void searchControllerCancelReplaceAllRun();
+    void searchControllerAsyncScanAndCancel();
+    void appControllerDocumentFacts();
+    void editorItemRevealSelectionAndCharacters();
 };
 
 void TestMnemora::defaultThemeLoads()
@@ -848,6 +906,787 @@ void TestMnemora::editorItemInputUndoSelectionAndIme()
     QCoreApplication::sendEvent(&editor, &commit);
     QCOMPARE(document.text(), QStringLiteral("\nnewЖbcY\ndef"));
     QVERIFY(!document.text().isEmpty());
+}
+
+void TestMnemora::languageRegistryDetectsAll()
+{
+    const QVector<LanguageId> ids = LanguageRegistry::all();
+    QCOMPARE(ids.size(), 21);
+    for (LanguageId id : ids) {
+        const QString name = LanguageRegistry::name(id);
+        QVERIFY(!name.isEmpty());
+        QCOMPARE(LanguageRegistry::fromName(name), id);
+        QVERIFY(!LanguageRegistry::displayName(id).isEmpty());
+    }
+
+    const QVector<QPair<QString, LanguageId>> extensionCases{
+        {QStringLiteral("a.c"), LanguageId::Cpp},
+        {QStringLiteral("a.CPP"), LanguageId::Cpp},
+        {QStringLiteral("a.rs"), LanguageId::Rust},
+        {QStringLiteral("a.go"), LanguageId::Go},
+        {QStringLiteral("a.py"), LanguageId::Python},
+        {QStringLiteral("a.js"), LanguageId::JavaScript},
+        {QStringLiteral("a.tsx"), LanguageId::JavaScript},
+        {QStringLiteral("a.java"), LanguageId::Java},
+        {QStringLiteral("a.cs"), LanguageId::CSharp},
+        {QStringLiteral("a.php"), LanguageId::Php},
+        {QStringLiteral("a.rb"), LanguageId::Ruby},
+        {QStringLiteral("a.sh"), LanguageId::Shell},
+        {QStringLiteral("a.lua"), LanguageId::Lua},
+        {QStringLiteral("a.json"), LanguageId::Json},
+        {QStringLiteral("a.jsonc"), LanguageId::Json},
+        {QStringLiteral("a.yaml"), LanguageId::Yaml},
+        {QStringLiteral("a.YML"), LanguageId::Yaml},
+        {QStringLiteral("a.toml"), LanguageId::Toml},
+        {QStringLiteral("a.ini"), LanguageId::Ini},
+        {QStringLiteral("a.XML"), LanguageId::Xml},
+        {QStringLiteral("a.html"), LanguageId::Html},
+        {QStringLiteral("a.css"), LanguageId::Css},
+        {QStringLiteral("a.sql"), LanguageId::Sql},
+        {QStringLiteral("a.md"), LanguageId::Markdown}
+    };
+    for (const auto &item : extensionCases)
+        QCOMPARE(LanguageRegistry::detect(item.first), item.second);
+
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("Rakefile")), LanguageId::Ruby);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("Gemfile")), LanguageId::Ruby);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("/tmp/.bashrc")), LanguageId::Shell);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral(".zshrc")), LanguageId::Shell);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral(".profile")), LanguageId::Shell);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral(".bash_profile")), LanguageId::Shell);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral(".editorconfig")), LanguageId::Ini);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral(".gitconfig")), LanguageId::Ini);
+
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("script"),
+                                      QStringLiteral("#!/usr/bin/env python3")),
+             LanguageId::Python);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("script"),
+                                      QStringLiteral("#!/bin/bash")),
+             LanguageId::Shell);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("script"),
+                                      QStringLiteral("#!/usr/bin/env node")),
+             LanguageId::JavaScript);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("script"),
+                                      QStringLiteral("#!/usr/bin/ruby")),
+             LanguageId::Ruby);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("script"),
+                                      QStringLiteral("#!/usr/bin/env lua5.4")),
+             LanguageId::Lua);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("script"),
+                                      QStringLiteral("#!/usr/bin/php")),
+             LanguageId::Php);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("file.py"),
+                                      QStringLiteral("#!/bin/bash")),
+             LanguageId::Python);
+    QCOMPARE(LanguageRegistry::detect(QStringLiteral("file.unknown"), QStringLiteral("#!/usr/bin/perl")),
+             LanguageId::Plain);
+}
+
+void TestMnemora::lexersProduceRepresentativeTokens()
+{
+    {
+        const QString line = QStringLiteral("int main() { return 42; } // note");
+        const QVector<Token> tokens = lexSingle(LanguageId::Cpp, line);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Type));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Number));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+        QVERIFY(tokenTexts(line, tokens, TokenKind::Function).contains(QStringLiteral("main")));
+    }
+    {
+        const QString line = QStringLiteral("fn main() { let x: i32 = 1; }");
+        const QVector<Token> tokens = lexSingle(LanguageId::Rust, line);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Type));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Number));
+    }
+    {
+        const QString line = QStringLiteral("package main; func main() { x := 1 }");
+        const QVector<Token> tokens = lexSingle(LanguageId::Go, line);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Number));
+    }
+    {
+        LexerState state;
+        QVector<Token> tokens = lexSingle(LanguageId::Python, QStringLiteral("@dec"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        tokens = lexSingle(LanguageId::Python, QStringLiteral("def hello(x):"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        tokens = lexSingle(LanguageId::Python, QStringLiteral("    # note"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+        tokens = lexSingle(LanguageId::Python, QStringLiteral("    return \"hi\""), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        tokens = lexSingle(LanguageId::Python, QStringLiteral("s = \"\"\"start"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QVERIFY(state.mode != 0);
+        tokens = lexSingle(LanguageId::Python, QStringLiteral("middle"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment) == false);
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QVERIFY(state.mode != 0);
+        tokens = lexSingle(LanguageId::Python, QStringLiteral("end\"\"\""), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QCOMPARE(state.mode, quint16(0));
+    }
+    {
+        const QString line = QStringLiteral("function greet(x) { return `hi ${x}`; }");
+        const QVector<Token> tokens = lexSingle(LanguageId::JavaScript, line);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+    }
+    {
+        const QString line = QStringLiteral("public class Main { static int f() { return 1; } }");
+        const QVector<Token> tokens = lexSingle(LanguageId::Java, line);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Type));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Number));
+    }
+    {
+        const QString line = QStringLiteral("public class Main { static int F() { return 1; } }");
+        const QVector<Token> tokens = lexSingle(LanguageId::CSharp, line);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Type));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Number));
+    }
+    {
+        const QString line = QStringLiteral("<?php function f($x) { return \"s\"; } # note");
+        const QVector<Token> tokens = lexSingle(LanguageId::Php, line);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Type));
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+    }
+    {
+        LexerState state;
+        QVector<Token> tokens = lexSingle(LanguageId::Ruby, QStringLiteral("# note"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+        tokens = lexSingle(LanguageId::Ruby, QStringLiteral("def greet(name)"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        tokens = lexSingle(LanguageId::Ruby, QStringLiteral("  @name = :sym"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Type));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Markup));
+        tokens = lexSingle(LanguageId::Ruby, QStringLiteral("  \"hi\""), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        tokens = lexSingle(LanguageId::Ruby, QStringLiteral("=begin"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+        QVERIFY(state.mode != 0);
+        tokens = lexSingle(LanguageId::Ruby, QStringLiteral("comment"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+        tokens = lexSingle(LanguageId::Ruby, QStringLiteral("=end"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+        QCOMPARE(state.mode, quint16(0));
+    }
+    {
+        LexerState state;
+        QVector<Token> tokens = lexSingle(LanguageId::Shell, QStringLiteral("#!/bin/bash"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+        tokens = lexSingle(LanguageId::Shell, QStringLiteral("NAME=1"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Type));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Number));
+        const QString line = QStringLiteral("if [ \"$NAME\" = \"1\" ]; then echo $NAME; fi # note");
+        tokens = lexSingle(LanguageId::Shell, line, &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Type));
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+    }
+    {
+        LexerState state;
+        QVector<Token> tokens = lexSingle(LanguageId::Lua, QStringLiteral("local s = [[long"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QVERIFY(state.mode != 0);
+        tokens = lexSingle(LanguageId::Lua, QStringLiteral("still"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        tokens = lexSingle(LanguageId::Lua, QStringLiteral("end]] x = 1"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Number));
+        QCOMPARE(state.mode, quint16(0));
+        tokens = lexSingle(LanguageId::Lua, QStringLiteral("--[[ long"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+        QVERIFY(state.mode != 0);
+        tokens = lexSingle(LanguageId::Lua, QStringLiteral("comment ]]"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+        QCOMPARE(state.mode, quint16(0));
+        const QString line = QStringLiteral("function f() return \"s\" end");
+        tokens = lexSingle(LanguageId::Lua, line, &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+    }
+    {
+        const QString line = QStringLiteral("{\"key\": true, \"n\": 12.5}");
+        const QVector<Token> tokens = lexSingle(LanguageId::Json, line);
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Number));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Operator));
+    }
+    {
+        LexerState state;
+        QVector<Token> tokens = lexSingle(LanguageId::Yaml, QStringLiteral("key: true"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Tag));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        tokens = lexSingle(LanguageId::Yaml, QStringLiteral("block: |"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Tag));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Operator));
+        QVERIFY(state.mode != 0);
+        tokens = lexSingle(LanguageId::Yaml, QStringLiteral("  text"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QVERIFY(state.mode != 0);
+        tokens = lexSingle(LanguageId::Yaml, QStringLiteral("next: 1"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Tag));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Number));
+        QCOMPARE(state.mode, quint16(0));
+    }
+    {
+        LexerState state;
+        QVector<Token> tokens = lexSingle(LanguageId::Toml, QStringLiteral("# note"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+        tokens = lexSingle(LanguageId::Toml, QStringLiteral("[table]"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Tag));
+        tokens = lexSingle(LanguageId::Toml, QStringLiteral("key = \"value\""), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        tokens = lexSingle(LanguageId::Toml, QStringLiteral("text = \"\"\"start"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QVERIFY(state.mode != 0);
+        tokens = lexSingle(LanguageId::Toml, QStringLiteral("middle"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QVERIFY(state.mode != 0);
+        tokens = lexSingle(LanguageId::Toml, QStringLiteral("end\"\"\""), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QCOMPARE(state.mode, quint16(0));
+    }
+    {
+        LexerState state;
+        QVector<Token> tokens = lexSingle(LanguageId::Ini, QStringLiteral("; note"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+        tokens = lexSingle(LanguageId::Ini, QStringLiteral("[section]"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Tag));
+        tokens = lexSingle(LanguageId::Ini, QStringLiteral("key = true"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        tokens = lexSingle(LanguageId::Ini, QStringLiteral("quoted = \"x\""), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+    }
+    {
+        const QString line = QStringLiteral("<?xml version=\"1.0\"?><root a=\"b\"><!-- c --><![CDATA[x]]></root>");
+        const QVector<Token> tokens = lexSingle(LanguageId::Xml, line);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Markup));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Tag));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+    }
+    {
+        const QString line = QStringLiteral("<div class=\"x\">text</div><script>let x = 1;</script>");
+        const QVector<Token> tokens = lexSingle(LanguageId::Html, line);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Tag));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QVERIFY(tokenTexts(line, tokens, TokenKind::Code).contains(QStringLiteral("let x = 1;")));
+    }
+    {
+        const QString line = QStringLiteral(".btn { color: #fff; margin: 10px; } /* c */");
+        const QVector<Token> tokens = lexSingle(LanguageId::Css, line);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Tag));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Function));
+        QCOMPARE(tokenCount(tokens, TokenKind::Number), 2);
+    }
+    {
+        const QString line = QStringLiteral("SELECT id FROM users WHERE name = 'x' -- note");
+        const QVector<Token> tokens = lexSingle(LanguageId::Sql, line);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Keyword));
+        QVERIFY(hasTokenKind(tokens, TokenKind::String));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Comment));
+    }
+    {
+        LexerState state;
+        QVector<Token> tokens = lexSingle(LanguageId::Markdown, QStringLiteral("# Heading"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Heading));
+        tokens = lexSingle(LanguageId::Markdown, QStringLiteral("> quote"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Quote));
+        const QString inlineLine = QStringLiteral("[link](url) `code` **bold**");
+        tokens = lexSingle(LanguageId::Markdown, inlineLine, &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Link));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Code));
+        QVERIFY(hasTokenKind(tokens, TokenKind::Markup));
+        tokens = lexSingle(LanguageId::Markdown, QStringLiteral("```cpp"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Code));
+        QVERIFY(state.mode != 0);
+        tokens = lexSingle(LanguageId::Markdown, QStringLiteral("int x;"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Code));
+        QVERIFY(state.mode != 0);
+        tokens = lexSingle(LanguageId::Markdown, QStringLiteral("```"), &state);
+        QVERIFY(hasTokenKind(tokens, TokenKind::Code));
+        QCOMPARE(state.mode, quint16(0));
+    }
+}
+
+void TestMnemora::highlighterMultilineStateAndInvalidation()
+{
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(QStringLiteral("/* start\nstill comment\n*/ int x;\n")));
+
+    Highlighter highlighter;
+    highlighter.setDocument(&document);
+    highlighter.setLanguage(LanguageId::Cpp);
+    highlighter.requestLines(0, 3);
+    QCOMPARE(highlighter.tokensForLine(0).size() > 0, true);
+    QVERIFY(hasTokenKind(highlighter.tokensForLine(0), TokenKind::Comment));
+    QVERIFY(hasTokenKind(highlighter.tokensForLine(1), TokenKind::Comment));
+    QVERIFY(hasTokenKind(highlighter.tokensForLine(2), TokenKind::Comment));
+    QVERIFY(hasTokenKind(highlighter.tokensForLine(2), TokenKind::Type));
+
+    QSignalSpy invalidated(&document, &TextDocument::contentInvalidatedFrom);
+    document.edit(0, 2, QString());
+    QVERIFY(invalidated.count() > 0);
+    highlighter.requestLines(0, 2);
+    QVERIFY(!hasTokenKind(highlighter.tokensForLine(1), TokenKind::Comment));
+    QVERIFY(!hasTokenKind(highlighter.tokensForLine(2), TokenKind::Comment));
+    QVERIFY(hasTokenKind(highlighter.tokensForLine(2), TokenKind::Type));
+
+    TextDocument markdown;
+    QVERIFY(markdown.loadSynthetic(QStringLiteral("```\nint x;\n```\n# head\n")));
+    Highlighter mdHighlighter;
+    mdHighlighter.setDocument(&markdown);
+    mdHighlighter.setLanguage(LanguageId::Markdown);
+    mdHighlighter.requestLines(0, 3);
+    QVERIFY(hasTokenKind(mdHighlighter.tokensForLine(1), TokenKind::Code));
+    QVERIFY(hasTokenKind(mdHighlighter.tokensForLine(3), TokenKind::Heading));
+}
+
+void TestMnemora::highlighterLargeFileAndLongLine()
+{
+    const int maxLen = Highlighter::MaxHighlightLineLength;
+    const QString longLine = QStringLiteral("/*") + QString(maxLen, QLatin1Char('a'));
+    QVERIFY(longLine.size() > maxLen);
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(longLine + QStringLiteral("\nint x;\n")));
+    QVERIFY(!document.isLargeFileMode());
+
+    Highlighter highlighter;
+    highlighter.setDocument(&document);
+    highlighter.setLanguage(LanguageId::Cpp);
+    highlighter.requestLines(0, 1);
+    QVERIFY(highlighter.tokensForLine(0).isEmpty());
+    const QVector<Token> nextTokens = highlighter.tokensForLine(1);
+    QVERIFY(hasTokenKind(nextTokens, TokenKind::Type));
+
+    QString huge;
+    huge.reserve(static_cast<qsizetype>(TextDocument::LargeFileThresholdBytes) + 16);
+    const QString unit = QStringLiteral("int x;\n");
+    while (huge.size() <= TextDocument::LargeFileThresholdBytes)
+        huge.append(unit);
+    TextDocument largeDocument;
+    QVERIFY(largeDocument.loadSynthetic(huge));
+    QVERIFY(largeDocument.isLargeFileMode());
+
+    Highlighter largeHighlighter;
+    largeHighlighter.setDocument(&largeDocument);
+    largeHighlighter.setLanguage(LanguageId::Cpp);
+    QVERIFY(!largeHighlighter.isEnabled());
+    largeHighlighter.requestLines(0, 10);
+    QVERIFY(largeHighlighter.tokensForLine(0).isEmpty());
+    QVERIFY(!largeHighlighter.isLineStateReady(0));
+}
+
+void TestMnemora::documentEditGroupsUndoRedoCancel()
+{
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(QStringLiteral("abcdef")));
+    QSignalSpy invalidated(&document, &TextDocument::contentInvalidatedFrom);
+
+    document.beginEditGroup();
+    QVERIFY(document.isEditGroupActive());
+    document.edit(5, 0, QStringLiteral("X"));
+    document.edit(0, 0, QStringLiteral("Y"));
+    QCOMPARE(document.text(), QStringLiteral("YabcdeXf"));
+    QVERIFY(document.isModified());
+    QVERIFY(invalidated.count() >= 2);
+    document.endEditGroup();
+    QVERIFY(!document.isEditGroupActive());
+    QVERIFY(document.canUndo());
+    QVERIFY(!document.canRedo());
+
+    const int beforeUndo = invalidated.count();
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), QStringLiteral("abcdef"));
+    QVERIFY(!document.isModified());
+    QVERIFY(document.canRedo());
+    QVERIFY(invalidated.count() > beforeUndo);
+
+    QVERIFY(document.redo());
+    QCOMPARE(document.text(), QStringLiteral("YabcdeXf"));
+    QVERIFY(document.isModified());
+
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), QStringLiteral("abcdef"));
+    QVERIFY(document.canRedo());
+
+    document.beginEditGroup();
+    document.edit(2, 1, QStringLiteral("ZZ"));
+    document.edit(0, 0, QStringLiteral("Q"));
+    QCOMPARE(document.text(), QStringLiteral("QabZZdef"));
+    const int beforeCancel = invalidated.count();
+    document.cancelEditGroup();
+    QVERIFY(!document.isEditGroupActive());
+    QCOMPARE(document.text(), QStringLiteral("abcdef"));
+    QVERIFY(!document.isModified());
+    QVERIFY(document.canRedo());
+    QVERIFY(invalidated.count() > beforeCancel);
+
+    QVERIFY(document.redo());
+    QCOMPARE(document.text(), QStringLiteral("YabcdeXf"));
+
+    document.beginEditGroup();
+    document.endEditGroup();
+    QCOMPARE(document.text(), QStringLiteral("YabcdeXf"));
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), QStringLiteral("abcdef"));
+}
+
+void TestMnemora::literalSearchAndLineMatches()
+{
+    {
+        LiteralSearchScanner scanner(QStringLiteral("cat"), true, false);
+        QVERIFY(scanner.isValid());
+        const QString line = QStringLiteral("cat catalog CAT");
+        const QVector<LiteralSearchScanner::Match> matches = scanner.findInLine(line, 0);
+        QCOMPARE(matches.size(), 2);
+        QCOMPARE(matches.at(0).start, qint64(0));
+        QCOMPARE(matches.at(0).length, qint64(3));
+        QCOMPARE(matches.at(1).start, qint64(4));
+        QCOMPARE(matches.at(1).length, qint64(3));
+    }
+    {
+        LiteralSearchScanner scanner(QStringLiteral("cat"), true, true);
+        const QString line = QStringLiteral("cat scatter cat_ cat2 _cat cat!");
+        const QVector<LiteralSearchScanner::Match> matches = scanner.findInLine(line, 10);
+        QCOMPARE(matches.size(), 2);
+        QCOMPARE(matches.at(0).start, qint64(10));
+        QCOMPARE(matches.at(1).start, qint64(10 + line.size() - 4));
+        for (const auto &match : matches) {
+            const QString text = line.mid(static_cast<int>(match.start - 10),
+                                           static_cast<int>(match.length));
+            QCOMPARE(text, QStringLiteral("cat"));
+        }
+    }
+    {
+        LiteralSearchScanner scanner(QStringLiteral("Cat"), false, false);
+        QCOMPARE(scanner.findInLine(QStringLiteral("Cat cAt catalog"), 0).size(), 3);
+    }
+    {
+        LiteralSearchScanner scanner(QStringLiteral("Привет"), false, false);
+        const QVector<LiteralSearchScanner::Match> matches =
+            scanner.findInLine(QStringLiteral("привет ПРИВЕТ"), 0);
+        QCOMPARE(matches.size(), 2);
+    }
+    {
+        LiteralSearchScanner scanner(QStringLiteral("😀"), false, false);
+        const QVector<LiteralSearchScanner::Match> matches =
+            scanner.findInLine(QStringLiteral("a😀b😀"), 0);
+        QCOMPARE(matches.size(), 2);
+        QCOMPARE(matches.at(0).start, qint64(1));
+        QCOMPARE(matches.at(0).length, qint64(2));
+        QCOMPARE(matches.at(1).start, qint64(4));
+    }
+    {
+        LiteralSearchScanner scanner(QStringLiteral("aa"), true, false);
+        const QVector<LiteralSearchScanner::Match> matches =
+            scanner.findInLine(QStringLiteral("aaaa"), 0);
+        QCOMPARE(matches.size(), 2);
+        QCOMPARE(matches.at(0).start, qint64(0));
+        QCOMPARE(matches.at(1).start, qint64(2));
+    }
+    {
+        LiteralSearchScanner invalid(QStringLiteral("a\nb"));
+        QVERIFY(!invalid.isValid());
+        QVERIFY(invalid.findInLine(QStringLiteral("a\nb"), 0).isEmpty());
+        LiteralSearchScanner emptyQuery(QStringLiteral(""));
+        QVERIFY(!emptyQuery.isValid());
+        QVERIFY(emptyQuery.findInLine(QStringLiteral("abc"), 0).isEmpty());
+    }
+}
+
+void TestMnemora::searchControllerNavigationAndReplace()
+{
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(QStringLiteral("one two one\ntwo one")));
+    SearchController search(&document);
+    search.openFind();
+    search.setQuery(QStringLiteral("one"));
+    QVERIFY(search.scanning());
+    QTRY_VERIFY_WITH_TIMEOUT(!search.scanning(), 2000);
+    QCOMPARE(search.matchCount(), 3);
+
+    const QVector<LiteralSearchScanner::Match> line0 = search.matchesForLine(0);
+    QCOMPARE(line0.size(), 2);
+    QCOMPARE(line0.at(0).start, qint64(0));
+    QCOMPARE(line0.at(1).start, qint64(8));
+    const QVector<LiteralSearchScanner::Match> line1 = search.matchesForLine(1);
+    QCOMPARE(line1.size(), 1);
+    QCOMPARE(line1.at(0).start, qint64(16));
+
+    search.findNext();
+    QVERIFY(search.hasCurrentMatch());
+    QCOMPARE(search.currentStart(), qint64(0));
+    QCOMPARE(search.currentLength(), qint64(3));
+    search.findNext();
+    QCOMPARE(search.currentStart(), qint64(8));
+    search.findNext();
+    QCOMPARE(search.currentStart(), qint64(16));
+    search.findNext();
+    QCOMPARE(search.currentStart(), qint64(0));
+    search.findPrevious();
+    QCOMPARE(search.currentStart(), qint64(16));
+    search.findPrevious();
+    QCOMPARE(search.currentStart(), qint64(8));
+
+    search.close();
+    QVERIFY(!search.active());
+    QVERIFY(!search.hasCurrentMatch());
+    QCOMPARE(search.query(), QStringLiteral("one"));
+    QVERIFY(search.matchesForLine(0).isEmpty());
+
+    TextDocument replaceDocument;
+    QVERIFY(replaceDocument.loadSynthetic(QStringLiteral("one two one")));
+    SearchController replaceSearch(&replaceDocument);
+    replaceSearch.openFind();
+    replaceSearch.setQuery(QStringLiteral("one"));
+    QTRY_VERIFY_WITH_TIMEOUT(!replaceSearch.scanning(), 2000);
+    QCOMPARE(replaceSearch.matchCount(), 2);
+    replaceSearch.setCursorOffset(0);
+    replaceSearch.setReplacement(QStringLiteral("1"));
+    replaceSearch.findNext();
+    QCOMPARE(replaceSearch.currentStart(), qint64(0));
+    replaceSearch.replaceCurrent();
+    QCOMPARE(replaceDocument.text(), QStringLiteral("1 two one"));
+    QVERIFY(replaceSearch.hasCurrentMatch());
+    QCOMPARE(replaceSearch.currentStart(), qint64(6));
+    QVERIFY(replaceDocument.undo());
+    QCOMPARE(replaceDocument.text(), QStringLiteral("one two one"));
+
+    TextDocument flagsDocument;
+    QVERIFY(flagsDocument.loadSynthetic(QStringLiteral("Cat cat cat_ cat2")));
+    SearchController flagsSearch(&flagsDocument);
+    flagsSearch.openFind();
+    flagsSearch.setQuery(QStringLiteral("cat"));
+    QTRY_VERIFY_WITH_TIMEOUT(!flagsSearch.scanning(), 2000);
+    QCOMPARE(flagsSearch.matchCount(), 4);
+    flagsSearch.setCaseSensitive(true);
+    QTRY_VERIFY_WITH_TIMEOUT(!flagsSearch.scanning(), 2000);
+    QCOMPARE(flagsSearch.matchCount(), 3);
+    flagsSearch.setCaseSensitive(false);
+    flagsSearch.setWholeWord(true);
+    QTRY_VERIFY_WITH_TIMEOUT(!flagsSearch.scanning(), 2000);
+    QCOMPARE(flagsSearch.matchCount(), 2);
+}
+
+void TestMnemora::searchControllerReplaceAllUndoRedo()
+{
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(QStringLiteral("a a a\n")));
+    SearchController search(&document);
+    search.openFind();
+    search.setQuery(QStringLiteral("a"));
+    search.setReplacement(QStringLiteral("bb"));
+    search.requestReplaceAll();
+    QTRY_VERIFY_WITH_TIMEOUT(search.replaceAllConfirmVisible(), 2000);
+    QCOMPARE(search.replaceAllCount(), 3);
+    search.cancelReplaceAll();
+    QVERIFY(!search.replaceAllConfirmVisible());
+    QCOMPARE(document.text(), QStringLiteral("a a a\n"));
+
+    search.requestReplaceAll();
+    QTRY_VERIFY_WITH_TIMEOUT(search.replaceAllConfirmVisible(), 2000);
+    QCOMPARE(search.replaceAllCount(), 3);
+    search.confirmReplaceAll();
+    QVERIFY(search.replaceAllRunning());
+    QVERIFY(document.isEditGroupActive());
+    QTRY_VERIFY_WITH_TIMEOUT(!search.replaceAllRunning(), 3000);
+    QVERIFY(!document.isEditGroupActive());
+    QCOMPARE(document.text(), QStringLiteral("bb bb bb\n"));
+    QVERIFY(document.isModified());
+
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), QStringLiteral("a a a\n"));
+    QVERIFY(!document.isModified());
+    QVERIFY(document.canRedo());
+    QVERIFY(document.redo());
+    QCOMPARE(document.text(), QStringLiteral("bb bb bb\n"));
+    QVERIFY(document.isModified());
+
+    TextDocument deleteDocument;
+    QVERIFY(deleteDocument.loadSynthetic(QStringLiteral("x1x2x")));
+    SearchController deleteSearch(&deleteDocument);
+    deleteSearch.openFind();
+    deleteSearch.setQuery(QStringLiteral("x"));
+    deleteSearch.setReplacement(QString());
+    deleteSearch.requestReplaceAll();
+    QTRY_VERIFY_WITH_TIMEOUT(deleteSearch.replaceAllConfirmVisible(), 2000);
+    QCOMPARE(deleteSearch.replaceAllCount(), 3);
+    deleteSearch.confirmReplaceAll();
+    QTRY_VERIFY_WITH_TIMEOUT(!deleteSearch.replaceAllRunning(), 3000);
+    QCOMPARE(deleteDocument.text(), QStringLiteral("12"));
+    QVERIFY(deleteDocument.undo());
+    QCOMPARE(deleteDocument.text(), QStringLiteral("x1x2x"));
+}
+
+void TestMnemora::searchControllerCancelReplaceAllRun()
+{
+    const QString original = QStringLiteral("foo bar ").repeated(40000);
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(original));
+    SearchController search(&document);
+    search.openFind();
+    search.setQuery(QStringLiteral("foo"));
+    search.setReplacement(QStringLiteral("x"));
+    search.requestReplaceAll();
+    QTRY_VERIFY_WITH_TIMEOUT(search.replaceAllConfirmVisible(), 3000);
+    QCOMPARE(search.replaceAllCount(), 40000);
+
+    search.confirmReplaceAll();
+    QTRY_VERIFY_WITH_TIMEOUT(search.replaceAllRunning() && document.isModified(), 2000);
+    search.cancelReplaceAllRun();
+    QVERIFY(!search.replaceAllRunning());
+    QVERIFY(!document.isEditGroupActive());
+    QCOMPARE(document.text(), original);
+    QVERIFY(!document.isModified());
+    QVERIFY(!document.canUndo());
+}
+
+void TestMnemora::searchControllerAsyncScanAndCancel()
+{
+    const QString needleText = QStringLiteral("needle ").repeated(1200000);
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(needleText));
+    SearchController search(&document);
+    search.openFind();
+    search.setQuery(QStringLiteral("needle"));
+    QVERIFY(search.scanning());
+
+    int loopTicks = 0;
+    QTimer ticker;
+    ticker.setInterval(0);
+    QObject::connect(&ticker, &QTimer::timeout, [&loopTicks] { ++loopTicks; });
+    ticker.start();
+    search.requestReplaceAll();
+    QTRY_VERIFY_WITH_TIMEOUT(search.replaceAllConfirmVisible(), 10000);
+    QVERIFY(loopTicks > 0);
+    QVERIFY(!search.scanning());
+    QCOMPARE(search.replaceAllCount(), 1200000);
+    search.cancelReplaceAll();
+    ticker.stop();
+
+    QTimer::singleShot(1, [&search] {
+        if (search.scanning())
+            search.setQuery(QStringLiteral("nothing"));
+    });
+    search.setQuery(QStringLiteral("nothing"));
+    QCOMPARE(search.query(), QStringLiteral("nothing"));
+    QTRY_VERIFY_WITH_TIMEOUT(!search.scanning(), 3000);
+    QCOMPARE(search.matchCount(), 0);
+    QVERIFY(!search.replaceAllConfirmVisible());
+}
+
+void TestMnemora::appControllerDocumentFacts()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString cppPath = dir.filePath(QStringLiteral("hello.cpp"));
+    QVERIFY(writeTextFile(cppPath, QByteArray("int x;\n")));
+    const QString unknownPath = dir.filePath(QStringLiteral("plain.unknown"));
+    QVERIFY(writeTextFile(unknownPath, QByteArray("hello\n")));
+    const QString scriptPath = dir.filePath(QStringLiteral("runme"));
+    QVERIFY(writeTextFile(scriptPath, QByteArray("#!/usr/bin/env python3\nprint(1)\n")));
+
+    Settings settings(dir.filePath(QStringLiteral("config/settings.json")));
+    AppController controller(&settings);
+    controller.selectFile(cppPath);
+    QVERIFY(controller.editorOpen());
+    QCOMPARE(controller.languageId(), QStringLiteral("cpp"));
+    QVERIFY(controller.highlightingEnabled());
+    QCOMPARE(controller.fileSizeBytes(), qint64(7));
+
+    QVERIFY(writeTextFile(cppPath, QByteArray("int x;\nint y;\n")));
+    QVERIFY(controller.reloadDocument());
+    QCOMPARE(controller.fileSizeBytes(), qint64(14));
+    QCOMPARE(controller.document()->lineCount(), 3);
+
+    controller.document()->edit(controller.document()->length(), 0, QStringLiteral("// end\n"));
+    QCOMPARE(controller.saveDocument(), 0);
+    QCOMPARE(controller.fileSizeBytes(), QFileInfo(cppPath).size());
+    QCOMPARE(controller.fileSizeBytes(), qint64(21));
+
+    controller.selectFile(unknownPath);
+    QCOMPARE(controller.languageId(), QStringLiteral("plain"));
+    QVERIFY(!controller.highlightingEnabled());
+
+    controller.selectFile(scriptPath);
+    QCOMPARE(controller.languageId(), QStringLiteral("python"));
+    QVERIFY(controller.highlightingEnabled());
+
+    const QString largePath = dir.filePath(QStringLiteral("large.cpp"));
+    QByteArray largeData(static_cast<qsizetype>(TextDocument::LargeFileThresholdBytes) + 1,
+                         'a');
+    QVERIFY(writeBytes(largePath, largeData));
+    controller.selectFile(largePath);
+    QVERIFY(controller.editorOpen());
+    QVERIFY(controller.document()->isLargeFileMode());
+    QCOMPARE(controller.languageId(), QStringLiteral("cpp"));
+    QVERIFY(!controller.highlightingEnabled());
+    QCOMPARE(controller.fileSizeBytes(), static_cast<qint64>(largeData.size()));
+}
+
+void TestMnemora::editorItemRevealSelectionAndCharacters()
+{
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(QStringLiteral("abc\n😀x")));
+    EditorItem editor;
+    editor.setDocument(&document);
+    editor.setSize(QSizeF(500, 300));
+
+    editor.revealRange(0, 3, false);
+    QCOMPARE(editor.selectedText(), QStringLiteral("abc"));
+    QCOMPARE(editor.selectionLength(), 3);
+    QCOMPARE(editor.selectionCharacters(), 3);
+
+    editor.revealRange(4, 2, false);
+    QCOMPARE(editor.selectedText(), QStringLiteral("😀"));
+    QCOMPARE(editor.selectionLength(), 2);
+    QCOMPARE(editor.selectionCharacters(), 1);
+
+    editor.revealRange(4, 3, false);
+    QCOMPARE(editor.selectedText(), QStringLiteral("😀x"));
+    QCOMPARE(editor.selectionCharacters(), 2);
+
+    editor.revealRange(0, 0, false);
+    QVERIFY(editor.selectedText().isEmpty());
+    QCOMPARE(editor.selectionLength(), 0);
+    QCOMPARE(editor.selectionCharacters(), 0);
+
+    editor.setLanguageId(QStringLiteral("cpp"));
+    QCOMPARE(editor.languageId(), QStringLiteral("cpp"));
+    QVariantMap colors;
+    colors.insert(QStringLiteral("keyword"), QColor(QStringLiteral("#123456")));
+    editor.setSyntaxColors(colors);
+    QCOMPARE(editor.syntaxColors().value(QStringLiteral("keyword")).value<QColor>(),
+             QColor(QStringLiteral("#123456")));
+
+    SearchController search(&document);
+    editor.setSearch(&search);
+    QCOMPARE(editor.search(), &search);
 }
 
 QTEST_MAIN(TestMnemora)

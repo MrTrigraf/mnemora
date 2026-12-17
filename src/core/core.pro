@@ -11,7 +11,7 @@ OBJECTS_DIR = $$OUT_PWD/obj
 MOC_DIR = $$OUT_PWD/moc
 RCC_DIR = $$OUT_PWD/rcc
 
-INCLUDEPATH += $$PWD $$PWD/../text $$PWD/../editor
+INCLUDEPATH += $$PWD $$PWD/../text $$PWD/../editor $$PWD/../syntax
 
 HEADERS += \
     appcontroller.h \
@@ -24,7 +24,12 @@ HEADERS += \
     ../text/fileio.h \
     ../text/piecetable.h \
     ../text/textdocument.h \
-    ../editor/editoritem.h
+    ../editor/editoritem.h \
+    ../editor/literalsearch.h \
+    ../editor/searchcontroller.h \
+    ../syntax/highlighter.h \
+    ../syntax/language.h \
+    ../syntax/lexer.h
 
 SOURCES += \
     appcontroller.cpp \
@@ -36,4 +41,14 @@ SOURCES += \
     ../text/fileio.cpp \
     ../text/piecetable.cpp \
     ../text/textdocument.cpp \
-    ../editor/editoritem.cpp
+    ../editor/editoritem.cpp \
+    ../editor/literalsearch.cpp \
+    ../editor/searchcontroller.cpp \
+    ../syntax/highlighter.cpp \
+    ../syntax/language.cpp \
+    ../syntax/lexer.cpp \
+    ../syntax/lexers_clike.cpp \
+    ../syntax/lexers_data.cpp \
+    ../syntax/lexers_markup.cpp \
+    ../syntax/lexers_script.cpp \
+    ../syntax/lexers_sql.cpp

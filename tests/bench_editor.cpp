@@ -1,3 +1,6 @@
+#include "highlighter.h"
+#include "language.h"
+#include "literalsearch.h"
 #include "textdocument.h"
 
 #include <QCoreApplication>
@@ -39,7 +42,7 @@ int main(int argc, char **argv)
         sizes = {1, 10, 50, 100};
 
     QTextStream out(stdout);
-    out << "size_mib\tchars\tlines\topen_ms\tedit50_ms\tviewport2000_ms\tserialize_ms\n";
+    out << "size_mib\tchars\tlines\topen_ms\tedit50_ms\tviewport2000_ms\tserialize_ms\tsearch_ms\thighlight_ms\n";
 
     for (int mib : sizes) {
         const qint64 target = static_cast<qint64>(mib) * 1024 * 1024;
@@ -73,14 +76,49 @@ int main(int argc, char **argv)
         document.serializeBytes(&serialized, true);
         const qreal serializeMs = static_cast<qreal>(timer.nsecsElapsed()) / 1e6;
 
-        if (checksum < 0 || serialized.isEmpty())
+        timer.restart();
+        const LiteralSearchScanner scanner(QStringLiteral("third"), true, false);
+        qint64 searchChecksum = 0;
+        const qint64 docLen = document.length();
+        const qint64 context = scanner.contextSize();
+        qint64 coreStart = 0;
+        qint64 nextAllowed = 0;
+        while (coreStart < docLen) {
+            const qint64 coreEnd = qMin(docLen, coreStart + LiteralSearchScanner::WindowSize);
+            const qint64 chunkBase = qMax<qint64>(0, coreStart - context);
+            const qint64 chunkEnd = qMin(docLen, coreEnd + context);
+            const QString chunk = document.slice(chunkBase, chunkEnd - chunkBase);
+            scanner.scanChunk(chunk, chunkBase, coreStart, coreEnd, &nextAllowed,
+                              [&searchChecksum](const LiteralSearchScanner::Match &match) {
+                                  searchChecksum += match.start;
+                                  return true;
+                              });
+            coreStart = coreEnd;
+            nextAllowed = qMax(nextAllowed, coreStart);
+        }
+        const qreal searchMs = static_cast<qreal>(timer.nsecsElapsed()) / 1e6;
+
+        timer.restart();
+        Highlighter highlighter;
+        highlighter.setDocument(&document);
+        highlighter.setLanguage(LanguageId::Cpp);
+        const int lastViewportLine = qMin(document.lineCount() - 1, 60);
+        highlighter.requestLines(0, lastViewportLine);
+        qint64 highlightChecksum = 0;
+        for (int line = 0; line <= lastViewportLine; ++line)
+            highlightChecksum += highlighter.tokensForLine(line).size();
+        const qreal highlightMs = static_cast<qreal>(timer.nsecsElapsed()) / 1e6;
+
+        if (checksum < 0 || serialized.isEmpty() || searchChecksum < 0 || highlightChecksum < 0)
             return 2;
 
         out << mib << '\t' << document.length() << '\t' << document.lineCount() << '\t'
             << QString::number(openMs, 'f', 1) << '\t'
             << QString::number(editMs, 'f', 1) << '\t'
             << QString::number(viewportMs, 'f', 2) << '\t'
-            << QString::number(serializeMs, 'f', 1) << '\n';
+            << QString::number(serializeMs, 'f', 1) << '\t'
+            << QString::number(searchMs, 'f', 2) << '\t'
+            << QString::number(highlightMs, 'f', 2) << '\n';
         out.flush();
     }
     return 0;

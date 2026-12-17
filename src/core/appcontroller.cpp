@@ -1,4 +1,5 @@
 #include "appcontroller.h"
+#include "language.h"
 #include "settings.h"
 
 #include <QFileInfo>
@@ -6,7 +7,8 @@
 #include <QVariantMap>
 
 AppController::AppController(Settings *settings, QObject *parent)
-    : QObject(parent), m_settings(settings), m_document(new TextDocument(this))
+    : QObject(parent), m_settings(settings), m_document(new TextDocument(this)),
+      m_search(new SearchController(m_document, this))
 {
     if (m_settings) {
         connect(m_settings, &Settings::recentFoldersChanged,
@@ -17,14 +19,47 @@ AppController::AppController(Settings *settings, QObject *parent)
             this, &AppController::editorStateChanged);
     connect(m_document, &TextDocument::undoStateChanged,
             this, &AppController::editorStateChanged);
-    connect(m_document, &TextDocument::metadataChanged,
-            this, &AppController::editorStateChanged);
+    connect(m_document, &TextDocument::metadataChanged, this, [this] {
+        emit editorStateChanged();
+        refreshDocumentFacts();
+    });
     connect(m_document, &TextDocument::externalStateChanged,
             this, &AppController::editorStateChanged);
     connect(m_document, &TextDocument::documentReset, this, [this] {
+        refreshDocumentFacts();
         emit documentChanged();
         emit editorStateChanged();
     });
+}
+
+void AppController::refreshDocumentFacts()
+{
+    QString languageId = QStringLiteral("plain");
+    bool highlightingEnabled = false;
+    qint64 fileSizeBytes = 0;
+
+    if (m_document) {
+        const QString path = m_document->filePath();
+        if (!path.isEmpty()) {
+            const QFileInfo info(path);
+            if (info.exists() && info.isFile())
+                fileSizeBytes = info.size();
+        }
+        const QString firstLine = m_document->lineCount() > 0 ? m_document->lineText(0)
+                                                               : QString();
+        const LanguageId language = LanguageRegistry::detect(path, firstLine);
+        languageId = LanguageRegistry::name(language);
+        highlightingEnabled = language != LanguageId::Plain && !m_document->isLargeFileMode();
+    }
+
+    if (m_languageId == languageId && m_highlightingEnabled == highlightingEnabled
+        && m_fileSizeBytes == fileSizeBytes) {
+        return;
+    }
+    m_languageId = languageId;
+    m_highlightingEnabled = highlightingEnabled;
+    m_fileSizeBytes = fileSizeBytes;
+    emit documentFactsChanged();
 }
 
 QStringList AppController::recentFolders() const
@@ -227,6 +262,10 @@ int AppController::saveDocument(int flags)
         setError(QStringLiteral("error.save_failed"), QStringLiteral("No open document."));
         return 4;
     }
+    if (m_search && (m_search->replaceAllRunning() || m_search->replaceAllConfirmVisible())) {
+        setError(QStringLiteral("error.save_failed"), QStringLiteral("Replace all is in progress."));
+        return 4;
+    }
 
     FileIO::SaveOptions options;
     options.allowInPlace = (flags & SaveAllowInPlace) != 0;
@@ -237,6 +276,7 @@ int AppController::saveDocument(int flags)
     switch (outcome.status) {
     case TextDocument::SaveStatus::Ok:
         clearErrorInternal();
+        refreshDocumentFacts();
         emit editorStateChanged();
         return 0;
     case TextDocument::SaveStatus::Conflict:
@@ -264,6 +304,7 @@ bool AppController::reloadDocument()
         return false;
     }
     clearErrorInternal();
+    refreshDocumentFacts();
     emit editorStateChanged();
     return true;
 }

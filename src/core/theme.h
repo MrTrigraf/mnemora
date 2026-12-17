@@ -6,6 +6,7 @@
 #include <QObject>
 #include <QString>
 #include <QTimer>
+#include <QVariantMap>
 
 class Theme : public QObject {
     Q_OBJECT
@@ -14,6 +15,7 @@ class Theme : public QObject {
     Q_PROPERTY(QString warning READ warning NOTIFY changed)
     Q_PROPERTY(bool usingFallback READ usingFallback NOTIFY changed)
     Q_PROPERTY(bool light READ light NOTIFY changed)
+    Q_PROPERTY(QVariantMap syntaxColors READ syntaxColors NOTIFY changed)
 
     Q_PROPERTY(QColor background READ background NOTIFY changed)
     Q_PROPERTY(QColor surface READ surface NOTIFY changed)
@@ -47,6 +49,7 @@ public:
     QString warning() const { return m_warning; }
     bool usingFallback() const { return m_usingFallback; }
     bool light() const { return m_light; }
+    QVariantMap syntaxColors() const;
 
     QColor background() const { return role(QStringLiteral("background")); }
     QColor surface() const { return role(QStringLiteral("surface")); }

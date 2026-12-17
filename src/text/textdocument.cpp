@@ -128,6 +128,8 @@ void TextDocument::resetFromDecoded(const QByteArray &originalBytes,
     m_undo.clear();
     m_undoIndex = 0;
     m_savedIndex = 0;
+    m_editGroupActive = false;
+    m_groupChanges.clear();
     m_watching = !m_path.isEmpty();
 
     rearmWatch();
@@ -218,6 +220,20 @@ void TextDocument::notifyAfterBufferChange()
     emit modifiedChanged();
 }
 
+void TextDocument::trimUndoHistory()
+{
+    if (m_undo.size() <= MaxUndoEntries)
+        return;
+    const int drop = m_undo.size() - MaxUndoEntries;
+    m_undo.remove(0, drop);
+    m_undoIndex -= drop;
+    if (m_savedIndex >= 0) {
+        m_savedIndex -= drop;
+        if (m_savedIndex < 0)
+            m_savedIndex = -1;
+    }
+}
+
 void TextDocument::edit(qint64 pos, qint64 removeLength, const QString &insertText)
 {
     if (pos < 0)
@@ -235,26 +251,24 @@ void TextDocument::edit(qint64 pos, qint64 removeLength, const QString &insertTe
 
     const QString removed = m_buffer.slice(pos, removeLength);
     applyPieceEdit(pos, removeLength, normalizedInsert);
+    const Change change{pos, removed, normalizedInsert};
 
-    if (m_undoIndex < m_undo.size()) {
-        if (m_savedIndex > m_undoIndex)
-            m_savedIndex = -1;
-        m_undo.resize(m_undoIndex);
-    }
-    m_undo.append(Change{pos, removed, normalizedInsert});
-    ++m_undoIndex;
-
-    if (m_undo.size() > MaxUndoEntries) {
-        const int drop = m_undo.size() - MaxUndoEntries;
-        m_undo.remove(0, drop);
-        m_undoIndex -= drop;
-        if (m_savedIndex >= 0) {
-            m_savedIndex -= drop;
-            if (m_savedIndex < 0)
+    if (m_editGroupActive) {
+        m_groupChanges.append(change);
+    } else {
+        if (m_undoIndex < m_undo.size()) {
+            if (m_savedIndex > m_undoIndex)
                 m_savedIndex = -1;
+            m_undo.resize(m_undoIndex);
         }
+        EditEntry entry;
+        entry.changes.append(change);
+        m_undo.append(entry);
+        ++m_undoIndex;
+        trimUndoHistory();
     }
 
+    emit contentInvalidatedFrom(pos);
     notifyAfterBufferChange();
 }
 
@@ -262,8 +276,14 @@ bool TextDocument::undo()
 {
     if (!canUndo())
         return false;
-    const Change &change = m_undo.at(--m_undoIndex);
-    applyPieceEdit(change.pos, change.inserted.size(), change.removed);
+    const EditEntry &entry = m_undo.at(--m_undoIndex);
+    qint64 minPos = entry.changes.isEmpty() ? 0 : entry.changes.first().pos;
+    for (int i = entry.changes.size() - 1; i >= 0; --i) {
+        const Change &change = entry.changes.at(i);
+        minPos = qMin(minPos, change.pos);
+        applyPieceEdit(change.pos, change.inserted.size(), change.removed);
+    }
+    emit contentInvalidatedFrom(minPos);
     notifyAfterBufferChange();
     return true;
 }
@@ -272,10 +292,75 @@ bool TextDocument::redo()
 {
     if (!canRedo())
         return false;
-    const Change &change = m_undo.at(m_undoIndex++);
-    applyPieceEdit(change.pos, change.removed.size(), change.inserted);
+    const EditEntry &entry = m_undo.at(m_undoIndex++);
+    qint64 minPos = entry.changes.isEmpty() ? 0 : entry.changes.first().pos;
+    for (const Change &change : entry.changes) {
+        minPos = qMin(minPos, change.pos);
+        applyPieceEdit(change.pos, change.removed.size(), change.inserted);
+    }
+    emit contentInvalidatedFrom(minPos);
     notifyAfterBufferChange();
     return true;
+}
+
+void TextDocument::beginEditGroup()
+{
+    if (m_editGroupActive)
+        return;
+    m_editGroupActive = true;
+    m_groupChanges.clear();
+    emit undoStateChanged();
+}
+
+void TextDocument::endEditGroup()
+{
+    if (!m_editGroupActive)
+        return;
+
+    if (m_groupChanges.isEmpty()) {
+        m_editGroupActive = false;
+        emit undoStateChanged();
+        return;
+    }
+
+    if (m_undoIndex < m_undo.size()) {
+        if (m_savedIndex > m_undoIndex)
+            m_savedIndex = -1;
+        m_undo.resize(m_undoIndex);
+    }
+    EditEntry entry;
+    entry.changes = m_groupChanges;
+    m_groupChanges.clear();
+    m_undo.append(entry);
+    ++m_undoIndex;
+    m_editGroupActive = false;
+    trimUndoHistory();
+    emit undoStateChanged();
+    emit modifiedChanged();
+}
+
+void TextDocument::cancelEditGroup()
+{
+    if (!m_editGroupActive)
+        return;
+
+    const QVector<Change> changes = m_groupChanges;
+    m_groupChanges.clear();
+    m_editGroupActive = false;
+
+    if (changes.isEmpty()) {
+        emit undoStateChanged();
+        return;
+    }
+
+    qint64 minPos = changes.first().pos;
+    for (int i = changes.size() - 1; i >= 0; --i) {
+        const Change &change = changes.at(i);
+        minPos = qMin(minPos, change.pos);
+        applyPieceEdit(change.pos, change.inserted.size(), change.removed);
+    }
+    emit contentInvalidatedFrom(minPos);
+    notifyAfterBufferChange();
 }
 
 TextDocument::SaveOutcome TextDocument::serializeBytes(QByteArray *out, bool allowNormalizeMixed) const

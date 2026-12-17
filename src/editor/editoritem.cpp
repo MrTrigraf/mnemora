@@ -1,4 +1,7 @@
 #include "editoritem.h"
+#include "highlighter.h"
+#include "lexer.h"
+#include "searchcontroller.h"
 #include "textdocument.h"
 
 #include <QClipboard>
@@ -10,6 +13,7 @@
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QVariantMap>
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
@@ -26,6 +30,9 @@ EditorItem::EditorItem(QQuickItem *parent)
     setCursor(Qt::IBeamCursor);
     setOpaquePainting(true);
     setAntialiasing(true);
+
+    m_highlighter = new Highlighter(this);
+    connect(m_highlighter, &Highlighter::updated, this, [this] { update(); });
 
     m_blinkTimer.setInterval(530);
     connect(&m_blinkTimer, &QTimer::timeout, this, [this] {
@@ -45,6 +52,8 @@ void EditorItem::setDocument(TextDocument *document)
         disconnect(m_document, nullptr, this, nullptr);
 
     m_document = document;
+    if (m_highlighter)
+        m_highlighter->setDocument(document);
     if (m_document) {
         connect(m_document, &TextDocument::contentChanged, this, &EditorItem::onContentChanged);
         connect(m_document, &TextDocument::documentReset, this, &EditorItem::onDocumentReset);
@@ -106,8 +115,72 @@ MNEMORA_EDITOR_COLOR_PROPERTY(setForegroundColor, m_foregroundColor)
 MNEMORA_EDITOR_COLOR_PROPERTY(setSelectionColor, m_selectionColor)
 MNEMORA_EDITOR_COLOR_PROPERTY(setCaretColor, m_caretColor)
 MNEMORA_EDITOR_COLOR_PROPERTY(setCurrentLineColor, m_currentLineColor)
+MNEMORA_EDITOR_COLOR_PROPERTY(setMatchColor, m_matchColor)
+MNEMORA_EDITOR_COLOR_PROPERTY(setCurrentMatchColor, m_currentMatchColor)
 
 #undef MNEMORA_EDITOR_COLOR_PROPERTY
+
+void EditorItem::setLanguage(LanguageId language)
+{
+    const QString name = LanguageRegistry::name(language);
+    if (m_languageId == language && m_languageIdName == name)
+        return;
+    m_languageId = language;
+    m_languageIdName = name;
+    if (m_highlighter)
+        m_highlighter->setLanguage(language);
+    emit languageChanged();
+    update();
+}
+
+void EditorItem::setLanguageId(const QString &id)
+{
+    setLanguage(LanguageRegistry::fromName(id));
+}
+
+QVariantMap EditorItem::syntaxColors() const
+{
+    return m_syntaxColorsMap;
+}
+
+void EditorItem::setSyntaxColors(const QVariantMap &colors)
+{
+    if (m_syntaxColorsMap == colors)
+        return;
+    m_syntaxColorsMap = colors;
+    m_syntaxColors.clear();
+    for (auto it = colors.constBegin(); it != colors.constEnd(); ++it) {
+        QString key = it.key();
+        if (key.startsWith(QStringLiteral("syntax.")))
+            key = key.mid(7);
+        QColor color;
+        if (it.value().canConvert<QColor>())
+            color = it.value().value<QColor>();
+        else
+            color = QColor(it.value().toString());
+        if (color.isValid())
+            m_syntaxColors.insert(key, color);
+    }
+    emit syntaxColorsChanged();
+    update();
+}
+
+void EditorItem::setSearch(SearchController *search)
+{
+    if (m_search == search)
+        return;
+    if (m_search)
+        disconnect(m_search, nullptr, this, nullptr);
+    m_search = search;
+    if (m_search) {
+        connect(m_search, &SearchController::highlightsChanged, this, [this] { update(); });
+        connect(m_search, &SearchController::matchActivated, this,
+                [this](qint64 start, qint64 length) { revealRange(start, length, false); });
+        m_search->setCursorOffset(m_cursor);
+    }
+    emit searchChanged();
+    update();
+}
 
 qreal EditorItem::contentHeight() const
 {
@@ -161,6 +234,8 @@ void EditorItem::resetView()
     emit scrollChanged();
     emit layoutChanged();
     emit cursorChanged();
+    if (m_search)
+        m_search->setCursorOffset(0);
     update();
 }
 
@@ -190,6 +265,8 @@ void EditorItem::onContentChanged()
 
 void EditorItem::updateCursorMetrics()
 {
+    if (m_search)
+        m_search->setCursorOffset(m_cursor);
     emit cursorChanged();
 }
 
@@ -229,6 +306,57 @@ int EditorItem::selectionLength() const
     if (!m_document)
         return 0;
     return static_cast<int>(selectionEnd() - selectionStart());
+}
+
+int EditorItem::selectionCharacters() const
+{
+    if (!m_document)
+        return 0;
+    const qint64 start = selectionStart();
+    const qint64 end = selectionEnd();
+    if (end <= start)
+        return 0;
+    const QString text = m_document->slice(start, end - start);
+    int count = 0;
+    for (qsizetype i = 0; i < text.size(); ++i) {
+        if (text.at(i).isHighSurrogate() && i + 1 < text.size()
+            && text.at(i + 1).isLowSurrogate()) {
+            ++i;
+        }
+        ++count;
+    }
+    return count;
+}
+
+QString EditorItem::selectedText() const
+{
+    if (!m_document)
+        return {};
+    const qint64 start = selectionStart();
+    const qint64 end = selectionEnd();
+    if (end <= start)
+        return {};
+    return m_document->slice(start, end - start);
+}
+
+void EditorItem::revealRange(qint64 start, qint64 length, bool focusEditor)
+{
+    if (!m_document)
+        return;
+    const qint64 docLength = m_document->length();
+    start = qBound<qint64>(0, start, docLength);
+    const qint64 end = qBound<qint64>(start, start + qMax<qint64>(0, length), docLength);
+    m_anchor = start;
+    m_cursor = end;
+    m_preedit.clear();
+    ensureCursorVisible();
+    updateCursorMetrics();
+    restartBlink();
+    update();
+    if (focusEditor) {
+        forceActiveFocus(Qt::OtherFocusReason);
+        restartBlink();
+    }
 }
 
 qint64 EditorItem::selectionStart() const
@@ -850,6 +978,17 @@ QVariant EditorItem::inputMethodQuery(Qt::InputMethodQuery query) const
     }
 }
 
+QColor EditorItem::colorForToken(int kind) const
+{
+    const TokenKind tokenKind = static_cast<TokenKind>(kind);
+    if (tokenKind == TokenKind::Default)
+        return m_foregroundColor;
+    const auto it = m_syntaxColors.constFind(tokenKindName(tokenKind));
+    if (it != m_syntaxColors.constEnd() && it.value().isValid())
+        return it.value();
+    return m_foregroundColor;
+}
+
 void EditorItem::drawLine(QPainter *painter, int line, qint64 selStart, qint64 selEnd)
 {
     if (!m_document)
@@ -866,6 +1005,26 @@ void EditorItem::drawLine(QPainter *painter, int line, qint64 selStart, qint64 s
     const qreal y = topPadding() + static_cast<qreal>(line) * m_lineHeight - m_scrollY;
     const qreal baseline = y + (m_lineHeight - metrics.height()) / 2.0 + metrics.ascent();
 
+    if (m_search && m_search->active()) {
+        const QVector<LiteralSearchScanner::Match> matches = m_search->matchesForLine(line);
+        for (const LiteralSearchScanner::Match &match : matches) {
+            const qint64 from = qMax(match.start, lineStart);
+            const qint64 to = qMin(match.start + match.length, lineEnd);
+            if (to <= from)
+                continue;
+            const qint64 fromCol = qBound<qint64>(0, from - lineStart, lineText.size());
+            const qint64 toCol = qBound<qint64>(fromCol, to - lineStart, lineText.size());
+            const qreal left = x0 + columnX(lineText, fromCol);
+            const qreal right = x0 + columnX(lineText, toCol);
+            const bool current = m_search->hasCurrentMatch()
+                                 && m_search->currentStart() == match.start
+                                 && m_search->currentLength() == match.length;
+            painter->fillRect(QRectF(left, y + 2.0, qMax<qreal>(2.0, right - left),
+                                     m_lineHeight - 4.0),
+                              current ? m_currentMatchColor : m_matchColor);
+        }
+    }
+
     if (selEnd > selStart && selEnd > lineStart && selStart < nextStart) {
         const qint64 from = qMax(selStart, lineStart);
         const qint64 to = qMin(selEnd, nextStart);
@@ -881,8 +1040,42 @@ void EditorItem::drawLine(QPainter *painter, int line, qint64 selStart, qint64 s
         }
     }
 
-    painter->setPen(m_foregroundColor);
-    painter->drawText(QPointF(x0, baseline), display);
+    QVector<Token> tokens;
+    if (m_highlighter)
+        tokens = m_highlighter->tokensForLine(line);
+
+    if (tokens.isEmpty()) {
+        painter->setPen(m_foregroundColor);
+        painter->drawText(QPointF(x0, baseline), display);
+        return;
+    }
+
+    const auto drawSegment = [&](int sourceStart, int sourceEnd, const QColor &color) {
+        sourceStart = qBound(0, sourceStart, lineText.size());
+        sourceEnd = qBound(sourceStart, sourceEnd, lineText.size());
+        if (sourceEnd <= sourceStart)
+            return;
+        const qsizetype displayStart = displayColumn(lineText, sourceStart);
+        const qsizetype displayEnd = displayColumn(lineText, sourceEnd);
+        if (displayEnd <= displayStart)
+            return;
+        const qreal x = x0 + metrics.horizontalAdvance(display.left(displayStart));
+        painter->setPen(color);
+        painter->drawText(QPointF(x, baseline), display.mid(displayStart, displayEnd - displayStart));
+    };
+
+    int sourcePos = 0;
+    for (const Token &token : tokens) {
+        const int tokenStart = qBound(0, token.start, lineText.size());
+        const int tokenEnd = qBound(tokenStart, token.start + token.length, lineText.size());
+        if (tokenStart > sourcePos)
+            drawSegment(sourcePos, tokenStart, m_foregroundColor);
+        if (tokenEnd > tokenStart)
+            drawSegment(tokenStart, tokenEnd, colorForToken(static_cast<int>(token.kind)));
+        sourcePos = qMax(sourcePos, tokenEnd);
+    }
+    if (sourcePos < lineText.size())
+        drawSegment(sourcePos, lineText.size(), m_foregroundColor);
 }
 
 void EditorItem::paint(QPainter *painter)
@@ -897,6 +1090,8 @@ void EditorItem::paint(QPainter *painter)
     const int firstLine = qMax(0, static_cast<int>(std::floor(m_scrollY / m_lineHeight)) - 1);
     const int lastLine = qMin(m_document->lineCount() - 1,
                               static_cast<int>(std::ceil((m_scrollY + height()) / m_lineHeight)) + 1);
+    if (m_highlighter && lastLine >= firstLine)
+        m_highlighter->requestLines(firstLine, lastLine);
     const qint64 selStart = selectionStart();
     const qint64 selEnd = selectionEnd();
     const int caretLine = m_document->lineForOffset(m_cursor);
