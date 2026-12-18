@@ -20,9 +20,8 @@ optdepends=(
   'glib2: trash via gio'
 )
 makedepends=('gcc' 'make')
-_repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-_commit="$(git -C "$_repo_root" rev-parse HEAD)"
-source=("$pkgname::git+file://$_repo_root#commit=$_commit")
+_commit=cd6bc339234c482b99014a4a154ea3f2718ff78f
+source=("$pkgname::git+$url.git#commit=$_commit")
 sha256sums=('SKIP')
 
 build() {
