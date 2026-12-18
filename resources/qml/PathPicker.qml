@@ -1029,12 +1029,15 @@ Rectangle {
                                     return
                                 root.activateSelection()
                                 event.accepted = true
-                            } else if (event.key === Qt.Key_Backspace && fileFilterField.text.length === 0) {
-                                if (command)
-                                    return
-                                root.goUp()
-                                event.accepted = true
                             }
+                        }
+                        onEmptyBackspacePressed: function(event) {
+                            const mods = event.modifiers
+                            const command = mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)
+                            if (command)
+                                return
+                            root.goUp()
+                            event.accepted = true
                         }
                     }
 
