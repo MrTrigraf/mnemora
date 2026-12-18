@@ -440,6 +440,17 @@ void TestMnemora::fileBrowserNavigatesAndCreatesFolder()
              QStringLiteral("child"));
     QVERIFY(browser.entries().first().toMap().value(QStringLiteral("isDir")).toBool());
 
+    const QString child = QFileInfo(dir.filePath(QStringLiteral("parent/child"))).canonicalFilePath();
+    browser.setPreviewPath(child);
+    QCOMPARE(browser.previewPath(), child);
+    QVERIFY(browser.previewErrorKey().isEmpty());
+    QVERIFY(browser.previewEntries().isEmpty());
+    QVERIFY(writeTextFile(child + QStringLiteral("/inside.txt"), "y"));
+    browser.refresh();
+    QCOMPARE(browser.previewEntries().size(), 1);
+    QCOMPARE(browser.previewEntries().first().toMap().value(QStringLiteral("name")).toString(),
+             QStringLiteral("inside.txt"));
+
     QCOMPARE(browser.createFolder(QStringLiteral("new-dir")), QString());
     QVERIFY(QFileInfo(browser.currentPath() + QStringLiteral("/new-dir")).isDir());
     QCOMPARE(browser.createFolder(QStringLiteral("new-dir")), QStringLiteral("error.vault.name_exists"));
@@ -451,6 +462,30 @@ void TestMnemora::fileBrowserNavigatesAndCreatesFolder()
     QCOMPARE(browser.currentName(), QStringLiteral("parent"));
     QVERIFY(browser.setPath(dir.filePath(QStringLiteral("parent/file.txt"))));
     QCOMPARE(browser.currentName(), QStringLiteral("parent"));
+
+    const QString home = QFileInfo(QDir::homePath()).canonicalFilePath();
+    QVERIFY(browser.setPath(home));
+    QVERIFY(!browser.breadcrumbs().isEmpty());
+    QCOMPARE(browser.breadcrumbs().first().toMap().value(QStringLiteral("name")).toString(),
+             QStringLiteral("~"));
+    QCOMPARE(QFileInfo(browser.breadcrumbs().first().toMap().value(QStringLiteral("path")).toString())
+                 .canonicalFilePath(), home);
+    QCOMPARE(browser.columns().size(), browser.breadcrumbs().size());
+    QCOMPARE(QFileInfo(browser.columns().first().toMap().value(QStringLiteral("path")).toString())
+                 .canonicalFilePath(), home);
+
+    QVERIFY(browser.goTyped(QStringLiteral("~")));
+    QCOMPARE(browser.currentPath(), home);
+    QVERIFY(browser.takeTypedSelection().isEmpty());
+    QVERIFY(browser.goTyped(QStringLiteral("~/")));
+    QCOMPARE(browser.currentPath(), home);
+    const QString typedFile = dir.filePath(QStringLiteral("parent/file.txt"));
+    QVERIFY(browser.goTyped(typedFile));
+    QCOMPARE(browser.currentPath(), QFileInfo(dir.filePath(QStringLiteral("parent"))).canonicalFilePath());
+    QCOMPARE(QFileInfo(browser.takeTypedSelection()).canonicalFilePath(),
+             QFileInfo(typedFile).canonicalFilePath());
+    QVERIFY(!browser.goTyped(dir.filePath(QStringLiteral("parent/missing"))));
+    QCOMPARE(browser.errorKey(), QStringLiteral("error.folder_not_found"));
 }
 
 void TestMnemora::settingsRecentFoldersPersist()

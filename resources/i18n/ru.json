@@ -22,6 +22,7 @@
   "placeholder.stage_clone": "Клонирование репозитория появится на этапе 7.",
   "error.file_not_found": "Файл не найден или не является обычным файлом.",
   "error.folder_not_found": "Папка не найдена.",
+  "error.folder_access": "Нет доступа к папке.",
   "error.recent_missing": "Последняя папка больше не существует и удалена из списка.",
   "error.binary_file": "Файл похож на двоичный и не может быть открыт как текст.",
   "error.decode_failed": "Не удалось декодировать файл в выбранной кодировке.",
@@ -312,5 +313,9 @@
   "picker.vault_new_folder": "Новая папка хранилища",
   "picker.create_open": "Создать и открыть",
   "picker.chooser": "Выбор папки",
-  "picker.new_folder_hint": "Новая папка в текущем расположении"
+  "picker.new_folder_hint": "Новая папка в текущем расположении",
+  "picker.hint": "↑↓ — выбор · Enter — открыть · Ctrl+Enter — выбрать · Esc — закрыть",
+  "picker.path_placeholder": "Папка или путь к файлу",
+  "picker.back": "Назад",
+  "picker.forward": "Вперёд"
 }

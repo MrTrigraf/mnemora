@@ -152,16 +152,8 @@ ApplicationWindow {
         return ""
     }
 
-    function initialPickerDir() {
-        if (controller.document && controller.document.filePath.length > 0)
-            return controller.document.filePath.substring(0, controller.document.filePath.lastIndexOf("/")) || "/"
-        if (controller.vaultOpen)
-            return controller.vault.rootPath
-        return homePath
-    }
-
     function openFilePicker() {
-        picker.open("file", translator.t("dialog.open_file"), translator.t("dialog.open"), initialPickerDir())
+        picker.open("file", translator.t("dialog.open_file"), translator.t("dialog.open"), homePath)
     }
 
     function openFolderPicker() {

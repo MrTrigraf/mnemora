@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QStandardPaths>
+#include <QUrl>
 #include <algorithm>
 
 FileBrowser::FileBrowser(QObject *parent) : QObject(parent)
@@ -21,29 +22,91 @@ QString FileBrowser::currentName() const
     return QFileInfo(m_currentPath).fileName();
 }
 
+void FileBrowser::setErrorKey(const QString &key)
+{
+    if (m_errorKey == key)
+        return;
+    m_errorKey = key;
+    emit errorChanged();
+}
+
 bool FileBrowser::setPath(const QString &path)
 {
-    if (path.isEmpty())
+    if (path.isEmpty()) {
+        setErrorKey(QStringLiteral("error.folder_not_found"));
         return false;
+    }
     QFileInfo info(path);
-    if (!info.exists())
+    if (!info.exists()) {
+        setErrorKey(QStringLiteral("error.folder_not_found"));
         return false;
+    }
     if (!info.isDir()) {
         info = QFileInfo(info.absolutePath());
-        if (!info.exists() || !info.isDir())
+        if (!info.exists() || !info.isDir()) {
+            setErrorKey(QStringLiteral("error.folder_not_found"));
             return false;
+        }
+    }
+    if (!info.isReadable()) {
+        setErrorKey(QStringLiteral("error.folder_access"));
+        return false;
     }
     const QString canonical = info.canonicalFilePath().isEmpty()
                                   ? QDir::cleanPath(info.absoluteFilePath())
                                   : info.canonicalFilePath();
+    setErrorKey({});
     if (canonical == m_currentPath) {
         refresh();
         return true;
     }
     m_currentPath = canonical;
+    clearPreview();
     rebuild();
     emit pathChanged();
     return true;
+}
+
+bool FileBrowser::goTyped(const QString &text)
+{
+    m_typedSelection.clear();
+    QString typed = text.trimmed();
+    if (typed.startsWith(QStringLiteral("file://")))
+        typed = QUrl(typed).toLocalFile();
+    if (typed.isEmpty()) {
+        setErrorKey(QStringLiteral("error.folder_not_found"));
+        return false;
+    }
+    const QString home = QDir::homePath();
+    if (typed == QStringLiteral("~")) {
+        typed = home;
+    } else if (typed.startsWith(QStringLiteral("~/"))) {
+        typed = home + typed.mid(1);
+    } else if (!typed.startsWith(QLatin1Char('/'))) {
+        const QString base = m_currentPath.isEmpty() ? home : m_currentPath;
+        typed = QDir(base).filePath(typed);
+    }
+    const QString clean = QDir::cleanPath(typed);
+    const QFileInfo info(clean);
+    if (info.exists() && info.isDir())
+        return setPath(clean);
+    if (info.exists() && info.isFile()) {
+        const QString parent = info.absolutePath();
+        const QString name = info.fileName();
+        if (!setPath(parent))
+            return false;
+        m_typedSelection = QFileInfo(QDir(m_currentPath).filePath(name)).absoluteFilePath();
+        return true;
+    }
+    setErrorKey(QStringLiteral("error.folder_not_found"));
+    return false;
+}
+
+QString FileBrowser::takeTypedSelection()
+{
+    const QString path = m_typedSelection;
+    m_typedSelection.clear();
+    return path;
 }
 
 void FileBrowser::goUp()
@@ -53,10 +116,14 @@ void FileBrowser::goUp()
     QDir dir(m_currentPath);
     if (!dir.cdUp())
         return;
-    const QString parent = dir.absolutePath();
+    const QString parent = QFileInfo(dir.absolutePath()).canonicalFilePath().isEmpty()
+                               ? QDir::cleanPath(dir.absolutePath())
+                               : QFileInfo(dir.absolutePath()).canonicalFilePath();
     if (parent == m_currentPath)
         return;
+    setErrorKey({});
     m_currentPath = parent;
+    clearPreview();
     rebuild();
     emit pathChanged();
 }
@@ -64,7 +131,64 @@ void FileBrowser::goUp()
 void FileBrowser::refresh()
 {
     rebuild();
+    refreshPreview();
     emit pathChanged();
+}
+
+void FileBrowser::clearPreview()
+{
+    if (m_previewPath.isEmpty() && m_previewEntries.isEmpty() && m_previewErrorKey.isEmpty())
+        return;
+    m_previewPath.clear();
+    m_previewEntries.clear();
+    m_previewErrorKey.clear();
+    emit previewChanged();
+}
+
+void FileBrowser::refreshPreview()
+{
+    if (m_previewPath.isEmpty())
+        return;
+    const QFileInfo info(m_previewPath);
+    if (!info.exists() || !info.isDir()) {
+        clearPreview();
+        return;
+    }
+    const QString nextError = info.isReadable() ? QString() : QStringLiteral("error.folder_access");
+    const QVariantList nextEntries = nextError.isEmpty() ? readEntries(m_previewPath) : QVariantList();
+    if (nextError == m_previewErrorKey && nextEntries == m_previewEntries)
+        return;
+    m_previewErrorKey = nextError;
+    m_previewEntries = nextEntries;
+    emit previewChanged();
+}
+
+void FileBrowser::setPreviewPath(const QString &path)
+{
+    QString nextPath;
+    QString nextError;
+    if (!path.isEmpty()) {
+        const QFileInfo info(path);
+        if (info.exists() && info.isDir()) {
+            nextPath = info.canonicalFilePath().isEmpty()
+                           ? QDir::cleanPath(info.absoluteFilePath())
+                           : info.canonicalFilePath();
+            if (!info.isReadable())
+                nextError = QStringLiteral("error.folder_access");
+        } else {
+            nextError = QStringLiteral("error.folder_not_found");
+        }
+    }
+    const QVariantList nextEntries = !nextPath.isEmpty() && nextError.isEmpty()
+                                         ? readEntries(nextPath)
+                                         : QVariantList();
+    if (m_previewPath == nextPath && m_previewEntries == nextEntries
+        && m_previewErrorKey == nextError)
+        return;
+    m_previewPath = nextPath;
+    m_previewEntries = nextEntries;
+    m_previewErrorKey = nextError;
+    emit previewChanged();
 }
 
 QString FileBrowser::createFolder(const QString &name)
@@ -74,8 +198,8 @@ QString FileBrowser::createFolder(const QString &name)
         return QStringLiteral("error.vault.invalid_name");
     if (m_currentPath.isEmpty())
         return QStringLiteral("error.vault.create_failed");
-    const QString target = m_currentPath + QLatin1Char('/') + trimmed;
-    if (QFileInfo::exists(target))
+    const QString target = QDir(m_currentPath).filePath(trimmed);
+    if (VaultUtils::entryExists(target))
         return QStringLiteral("error.vault.name_exists");
     if (!QDir().mkpath(target))
         return QStringLiteral("error.vault.create_failed");
@@ -87,35 +211,50 @@ void FileBrowser::rebuild()
 {
     m_entries.clear();
     m_breadcrumbs.clear();
-
-    QVariantMap rootCrumb;
-    rootCrumb.insert(QStringLiteral("name"), QStringLiteral("/"));
-    rootCrumb.insert(QStringLiteral("path"), QStringLiteral("/"));
-    m_breadcrumbs.append(rootCrumb);
-
-    if (m_currentPath.isEmpty() || m_currentPath == QStringLiteral("/")) {
-        // Root breadcrumb already added.
-    } else {
-        QString accumulated;
-        const QStringList parts = m_currentPath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
-        for (const QString &part : parts) {
-            accumulated += QLatin1Char('/') + part;
-            QVariantMap crumb;
-            crumb.insert(QStringLiteral("name"), part);
-            crumb.insert(QStringLiteral("path"), accumulated);
-            m_breadcrumbs.append(crumb);
-        }
-    }
+    m_columns.clear();
 
     if (m_currentPath.isEmpty())
         return;
 
-    m_columns.clear();
+    auto appendCrumb = [this](const QString &name, const QString &path) {
+        QVariantMap crumb;
+        crumb.insert(QStringLiteral("name"), name);
+        crumb.insert(QStringLiteral("path"), path);
+        m_breadcrumbs.append(crumb);
+    };
+
+    const QString homeInfoPath = QDir::homePath();
+    const QFileInfo homeInfo(homeInfoPath);
+    const QString home = homeInfo.canonicalFilePath().isEmpty()
+                             ? QDir::cleanPath(homeInfo.absoluteFilePath())
+                             : homeInfo.canonicalFilePath();
+
+    if (m_currentPath == home || m_currentPath.startsWith(home + QLatin1Char('/'))) {
+        appendCrumb(QStringLiteral("~"), home);
+        if (m_currentPath != home) {
+            QString accumulated = home;
+            const QString relative = m_currentPath.mid(home.size() + 1);
+            const QStringList parts = relative.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            for (const QString &part : parts) {
+                accumulated += QLatin1Char('/') + part;
+                appendCrumb(part, accumulated);
+            }
+        }
+    } else {
+        appendCrumb(QStringLiteral("/"), QStringLiteral("/"));
+        if (m_currentPath != QStringLiteral("/")) {
+            QString accumulated;
+            const QStringList parts = m_currentPath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            for (const QString &part : parts) {
+                accumulated += QLatin1Char('/') + part;
+                appendCrumb(part, accumulated);
+            }
+        }
+    }
+
     for (int i = 0; i < m_breadcrumbs.size(); ++i) {
         const QVariantMap crumb = m_breadcrumbs.at(i).toMap();
         const QString path = crumb.value(QStringLiteral("path")).toString();
-        if (i == 0 && path == QStringLiteral("/") && m_breadcrumbs.size() > 1)
-            continue;
         QVariantMap column;
         column.insert(QStringLiteral("path"), path);
         column.insert(QStringLiteral("name"), crumb.value(QStringLiteral("name")));
@@ -139,7 +278,7 @@ QVariantList FileBrowser::readEntries(const QString &path) const
     QDir dir(path);
     if (!dir.exists())
         return result;
-    QFileInfoList infos = dir.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Readable,
+    QFileInfoList infos = dir.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot,
                                             QDir::DirsFirst);
     QCollator collator;
     collator.setCaseSensitivity(Qt::CaseInsensitive);
@@ -152,6 +291,8 @@ QVariantList FileBrowser::readEntries(const QString &path) const
     for (const QFileInfo &info : infos) {
         const QString name = info.fileName();
         if (name.startsWith(QLatin1Char('.')))
+            continue;
+        if (info.isSymLink() && !info.exists())
             continue;
         QVariantMap entry;
         entry.insert(QStringLiteral("name"), name);
@@ -174,11 +315,16 @@ void FileBrowser::rebuildPlaces()
         const QFileInfo info(path);
         if (!info.exists() || !info.isDir())
             return;
+        const QString canonical = info.canonicalFilePath().isEmpty()
+                                      ? info.absoluteFilePath()
+                                      : info.canonicalFilePath();
+        for (const QVariant &existing : m_places) {
+            if (existing.toMap().value(QStringLiteral("path")).toString() == canonical)
+                return;
+        }
         QVariantMap place;
         place.insert(QStringLiteral("labelKey"), labelKey);
-        place.insert(QStringLiteral("path"), info.canonicalFilePath().isEmpty()
-                                                 ? info.absoluteFilePath()
-                                                 : info.canonicalFilePath());
+        place.insert(QStringLiteral("path"), canonical);
         place.insert(QStringLiteral("iconName"), iconName);
         m_places.append(place);
     };

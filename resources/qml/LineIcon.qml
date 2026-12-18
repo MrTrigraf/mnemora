@@ -101,6 +101,10 @@ Item {
                 context.moveTo(6.5, 5);
                 context.lineTo(9.5, 8);
                 context.lineTo(6.5, 11);
+            } else if (icon.name === "chevron-left") {
+                context.moveTo(9.5, 5);
+                context.lineTo(6.5, 8);
+                context.lineTo(9.5, 11);
             } else if (icon.name === "arrow-up") {
                 context.moveTo(8, 13);
                 context.lineTo(8, 3);

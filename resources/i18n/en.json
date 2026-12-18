@@ -22,6 +22,7 @@
   "placeholder.stage_clone": "Repository cloning will be implemented in stage 7.",
   "error.file_not_found": "File not found or is not a regular file.",
   "error.folder_not_found": "Folder not found.",
+  "error.folder_access": "The folder cannot be read.",
   "error.recent_missing": "Recent folder no longer exists and was removed from the list.",
   "error.binary_file": "File looks binary and cannot be opened as text.",
   "error.decode_failed": "Cannot decode the file in this encoding.",
@@ -312,5 +313,9 @@
   "picker.vault_new_folder": "New vault folder",
   "picker.create_open": "Create and open",
   "picker.chooser": "Choose folder",
-  "picker.new_folder_hint": "New folder in the current location"
+  "picker.new_folder_hint": "New folder in the current location",
+  "picker.hint": "↑↓ — select · Enter — open · Ctrl+Enter — choose · Esc — close",
+  "picker.path_placeholder": "Folder or file path",
+  "picker.back": "Back",
+  "picker.forward": "Forward"
 }
