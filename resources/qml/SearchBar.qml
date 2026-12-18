@@ -19,6 +19,7 @@ Rectangle {
         searchField.selectAll()
     }
 
+    readonly property bool compact: width < Math.round(360 * Math.min(theme.textScale, 1.4))
     readonly property bool busy: controller.search.replaceAllRunning
     readonly property bool hasQuery: controller.search.query.length > 0
     readonly property string matchHint: {
@@ -68,13 +69,16 @@ Rectangle {
                     event.accepted = true
                 }
                 Keys.onEscapePressed: root.closeRequested()
-                Keys.onTabPressed: if (controller.search.replaceMode) replaceField.forceActiveFocus()
-                Keys.onBacktabPressed: if (controller.search.replaceMode) replaceField.forceActiveFocus()
+                Keys.onTabPressed: if (controller.search.replaceMode)
+                                       (root.compact ? replaceFieldCompact : replaceField).forceActiveFocus()
+                Keys.onBacktabPressed: if (controller.search.replaceMode)
+                                           (root.compact ? replaceFieldCompact : replaceField).forceActiveFocus()
             }
 
             BarButton {
                 text: "Aa"
                 checkable: true
+                visible: !root.compact
                 checked: controller.search.caseSensitive
                 enabled: !root.busy
                 tooltip: translator.t("search.case_sensitive")
@@ -84,6 +88,7 @@ Rectangle {
             BarButton {
                 text: translator.t("search.whole_word_short")
                 checkable: true
+                visible: !root.compact
                 checked: controller.search.wholeWord
                 enabled: !root.busy
                 tooltip: translator.t("search.whole_word")
@@ -92,6 +97,7 @@ Rectangle {
 
             BarButton {
                 text: "\u2191"
+                visible: !root.compact
                 enabled: !root.busy
                 tooltip: translator.t("search.previous")
                 onClicked: controller.search.findPrevious()
@@ -99,6 +105,7 @@ Rectangle {
 
             BarButton {
                 text: "\u2193"
+                visible: !root.compact
                 enabled: !root.busy
                 tooltip: translator.t("search.next")
                 onClicked: controller.search.findNext()
@@ -113,7 +120,49 @@ Rectangle {
         }
 
         RowLayout {
-            visible: controller.search.replaceMode
+            visible: root.compact
+            Layout.fillWidth: true
+            spacing: 6
+
+            BarButton {
+                Layout.fillWidth: true
+                text: "Aa"
+                checkable: true
+                checked: controller.search.caseSensitive
+                enabled: !root.busy
+                tooltip: translator.t("search.case_sensitive")
+                onClicked: controller.search.setCaseSensitive(!controller.search.caseSensitive)
+            }
+
+            BarButton {
+                Layout.fillWidth: true
+                text: translator.t("search.whole_word_short")
+                checkable: true
+                checked: controller.search.wholeWord
+                enabled: !root.busy
+                tooltip: translator.t("search.whole_word")
+                onClicked: controller.search.setWholeWord(!controller.search.wholeWord)
+            }
+
+            BarButton {
+                Layout.fillWidth: true
+                text: "\u2191"
+                enabled: !root.busy
+                tooltip: translator.t("search.previous")
+                onClicked: controller.search.findPrevious()
+            }
+
+            BarButton {
+                Layout.fillWidth: true
+                text: "\u2193"
+                enabled: !root.busy
+                tooltip: translator.t("search.next")
+                onClicked: controller.search.findNext()
+            }
+        }
+
+        RowLayout {
+            visible: controller.search.replaceMode && !root.compact
             Layout.fillWidth: true
             spacing: 6
 
@@ -148,6 +197,52 @@ Rectangle {
                 text: translator.t("search.replace_all")
                 enabled: !root.busy && root.hasQuery
                 onClicked: controller.search.requestReplaceAll()
+            }
+        }
+
+        ColumnLayout {
+            visible: controller.search.replaceMode && root.compact
+            Layout.fillWidth: true
+            spacing: 6
+
+            FindField {
+                id: replaceFieldCompact
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.round(theme.textSize * 2.7)
+                enabled: !root.busy
+                text: controller.search.replacement
+                placeholder: translator.t("search.replace_placeholder")
+                onTextEdited: controller.search.setReplacement(text)
+                Keys.onReturnPressed: function(event) {
+                    controller.search.replaceCurrent()
+                    event.accepted = true
+                }
+                Keys.onEnterPressed: function(event) {
+                    controller.search.replaceCurrent()
+                    event.accepted = true
+                }
+                Keys.onEscapePressed: root.closeRequested()
+                Keys.onTabPressed: searchField.forceActiveFocus()
+                Keys.onBacktabPressed: searchField.forceActiveFocus()
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                DialogButton {
+                    Layout.fillWidth: true
+                    text: translator.t("search.replace")
+                    enabled: !root.busy && root.hasQuery
+                    onClicked: controller.search.replaceCurrent()
+                }
+
+                DialogButton {
+                    Layout.fillWidth: true
+                    text: translator.t("search.replace_all")
+                    enabled: !root.busy && root.hasQuery
+                    onClicked: controller.search.requestReplaceAll()
+                }
             }
         }
 

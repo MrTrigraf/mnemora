@@ -78,7 +78,9 @@ Rectangle {
             ListView {
                 id: list
                 Layout.fillWidth: true
+                Layout.fillHeight: true
                 Layout.preferredHeight: Math.min(contentHeight, Math.round(theme.textSize * 18))
+                Layout.minimumHeight: 60
                 clip: true
                 model: root.entries
                 currentIndex: root.currentIndex

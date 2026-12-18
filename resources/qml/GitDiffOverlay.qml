@@ -39,6 +39,11 @@ Rectangle {
     }
 
     function refreshDiffLines() {
+        const changes = controller.git.changes
+        if (!changes || changes.length === 0 || root.selectedKey.length === 0) {
+            diffLines = []
+            return
+        }
         const text = controller.git.diffText
         diffLines = text.length > 0 ? text.split("\n") : []
     }
@@ -56,6 +61,7 @@ Rectangle {
         if (!list || list.length === 0) {
             selectedKey = ""
             selectedLabel = ""
+            diffLines = []
             return
         }
         let found = -1

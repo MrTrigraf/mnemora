@@ -606,6 +606,27 @@ void GitService::applyStatus(const StatusInfo &status)
         list.append(map);
     }
     m_changes = list;
+    bool diffLive = m_diffPath.isEmpty();
+    for (const ChangeEntry &entry : status.changes) {
+        if (entry.path == m_diffPath && entry.state == m_diffState) {
+            diffLive = true;
+            break;
+        }
+    }
+    if (!diffLive) {
+        ++m_diffRequestId;
+        const bool hadDiff = m_diffLoading || !m_diffText.isEmpty() || !m_diffError.isEmpty()
+                             || m_diffBinary || m_diffTooLarge;
+        m_diffPath.clear();
+        m_diffState.clear();
+        m_diffText.clear();
+        m_diffLoading = false;
+        m_diffBinary = false;
+        m_diffTooLarge = false;
+        m_diffError.clear();
+        if (hadDiff)
+            emit diffChanged();
+    }
     emit statusChanged();
 }
 
