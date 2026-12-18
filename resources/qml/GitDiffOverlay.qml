@@ -257,10 +257,11 @@ Rectangle {
                     }
 
                     FooterIconButton {
+                        objectName: "gitPushButton"
                         enabled: controller.git.repository && !controller.git.busy
                         iconName: "git-push"
-                        iconColor: theme.secondaryForeground
-                        opacity: enabled ? 0.8 : 0.3
+                        iconColor: controller.git.ahead > 0 ? theme.green : theme.secondaryForeground
+                        opacity: enabled ? (controller.git.ahead > 0 ? 1 : 0.8) : 0.3
                         tooltip: translator.t("footer.git_push")
                         onClicked: controller.git.push()
                     }

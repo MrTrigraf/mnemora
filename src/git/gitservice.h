@@ -25,6 +25,8 @@ class GitService : public QObject {
     Q_PROPERTY(int stagedCount READ stagedCount NOTIFY statusChanged)
     Q_PROPERTY(int unstagedCount READ unstagedCount NOTIFY statusChanged)
     Q_PROPERTY(int conflictedCount READ conflictedCount NOTIFY statusChanged)
+    Q_PROPERTY(int ahead READ ahead NOTIFY statusChanged)
+    Q_PROPERTY(int behind READ behind NOTIFY statusChanged)
     Q_PROPERTY(bool mergeInProgress READ mergeInProgress NOTIFY statusChanged)
     Q_PROPERTY(QVariantList changes READ changes NOTIFY statusChanged)
     Q_PROPERTY(QString diffPath READ diffPath NOTIFY diffChanged)
@@ -51,6 +53,8 @@ public:
     int stagedCount() const { return m_stagedCount; }
     int unstagedCount() const { return m_unstagedCount; }
     int conflictedCount() const { return m_conflictedCount; }
+    int ahead() const { return m_ahead; }
+    int behind() const { return m_behind; }
     bool mergeInProgress() const { return m_mergeInProgress; }
     QVariantList changes() const { return m_changes; }
 
@@ -121,6 +125,8 @@ private:
         int staged = 0;
         int unstaged = 0;
         int conflicts = 0;
+        int ahead = 0;
+        int behind = 0;
         bool merge = false;
     };
 
@@ -191,6 +197,8 @@ private:
     int m_stagedCount = 0;
     int m_unstagedCount = 0;
     int m_conflictedCount = 0;
+    int m_ahead = 0;
+    int m_behind = 0;
     QVariantList m_changes;
 
     QQueue<QueuedJob> m_queue;

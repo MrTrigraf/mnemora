@@ -3125,6 +3125,8 @@ void TestMnemora::gitServiceStatusDiffStageCommit()
     QTRY_VERIFY_WITH_TIMEOUT(git.repository(), 5000);
     QTRY_COMPARE_WITH_TIMEOUT(git.branch(), QStringLiteral("main"), 5000);
     QCOMPARE(git.changeCount(), 0);
+    QCOMPARE(git.ahead(), 0);
+    QCOMPARE(git.behind(), 0);
 
     QVERIFY(writeTextFile(repo + QStringLiteral("/a.txt"), "one\ntwo\n"));
     QVERIFY(writeTextFile(repo + QStringLiteral("/new.txt"), "fresh\n"));
@@ -3184,6 +3186,8 @@ void TestMnemora::gitServiceStatusDiffStageCommit()
 
     git.commit(QStringLiteral("stage all"));
     QTRY_VERIFY_WITH_TIMEOUT(!git.busy() && git.changeCount() == 0, 5000);
+    QCOMPARE(git.ahead(), 0);
+    QCOMPARE(git.behind(), 0);
     QVERIFY(runGitCommand(repo, {QStringLiteral("show"), QStringLiteral("--name-only"),
                                  QStringLiteral("--format="), QStringLiteral("HEAD")}, &show));
     QVERIFY(show.contains("new.txt"));
@@ -3237,8 +3241,12 @@ void TestMnemora::gitServicePushPullAndUpstream()
     QTRY_VERIFY_WITH_TIMEOUT(git.changeCount() == 1, 5000);
     git.commit(QStringLiteral("local change"));
     QTRY_VERIFY_WITH_TIMEOUT(!git.busy() && git.changeCount() == 0, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(git.ahead(), 1, 5000);
+    QCOMPARE(git.behind(), 0);
     git.push();
     QTRY_VERIFY_WITH_TIMEOUT(!git.busy(), 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(git.ahead(), 0, 5000);
+    QCOMPARE(git.behind(), 0);
     QVERIFY(runGitCommand(temp.path(), {QStringLiteral("--git-dir"), bare,
                                         QStringLiteral("log"), QStringLiteral("--oneline"),
                                         QStringLiteral("-1"), QStringLiteral("main")}, &remoteLog));
@@ -3254,11 +3262,17 @@ void TestMnemora::gitServicePushPullAndUpstream()
     QVERIFY(commitGitAll(other, QStringLiteral("remote change")));
     QVERIFY(runGitCommand(other, {QStringLiteral("push"), QStringLiteral("origin"),
                                   QStringLiteral("main")}));
+    QVERIFY(runGitCommand(repo, {QStringLiteral("fetch"), QStringLiteral("--quiet")}));
+    git.refresh();
+    QTRY_COMPARE_WITH_TIMEOUT(git.behind(), 1, 5000);
+    QCOMPARE(git.ahead(), 0);
 
     QSignalSpy workSpy(&git, &GitService::worktreeChanged);
     git.pull();
     QTRY_VERIFY_WITH_TIMEOUT(workSpy.count() >= 1 && !git.busy(), 10000);
     QVERIFY(readBytes(repo + QStringLiteral("/a.txt")).contains("remote"));
+    QTRY_COMPARE_WITH_TIMEOUT(git.behind(), 0, 5000);
+    QCOMPARE(git.ahead(), 0);
 
     QVERIFY(runGitCommand(repo, {QStringLiteral("checkout"), QStringLiteral("-b"),
                                  QStringLiteral("feature")}));
@@ -3491,9 +3505,17 @@ void TestMnemora::gitQmlOverlaysSmoke()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
     const QString repo = temp.path() + QStringLiteral("/repo");
+    const QString bare = temp.path() + QStringLiteral("/remote.git");
+    QVERIFY(QDir().mkpath(bare));
+    QVERIFY(runGitCommand(temp.path(), {QStringLiteral("init"), QStringLiteral("--bare"),
+                                        QStringLiteral("-b"), QStringLiteral("main"), bare}));
     QVERIFY(initGitRepo(repo));
     QVERIFY(writeTextFile(repo + QStringLiteral("/a.txt"), "one\n"));
     QVERIFY(commitGitAll(repo, QStringLiteral("init")));
+    QVERIFY(runGitCommand(repo, {QStringLiteral("remote"), QStringLiteral("add"),
+                                 QStringLiteral("origin"), bare}));
+    QVERIFY(runGitCommand(repo, {QStringLiteral("push"), QStringLiteral("-u"),
+                                 QStringLiteral("origin"), QStringLiteral("main")}));
     QVERIFY(writeTextFile(repo + QStringLiteral("/a.txt"), "one\ntwo\n"));
     QVERIFY(writeTextFile(repo + QStringLiteral("/new.txt"), "fresh\n"));
 
@@ -3584,6 +3606,18 @@ void TestMnemora::gitQmlOverlaysSmoke()
     QCOMPARE(picker->property("mode").toString(), QStringLiteral("file"));
     QVERIFY(QMetaObject::invokeMethod(picker, "cancel"));
     QTRY_VERIFY_WITH_TIMEOUT(!picker->property("visible").toBool(), 5000);
+
+    controller.git()->commit(QStringLiteral("qml smoke commit"));
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.git()->busy() && controller.git()->changeCount() == 0
+                                 && controller.git()->ahead() == 1,
+                             5000);
+    QVERIFY(QMetaObject::invokeMethod(diffOverlay, "open"));
+    QTRY_VERIFY_WITH_TIMEOUT(diffOverlay->property("visible").toBool(), 5000);
+    QObject *pushButton = diffOverlay->findChild<QObject *>(QStringLiteral("gitPushButton"));
+    QVERIFY(pushButton != nullptr);
+    QCOMPARE(pushButton->property("iconColor").value<QColor>(), theme.green());
+    QVERIFY(QMetaObject::invokeMethod(diffOverlay, "close"));
+    QTRY_VERIFY_WITH_TIMEOUT(!diffOverlay->property("visible").toBool(), 5000);
 }
 
 QTEST_MAIN(TestMnemora)

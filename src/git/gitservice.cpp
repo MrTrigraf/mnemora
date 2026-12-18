@@ -157,6 +157,8 @@ void GitService::clearRepositoryState()
     m_stagedCount = 0;
     m_unstagedCount = 0;
     m_conflictedCount = 0;
+    m_ahead = 0;
+    m_behind = 0;
     m_changes.clear();
 }
 
@@ -521,6 +523,22 @@ GitService::StatusInfo GitService::parseStatus(const QByteArray &data) const
             status.branch = head == QStringLiteral("(detached)") ? QStringLiteral("detached") : head;
             continue;
         }
+        if (line.startsWith("# branch.ab ")) {
+            const QList<QByteArray> parts = line.mid(12).split(' ');
+            for (const QByteArray &part : parts) {
+                bool ok = false;
+                if (part.startsWith('+')) {
+                    const int value = part.mid(1).toInt(&ok);
+                    if (ok)
+                        status.ahead = qMax(0, value);
+                } else if (part.startsWith('-')) {
+                    const int value = part.mid(1).toInt(&ok);
+                    if (ok)
+                        status.behind = qMax(0, value);
+                }
+            }
+            continue;
+        }
         if (line.startsWith("#")) {
             continue;
         }
@@ -584,6 +602,8 @@ void GitService::applyStatus(const StatusInfo &status)
     m_stagedCount = status.staged;
     m_unstagedCount = status.unstaged;
     m_conflictedCount = status.conflicts;
+    m_ahead = status.ahead;
+    m_behind = status.behind;
     m_mergeInProgress = status.merge;
     m_changeCount = status.changes.size();
 
