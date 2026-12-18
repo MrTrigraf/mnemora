@@ -1,6 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <rect width="256" height="256" rx="48" fill="#16161A"/>
-  <rect x="58" y="42" width="140" height="172" rx="16" fill="#1D1D24" stroke="#30303A" stroke-width="6"/>
-  <path d="M84 176 V86 H104 L128 122 L152 86 H172 V176 H152 V124 L128 160 L104 124 V176 Z" fill="#FFD60A"/>
-  <rect x="84" y="192" width="88" height="6" rx="3" fill="#8E8E9A"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>Mnemora</title>
+  <defs>
+  <linearGradient id="fm_tile" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#181923"/>
+    <stop offset="1" stop-color="#101117"/>
+  </linearGradient>
+
+  </defs>
+
+  <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#fm_tile)" stroke="#DCD7BA" stroke-opacity="0.12" stroke-width="2"/>
+  <rect x="116" y="84" width="280" height="344" rx="40" fill="#1B1C28" stroke="#C4B28A" stroke-width="8"/>
+
+  <path d="M182 336 V200 L256 292 L330 200 V336" fill="none" stroke="#E0AF68" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="192" y="384" width="128" height="10" rx="5" fill="#DCD7BA"/>
+
 </svg>
