@@ -2598,14 +2598,21 @@ void TestMnemora::markdownPreviewEditorAndModes()
 
     EditorItem editor;
     editor.setDocument(&document);
-    editor.setSize(QSizeF(600, 300));
+    editor.setSize(QSizeF(560, 300));
     editor.setFontPixelSize(12);
     editor.setLanguageId(QStringLiteral("markdown"));
     editor.setPreviewEnabled(true);
     QKeyEvent toEnd(QEvent::KeyPress, Qt::Key_End, Qt::ControlModifier);
     QCoreApplication::sendEvent(&editor, &toEnd);
 
-    const QPointF checkPoint(60.0, 26.0);
+    QFont fixedFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    fixedFont.setStyleHint(QFont::Monospace);
+    fixedFont.setPixelSize(12);
+    const QFontMetricsF fixedMetrics(fixedFont);
+    const qreal checkPointX = 4.0 + 3.0 * fixedMetrics.averageCharWidth() + 28.0
+                              + 1.5 * fixedMetrics.averageCharWidth();
+    const qreal checkPointY = 16.0 + std::ceil(fixedMetrics.height() * 1.25) / 2.0;
+    const QPointF checkPoint(checkPointX, checkPointY);
     const auto clickAt = [&editor](const QPointF &point) {
         QMouseEvent press(QEvent::MouseButtonPress, point, point, point, Qt::LeftButton,
                           Qt::LeftButton, Qt::NoModifier);
@@ -2706,6 +2713,7 @@ void TestMnemora::markdownPreviewPaintAndAsync()
     QVERIFY(!image.isNull());
 
     QFont fixedFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    fixedFont.setStyleHint(QFont::Monospace);
     fixedFont.setPixelSize(12);
     const QFontMetricsF fixedMetrics(fixedFont);
     const qreal lineHeight = std::ceil(fixedMetrics.height() * 1.25);
