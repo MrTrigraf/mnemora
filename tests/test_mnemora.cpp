@@ -2685,11 +2685,11 @@ void TestMnemora::markdownPreviewPaintAndAsync()
         "<div style=\"text-align: center\">html <b>bold</b></div>\n")));
     EditorItem editor;
     editor.setDocument(&document);
-    editor.setSize(QSizeF(800, 600));
+    editor.setSize(QSizeF(560, 600));
     editor.setFontPixelSize(12);
     editor.setLanguageId(QStringLiteral("markdown"));
     editor.setPreviewEnabled(true);
-    QImage image(800, 600, QImage::Format_ARGB32_Premultiplied);
+    QImage image(560, 600, QImage::Format_ARGB32_Premultiplied);
     image.fill(Qt::transparent);
     {
         QPainter painter(&image);
