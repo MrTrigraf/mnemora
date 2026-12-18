@@ -1,0 +1,124 @@
+<p align="left">
+  <kbd><b>English</b></kbd>
+  <a href="README.md"><kbd>Русский</kbd></a>
+</p>
+
+# Mnemora
+
+[![Tests](https://github.com/MrTrigraf/mnemora/actions/workflows/test.yml/badge.svg)](https://github.com/MrTrigraf/mnemora/actions/workflows/test.yml)
+![Version](https://img.shields.io/badge/version-1.0.0-FFD60A?style=flat-square)
+![Qt](https://img.shields.io/badge/Qt-6-41CD52?style=flat-square&logo=qt&logoColor=white)
+![Wayland](https://img.shields.io/badge/Linux-Wayland-1793D1?style=flat-square&logo=linux&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
+
+A local editor for Markdown notes, code, and configs. Plain files on disk, with no cloud, accounts, or plugins. Plain-style UI built with Qt 6 Quick/QML: one active file and minimal settings.
+
+## Contents
+
+- [Features](#features)
+- [Screenshots](#screenshots)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Keyboard shortcuts](#keyboard-shortcuts)
+- [Settings and themes](#settings-and-themes)
+- [Development](#development)
+- [License](#license)
+
+## Features
+
+- **Markdown Live Preview.** GFM tables, callouts, frontmatter, checkboxes, syntax-highlighted code blocks, wikilinks, embeds, tags, backlinks, and line wrapping. The active block is edited as source.
+- **Vaults without migration.** Any folder opens as a vault: lazy tree, quick open with `Ctrl+O`, full-text search, templates, icons, file operations, and trash.
+- **Code and config editing.** 37 languages, common encodings, BOM and line-ending preservation, atomic writes, external change detection, undo/redo, IME, and zoom.
+- **Git.** Diff, stage/unstage, commit, pull, push, conflict handling, and askpass in a dedicated window.
+- **Large files.** Only the visible area is laid out; above 10 MiB highlighting and Live Preview are disabled, and highlighting can be enabled manually.
+- **Configuration.** External `theme.json` with hot reload, UI zoom, line numbers, and the default Markdown mode.
+
+## Screenshots
+
+![Mnemora — Markdown Live Preview](docs/screenshots/live-preview.png)
+
+| Main menu | Quick open |
+| :---: | :---: |
+| ![Mnemora main menu](docs/screenshots/main-menu.png) | ![Quick open for vault files](docs/screenshots/quick-open.png) |
+
+## Installation
+
+### Arch Linux
+
+Download `mnemora-x86_64.pkg.tar.zst` and `SHA256SUMS` from [GitHub Releases](https://github.com/MrTrigraf/mnemora/releases/latest), verify them, and install the package:
+
+```sh
+sha256sum -c SHA256SUMS
+sudo pacman -U mnemora-x86_64.pkg.tar.zst
+```
+
+### Clone
+
+```sh
+git clone https://github.com/MrTrigraf/mnemora.git
+# or over SSH
+git clone git@github.com:MrTrigraf/mnemora.git
+```
+
+### Build package
+
+```sh
+cd mnemora/packaging
+makepkg -si
+```
+
+### From source
+
+```sh
+cd mnemora
+./bin/build
+sudo make -C build install
+```
+
+Building requires `qmake6`, `g++`, `make`, and Qt 6 Core, Gui, Qml, Quick, QuickControls2, Network, and Test modules. Installation places the application, desktop file, icon, README, and licenses under `/usr`.
+
+## Usage
+
+```sh
+mnemora            # main menu
+mnemora ~/Notes    # open a folder as a vault
+mnemora file.md    # open a single file
+mnemora --help
+```
+
+A file opens in the single-file editor, and a folder opens as a vault. Without arguments, the main menu is shown with recent folders.
+
+## Keyboard shortcuts
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl+O` | Quick open vault files or open a file |
+| `Ctrl+Shift+F` | Full-text vault search |
+| `Ctrl+F` / `Ctrl+H` | Find / find and replace |
+| `Ctrl+E` | Markdown Live Preview / source |
+| `Ctrl+S` | Save file |
+| `Ctrl+B` | Show or hide the sidebar |
+| `Ctrl+N` / `Ctrl+Shift+N` | New file / new folder |
+| `Ctrl+,` | Settings |
+| `F1` | All keyboard shortcuts |
+
+## Settings and themes
+
+Configuration lives in `~/.config/mnemora/`; the `MNEMORA_CONFIG_DIR` environment variable overrides the directory.
+
+- `settings.json` — recent folders, window geometry, sidebar width, zoom, line numbers, and the Live Preview default.
+- `theme.json` — optional theme, including through a symlink. Schema version 1 is supported, partial palettes are completed automatically, and changes apply without restarting.
+
+## Development
+
+```sh
+./bin/build   # build
+./bin/test    # 60 Qt tests and smoke checks
+./bin/bench   # 1, 10, 50, and 100 MiB benchmark
+```
+
+Stack: C++17, Qt 6 Quick/QML, qmake6, and make; CMake is not used. The package and release are built in GitHub Actions.
+
+## License
+
+Released under the [MIT](LICENSE) license. Third-party components and their licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
