@@ -566,20 +566,14 @@ QString NoteIndex::relativePath(const QString &absPath) const
 {
     if (m_root.isEmpty() || absPath.isEmpty())
         return {};
-    const QFileInfo info(absPath);
-    const QString absolute = QDir::cleanPath(info.absoluteFilePath());
-    if (VaultUtils::entryExists(absolute)) {
-        const QString canonical = info.canonicalFilePath();
-        if (canonical.isEmpty() || !VaultUtils::pathInside(canonical, m_root))
-            return {};
-        return canonical == m_root ? QString() : canonical.mid(m_root.size() + 1);
-    }
+    const QString absolute = QDir::cleanPath(QFileInfo(absPath).absoluteFilePath());
     if (!VaultUtils::pathInside(absolute, m_root))
         return {};
-    const QString parentCanonical = QFileInfo(info.absolutePath()).canonicalFilePath();
-    if (parentCanonical.isEmpty() || !VaultUtils::pathInside(parentCanonical, m_root))
+    const QString rel = absolute == m_root ? QString() : absolute.mid(m_root.size() + 1);
+    QString error;
+    if (VaultUtils::resolveInsideRoot(m_root, rel, true, &error).isEmpty())
         return {};
-    return absolute == m_root ? QString() : absolute.mid(m_root.size() + 1);
+    return rel;
 }
 
 QString NoteIndex::absolutePath(const QString &relPath) const
@@ -606,63 +600,47 @@ void NoteIndex::collectFiles(const QString &relDir, bool notesOnly, QVector<QStr
         return;
     constexpr int MaxDepth = 64;
     constexpr int MaxEntries = 100000;
-    QSet<QString> visited;
+    bool ok = false;
+    const QString startRel = VaultUtils::cleanRelPath(relDir, &ok);
+    if (!ok)
+        return;
     std::function<void(const QString &, int)> scan = [&](const QString &rel, int depth) {
         if (depth > MaxDepth || out->size() >= MaxEntries)
             return;
-        const QString absDir = rel.isEmpty() ? m_root : m_root + QLatin1Char('/') + rel;
-        const QFileInfo dirInfo(absDir);
-        const QString canonical = dirInfo.canonicalFilePath();
-        if (canonical.isEmpty() || !dirInfo.isDir()
-            || !VaultUtils::pathInside(canonical, m_root) || visited.contains(canonical))
+        QVector<VaultUtils::DirEntry> entries;
+        if (!VaultUtils::listDirectoryInsideRoot(m_root, rel, &entries))
             return;
-        visited.insert(canonical);
-        const QFileInfoList entries = QDir(absDir).entryInfoList(
-            QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::Name);
-        for (const QFileInfo &info : entries) {
+        std::sort(entries.begin(), entries.end(),
+                  [](const VaultUtils::DirEntry &a, const VaultUtils::DirEntry &b) {
+                      return QString::compare(a.name, b.name, Qt::CaseInsensitive) < 0;
+                  });
+        for (const VaultUtils::DirEntry &entry : entries) {
             if (out->size() >= MaxEntries)
                 return;
-            const QString name = info.fileName();
-            if (VaultUtils::isAlwaysHiddenName(name))
+            if (VaultUtils::isAlwaysHiddenName(entry.name))
                 continue;
-            if (name.startsWith(QLatin1Char('.')) && !m_showHidden)
+            if (entry.name.startsWith(QLatin1Char('.')) && !m_showHidden)
                 continue;
-            const QString childAbs = info.absoluteFilePath();
-            struct stat st{};
-            if (!VaultUtils::lstatPath(childAbs, &st))
+            if (entry.isSymlink)
                 continue;
-            bool isDir = false;
-            if (S_ISLNK(st.st_mode)) {
-                const QString target = info.canonicalFilePath();
-                if (target.isEmpty() || !VaultUtils::pathInside(target, m_root))
-                    continue;
-                struct stat targetStat{};
-                if (::stat(QFile::encodeName(target).constData(), &targetStat) != 0)
-                    continue;
-                if (S_ISDIR(targetStat.st_mode))
-                    isDir = true;
-                else if (!S_ISREG(targetStat.st_mode))
-                    continue;
-            } else if (S_ISDIR(st.st_mode)) {
-                isDir = true;
-            } else if (!S_ISREG(st.st_mode)) {
-                continue;
-            }
-            const QString childRel = rel.isEmpty() ? name : rel + QLatin1Char('/') + name;
-            if (isDir) {
+            const QString childRel = rel.isEmpty() ? entry.name
+                                                   : rel + QLatin1Char('/') + entry.name;
+            if (entry.isDir) {
                 scan(childRel, depth + 1);
                 continue;
             }
+            if (!entry.isRegular)
+                continue;
             if (notesOnly) {
                 if (!relIsMarkdown(childRel))
                     continue;
-            } else if (VaultUtils::isBinaryName(name)) {
+            } else if (VaultUtils::isBinaryName(entry.name)) {
                 continue;
             }
             out->append(childRel);
         }
     };
-    scan(relDir, 0);
+    scan(startRel, 0);
 }
 
 QStringList NoteIndex::noteRels() const
@@ -1170,51 +1148,30 @@ QVariantList NoteIndex::templates() const
         QString name;
     };
     QVector<Entry> entries;
-    QSet<QString> visited;
     std::function<void(const QString &, int)> scan = [&](const QString &relDir, int depth) {
         if (depth > 64 || entries.size() >= 10000)
             return;
-        const QString absDir = relDir.isEmpty() ? templatesDir
-                                                : templatesDir + QLatin1Char('/') + relDir;
-        const QFileInfo scanInfo(absDir);
-        const QString canonical = scanInfo.canonicalFilePath();
-        if (canonical.isEmpty() || !scanInfo.isDir()
-            || !VaultUtils::pathInside(canonical, m_root) || visited.contains(canonical))
+        const QString rootRel = relDir.isEmpty() ? QStringLiteral("Templates")
+                                                 : QStringLiteral("Templates/") + relDir;
+        QVector<VaultUtils::DirEntry> infos;
+        if (!VaultUtils::listDirectoryInsideRoot(m_root, rootRel, &infos))
             return;
-        visited.insert(canonical);
-        const QFileInfoList infos = QDir(absDir).entryInfoList(
-            QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::Name);
-        for (const QFileInfo &info : infos) {
+        std::sort(infos.begin(), infos.end(),
+                  [](const VaultUtils::DirEntry &a, const VaultUtils::DirEntry &b) {
+                      return QString::compare(a.name, b.name, Qt::CaseInsensitive) < 0;
+                  });
+        for (const VaultUtils::DirEntry &info : infos) {
             if (entries.size() >= 10000)
                 return;
-            const QString name = info.fileName();
+            const QString &name = info.name;
             if (VaultUtils::isAlwaysHiddenName(name) || name.startsWith(QLatin1Char('.')))
                 continue;
-            struct stat st{};
-            if (!VaultUtils::lstatPath(info.absoluteFilePath(), &st))
+            if (info.isSymlink)
                 continue;
-            bool isDir = false;
-            if (S_ISLNK(st.st_mode)) {
-                const QString target = info.canonicalFilePath();
-                if (target.isEmpty() || !VaultUtils::pathInside(target, m_root)
-                    || !VaultUtils::pathInside(target, templatesDir))
-                    continue;
-                struct stat targetStat{};
-                if (::stat(QFile::encodeName(target).constData(), &targetStat) != 0)
-                    continue;
-                if (S_ISDIR(targetStat.st_mode))
-                    isDir = true;
-                else if (!S_ISREG(targetStat.st_mode))
-                    continue;
-            } else if (S_ISDIR(st.st_mode)) {
-                isDir = true;
-            } else if (!S_ISREG(st.st_mode)) {
-                continue;
-            }
             const QString rel = relDir.isEmpty() ? name : relDir + QLatin1Char('/') + name;
-            if (isDir) {
+            if (info.isDir) {
                 scan(rel, depth + 1);
-            } else if (relIsMarkdown(name)) {
+            } else if (info.isRegular && relIsMarkdown(name)) {
                 entries.append({QStringLiteral("Templates/") + rel, stripMdSuffix(rel)});
             }
         }
@@ -1347,14 +1304,16 @@ bool NoteIndex::setIcon(const QString &relPath, const QString &iconName, bool is
             return false;
         }
         const QString mnemoraDir = m_root + QStringLiteral("/.mnemora");
+        QString dirError;
+        if (!VaultUtils::ensureDirectoryNoFollow(mnemoraDir, &dirError)) {
+            if (error)
+                *error = dirError.isEmpty() ? QStringLiteral("Cannot create .mnemora directory.")
+                                            : dirError;
+            return false;
+        }
         struct stat mnemoraStat{};
-        if (VaultUtils::lstatPath(mnemoraDir, &mnemoraStat)) {
-            if (!S_ISDIR(mnemoraStat.st_mode) || S_ISLNK(mnemoraStat.st_mode)) {
-                if (error)
-                    *error = QStringLiteral("Cannot create .mnemora directory.");
-                return false;
-            }
-        } else if (::mkdir(QFile::encodeName(mnemoraDir).constData(), 0755) != 0) {
+        if (!VaultUtils::lstatPath(mnemoraDir, &mnemoraStat)
+            || !S_ISDIR(mnemoraStat.st_mode) || S_ISLNK(mnemoraStat.st_mode)) {
             if (error)
                 *error = QStringLiteral("Cannot create .mnemora directory.");
             return false;
@@ -1419,10 +1378,11 @@ QString NoteIndex::iconNameForPath(const QString &relPath, bool isDir) const
         return isDir ? QStringLiteral("folder") : QStringLiteral("file");
     if (isDir) {
         const QString mnemoraDir = m_root + QStringLiteral("/.mnemora");
-        const QString iconsPath = mnemoraDir + QStringLiteral("/icons.json");
+        const QString iconsRel = QStringLiteral(".mnemora/icons.json");
         struct stat iconsStat{};
-        const bool iconsRegular = VaultUtils::lstatPath(iconsPath, &iconsStat)
-                                  && S_ISREG(iconsStat.st_mode);
+        bool iconsExists = false;
+        VaultUtils::lstatInsideRoot(m_root, iconsRel, &iconsStat, &iconsExists);
+        const bool iconsRegular = iconsExists && S_ISREG(iconsStat.st_mode);
         const qint64 mtime = iconsRegular
                                  ? static_cast<qint64>(iconsStat.st_mtim.tv_sec) * 1000000000LL
                                        + static_cast<qint64>(iconsStat.st_mtim.tv_nsec)
@@ -1464,21 +1424,20 @@ QString NoteIndex::iconNameForPath(const QString &relPath, bool isDir) const
     const QString clean = VaultUtils::cleanRelPath(relPath, &cleanOk);
     if (!cleanOk || !relIsMarkdown(clean))
         return QStringLiteral("file");
-    const QString abs = VaultUtils::resolveInsideRoot(m_root, clean, false);
-    if (abs.isEmpty() || QDir::cleanPath(m_root + QLatin1Char('/') + clean) != abs)
-        return QStringLiteral("file");
     struct stat st{};
-    if (!VaultUtils::lstatPath(abs, &st) || !S_ISREG(st.st_mode))
+    bool exists = false;
+    if (!VaultUtils::lstatInsideRoot(m_root, clean, &st, &exists) || !exists
+        || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
         return QStringLiteral("file");
+    }
     const qint64 mtime = static_cast<qint64>(st.st_mtim.tv_sec) * 1000000000LL
                          + static_cast<qint64>(st.st_mtim.tv_nsec);
     const auto cached = m_noteIcons.constFind(clean);
     if (cached != m_noteIcons.constEnd() && cached->mtimeNs == mtime)
         return cached->icon;
     QString icon = QStringLiteral("file");
-    QFile file(abs);
-    if (file.open(QIODevice::ReadOnly)) {
-        const QByteArray head = file.read(8192);
+    QByteArray head;
+    if (VaultUtils::readFileInsideRoot(m_root, clean, 8192, &head) == VaultUtils::RootReadStatus::Ok) {
         const QString text = QString::fromUtf8(head);
         const QVector<LineSlice> lines = splitLinesKeepEnds(text);
         if (!lines.isEmpty() && lines.first().content.trimmed() == QStringLiteral("---")) {

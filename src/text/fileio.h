@@ -10,6 +10,7 @@ struct FileIdentity {
     bool exists = false;
     QString requestedPath;
     QString resolvedPath;
+    QString vaultRoot;
     qint64 size = 0;
     qint64 mtimeNs = 0;
     quint64 device = 0;

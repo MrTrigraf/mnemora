@@ -389,6 +389,10 @@ private slots:
     void gitServiceNoRepositoryAndSubfolderVault();
     void gitExecutionHardening();
     void gitScopeAndPathValidation();
+    void gitWorktreeConfigSigningAndProxyHardening();
+    void gitPathspecWorktreeAndPullScope();
+    void gitAttributesIndexAndLimits();
+    void vaultSymlinkComponentsNoFollow();
     void gitAskpassHelperProtocol();
     void gitServiceAskpassDialogAndCache();
     void askpassSocketHardening();
@@ -3883,6 +3887,288 @@ void TestMnemora::gitScopeAndPathValidation()
     QTRY_VERIFY_WITH_TIMEOUT(errorSpy.count() > beforeBranch, 5000);
     QCOMPARE(errorSpy.last().at(0).toString(), QStringLiteral("error.git.no_branch"));
     QTRY_VERIFY_WITH_TIMEOUT(!git.busy(), 5000);
+}
+
+void TestMnemora::gitWorktreeConfigSigningAndProxyHardening()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    // gpg.ssh.defaultKeyCommand + commit.gpgSign must never run on commit/pull.
+    {
+        const QString repo = temp.path() + QStringLiteral("/sign-repo");
+        QVERIFY(initGitRepo(repo));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/a.txt"), "one\n"));
+        QVERIFY(commitGitAll(repo, QStringLiteral("init")));
+        const QString marker = temp.path() + QStringLiteral("/sign-marker");
+        const QString script = temp.path() + QStringLiteral("/sign.sh");
+        QVERIFY(writeExecutableScript(
+            script,
+            QStringLiteral("#!/bin/sh\nprintf x > '%1'\necho 'key::ssh-ed25519 AAAA'\n")
+                .arg(marker)
+                .toUtf8()));
+        QVERIFY(runGitCommand(repo, {QStringLiteral("config"), QStringLiteral("gpg.format"),
+                                     QStringLiteral("ssh")}));
+        QVERIFY(runGitCommand(repo, {QStringLiteral("config"),
+                                     QStringLiteral("gpg.ssh.defaultKeyCommand"), script}));
+        QVERIFY(runGitCommand(repo, {QStringLiteral("config"), QStringLiteral("commit.gpgSign"),
+                                     QStringLiteral("true")}));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/a.txt"), "two\n"));
+        GitService git;
+        QSignalSpy errorSpy(&git, &GitService::errorOccurred);
+        git.setVaultRoot(repo);
+        QTRY_VERIFY_WITH_TIMEOUT(git.repository(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(errorSpy.count() > 0, 5000);
+        QCOMPARE(errorSpy.last().at(0).toString(), QStringLiteral("error.git.unsafe_config"));
+        git.commit(QStringLiteral("must not sign"));
+        QTRY_VERIFY_WITH_TIMEOUT(!git.busy(), 5000);
+        QVERIFY(!QFileInfo::exists(marker));
+        git.pull();
+        QTRY_VERIFY_WITH_TIMEOUT(!git.busy(), 5000);
+        QVERIFY(!QFileInfo::exists(marker));
+    }
+
+    // Hidden config.worktree settings must be inspected.
+    {
+        const QString repo = temp.path() + QStringLiteral("/worktree-repo");
+        QVERIFY(initGitRepo(repo));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/a.txt"), "one\n"));
+        QVERIFY(commitGitAll(repo, QStringLiteral("init")));
+        const QString marker = temp.path() + QStringLiteral("/worktree-marker");
+        const QString script = temp.path() + QStringLiteral("/worktree.sh");
+        QVERIFY(writeExecutableScript(
+            script,
+            QStringLiteral("#!/bin/sh\nprintf x > '%1'\ncat\n").arg(marker).toUtf8()));
+        QVERIFY(runGitCommand(repo, {QStringLiteral("config"),
+                                     QStringLiteral("extensions.worktreeConfig"),
+                                     QStringLiteral("true")}));
+        QVERIFY(runGitCommand(repo, {QStringLiteral("config"), QStringLiteral("--worktree"),
+                                     QStringLiteral("filter.evil.clean"), script}));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/.gitattributes"),
+                              QByteArray("*.txt filter=evil\n")));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/a.txt"), "two\n"));
+        GitService git;
+        QSignalSpy errorSpy(&git, &GitService::errorOccurred);
+        git.setVaultRoot(repo);
+        QTRY_VERIFY_WITH_TIMEOUT(git.repository(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(errorSpy.count() > 0, 5000);
+        QCOMPARE(errorSpy.last().at(0).toString(), QStringLiteral("error.git.unsafe_config"));
+        git.commit(QStringLiteral("must be refused"));
+        QTRY_VERIFY_WITH_TIMEOUT(!git.busy(), 5000);
+        QVERIFY(!QFileInfo::exists(marker));
+    }
+
+    // core.gitProxy must not execute a vault script on git:// pull.
+    {
+        const QString repo = temp.path() + QStringLiteral("/proxy-repo");
+        QVERIFY(initGitRepo(repo));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/a.txt"), "one\n"));
+        QVERIFY(commitGitAll(repo, QStringLiteral("init")));
+        const QString marker = temp.path() + QStringLiteral("/proxy-marker");
+        const QString script = temp.path() + QStringLiteral("/proxy.sh");
+        QVERIFY(writeExecutableScript(
+            script,
+            QStringLiteral("#!/bin/sh\nprintf x > '%1'\nexit 1\n").arg(marker).toUtf8()));
+        QVERIFY(runGitCommand(repo, {QStringLiteral("config"), QStringLiteral("core.gitProxy"),
+                                     script}));
+        QVERIFY(runGitCommand(repo, {QStringLiteral("remote"), QStringLiteral("add"),
+                                     QStringLiteral("origin"),
+                                     QStringLiteral("git://127.0.0.1:1/repo.git")}));
+        QVERIFY(runGitCommand(repo, {QStringLiteral("config"), QStringLiteral("branch.main.remote"),
+                                     QStringLiteral("origin")}));
+        QVERIFY(runGitCommand(repo, {QStringLiteral("config"), QStringLiteral("branch.main.merge"),
+                                     QStringLiteral("refs/heads/main")}));
+        GitService git;
+        QSignalSpy errorSpy(&git, &GitService::errorOccurred);
+        git.setVaultRoot(repo);
+        QTRY_VERIFY_WITH_TIMEOUT(git.repository(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(errorSpy.count() > 0, 5000);
+        QCOMPARE(errorSpy.last().at(0).toString(), QStringLiteral("error.git.unsafe_config"));
+        git.pull();
+        QTRY_VERIFY_WITH_TIMEOUT(!git.busy(), 10000);
+        QVERIFY(!QFileInfo::exists(marker));
+    }
+}
+
+void TestMnemora::gitPathspecWorktreeAndPullScope()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    {
+        const QString repo = temp.path() + QStringLiteral("/repo");
+        const QString vaultName = QStringLiteral(":(top)");
+        const QString vault = repo + QLatin1Char('/') + vaultName;
+        QVERIFY(initGitRepo(repo));
+        QVERIFY(QDir().mkpath(vault));
+        QVERIFY(writeTextFile(vault + QStringLiteral("/a.txt"), "base\n"));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/outside.txt"), "base\n"));
+        QVERIFY(commitGitAll(repo, QStringLiteral("base")));
+        QVERIFY(writeTextFile(vault + QStringLiteral("/a.txt"), "changed\n"));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/outside.txt"), "changed\n"));
+
+        GitService git;
+        git.setVaultRoot(vault);
+        QTRY_VERIFY_WITH_TIMEOUT(git.repository(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(git.changeCount(), 1, 5000);
+        QCOMPARE(git.changes().first().toMap().value(QStringLiteral("path")).toString(),
+                 vaultName + QStringLiteral("/a.txt"));
+        git.stageAll();
+        QTRY_VERIFY_WITH_TIMEOUT(!git.busy() && git.stagedCount() == 1, 5000);
+        QByteArray cached;
+        QVERIFY(runGitCommand(repo, {QStringLiteral("diff"), QStringLiteral("--cached"),
+                                     QStringLiteral("--name-only")}, &cached));
+        QVERIFY(cached.contains((vaultName + QStringLiteral("/a.txt")).toUtf8()));
+        QVERIFY(!cached.contains("outside.txt"));
+    }
+
+    {
+        const QString repo = temp.path() + QStringLiteral("/repo-pull");
+        QVERIFY(initGitRepo(repo));
+        QVERIFY(QDir().mkpath(repo + QStringLiteral("/vault")));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/vault/a.txt"), "inside\n"));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/outside.txt"), "keep\n"));
+        QVERIFY(commitGitAll(repo, QStringLiteral("base")));
+        QVERIFY(runGitCommand(repo, {QStringLiteral("remote"), QStringLiteral("add"),
+                                     QStringLiteral("origin"),
+                                     QStringLiteral("git://127.0.0.1:1/repo.git")}));
+        QVERIFY(runGitCommand(repo, {QStringLiteral("config"), QStringLiteral("branch.main.remote"),
+                                     QStringLiteral("origin")}));
+        QVERIFY(runGitCommand(repo, {QStringLiteral("config"), QStringLiteral("branch.main.merge"),
+                                     QStringLiteral("refs/heads/main")}));
+        GitService git;
+        QSignalSpy errorSpy(&git, &GitService::errorOccurred);
+        git.setVaultRoot(repo + QStringLiteral("/vault"));
+        QTRY_VERIFY_WITH_TIMEOUT(git.repository(), 5000);
+        git.pull();
+        QTRY_VERIFY_WITH_TIMEOUT(!git.busy(), 5000);
+        QVERIFY(errorSpy.count() > 0);
+        QCOMPARE(errorSpy.last().at(0).toString(),
+                 QStringLiteral("error.git.pull_outside_vault"));
+        QCOMPARE(readBytes(repo + QStringLiteral("/outside.txt")), QByteArray("keep\n"));
+    }
+
+    {
+        const QString repo = temp.path() + QStringLiteral("/repo-core-worktree");
+        QVERIFY(initGitRepo(repo));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/a.txt"), "inside\n"));
+        QVERIFY(commitGitAll(repo, QStringLiteral("base")));
+        const QString outside = temp.path() + QStringLiteral("/outside-worktree");
+        QVERIFY(QDir().mkpath(outside));
+        QVERIFY(writeTextFile(outside + QStringLiteral("/outside.txt"), "outside\n"));
+        QVERIFY(runGitCommand(repo, {QStringLiteral("config"), QStringLiteral("core.worktree"),
+                                     outside}));
+        GitService git;
+        QSignalSpy errorSpy(&git, &GitService::errorOccurred);
+        git.setVaultRoot(repo);
+        QTRY_VERIFY_WITH_TIMEOUT(git.repository(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(errorSpy.count() > 0, 5000);
+        QCOMPARE(errorSpy.last().at(0).toString(), QStringLiteral("error.git.unsafe_config"));
+        git.commit(QStringLiteral("must not touch outside"));
+        QTRY_VERIFY_WITH_TIMEOUT(!git.busy(), 5000);
+        QCOMPARE(errorSpy.last().at(0).toString(), QStringLiteral("error.git.unsafe_config"));
+        QCOMPARE(readBytes(outside + QStringLiteral("/outside.txt")), QByteArray("outside\n"));
+    }
+}
+
+void TestMnemora::gitAttributesIndexAndLimits()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    {
+        const QString repo = temp.path() + QStringLiteral("/index-attrs");
+        QVERIFY(initGitRepo(repo));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/.gitattributes"),
+                              QByteArray("*.txt filter=evil\n")));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/a.txt"), "one\n"));
+        QVERIFY(commitGitAll(repo, QStringLiteral("base")));
+        QVERIFY(QFile::remove(repo + QStringLiteral("/.gitattributes")));
+        GitService git;
+        QSignalSpy errorSpy(&git, &GitService::errorOccurred);
+        git.setVaultRoot(repo);
+        QTRY_VERIFY_WITH_TIMEOUT(git.repository(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(errorSpy.count() > 0, 5000);
+        QCOMPARE(errorSpy.last().at(0).toString(), QStringLiteral("error.git.unsafe_config"));
+    }
+
+    {
+        const QString repo = temp.path() + QStringLiteral("/deep-attrs");
+        QVERIFY(initGitRepo(repo));
+        QString current = repo;
+        for (int i = 0; i < 70; ++i) {
+            current += QStringLiteral("/d");
+            if (i == 69) {
+                QVERIFY(QDir().mkpath(current));
+                QVERIFY(writeTextFile(current + QStringLiteral("/.gitattributes"),
+                                      QByteArray("*.txt filter=evil\n")));
+            }
+        }
+        GitService git;
+        QSignalSpy errorSpy(&git, &GitService::errorOccurred);
+        git.setVaultRoot(repo);
+        QTRY_VERIFY_WITH_TIMEOUT(git.repository(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(errorSpy.count() > 0, 5000);
+        QCOMPARE(errorSpy.last().at(0).toString(), QStringLiteral("error.git.unsafe_config"));
+    }
+}
+
+void TestMnemora::vaultSymlinkComponentsNoFollow()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    const QString outside = dir.filePath(QStringLiteral("outside"));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/real")));
+    QVERIFY(QDir().mkpath(outside));
+    QVERIFY(writeTextFile(root + QStringLiteral("/real/secret.md"), "inside\n"));
+    QVERIFY(writeTextFile(outside + QStringLiteral("/secret.md"), "outside\n"));
+    QVERIFY(QFile::link(root + QStringLiteral("/real"), root + QStringLiteral("/alias")));
+    QVERIFY(QFile::link(outside, root + QStringLiteral("/out-alias")));
+    QVERIFY(QFile::link(root + QStringLiteral("/real/secret.md"),
+                        root + QStringLiteral("/link-in.md")));
+    QVERIFY(QFile::link(outside + QStringLiteral("/secret.md"),
+                        root + QStringLiteral("/link-out.md")));
+
+    NoteIndex index;
+    index.setVaultRoot(root);
+    const QVariantList files = index.quickSwitchFiles(QStringLiteral("secret"));
+    for (const QVariant &value : files) {
+        const QString rel = value.toMap().value(QStringLiteral("relPath")).toString();
+        QVERIFY(!rel.startsWith(QStringLiteral("alias/")));
+        QVERIFY(rel != QStringLiteral("link-in.md"));
+        QVERIFY(rel != QStringLiteral("link-out.md"));
+    }
+
+    VaultController vault;
+    QVERIFY(vault.open(root));
+    QVERIFY(vault.absolutePath(QStringLiteral("alias/secret.md")).isEmpty());
+    QCOMPARE(vault.createFile(QStringLiteral("alias"), QStringLiteral("evil.md")), 2);
+    QCOMPARE(vault.createFolder(QStringLiteral("out-alias"), QStringLiteral("evil")), 2);
+    QVERIFY(!QFileInfo::exists(outside + QStringLiteral("/evil.md")));
+    QVERIFY(!QFileInfo::exists(outside + QStringLiteral("/evil")));
+
+    QCOMPARE(FileIO::readFile(root + QStringLiteral("/alias/secret.md"),
+                              FileIO::MaxFileBytes, root).status,
+             FileIO::ReadStatus::IoError);
+    QCOMPARE(FileIO::readFile(root + QStringLiteral("/link-in.md"),
+                              FileIO::MaxFileBytes, root).status,
+             FileIO::ReadStatus::IoError);
+    const FileIO::ReadResult plainRead = FileIO::readFile(root + QStringLiteral("/link-in.md"));
+    QCOMPARE(plainRead.status, FileIO::ReadStatus::Ok);
+    FileIO::SaveOptions options;
+    options.vaultRoot = root;
+    QCOMPARE(FileIO::saveFile(root + QStringLiteral("/link-in.md"), plainRead.identity,
+                              QByteArray("changed\n"), options).status,
+             FileIO::SaveStatus::IoError);
+    QCOMPARE(readBytes(root + QStringLiteral("/real/secret.md")), QByteArray("inside\n"));
+
+    QVERIFY(!VaultUtils::moveEntry(root + QStringLiteral("/alias/secret.md"),
+                                   root + QStringLiteral("/moved.md")));
+    QVERIFY(!VaultUtils::copyEntry(root + QStringLiteral("/real/secret.md"),
+                                   root + QStringLiteral("/alias/copied.md")));
+    QVERIFY(!VaultUtils::removeEntry(root + QStringLiteral("/out-alias/secret.md")));
+    QVERIFY(QFileInfo::exists(outside + QStringLiteral("/secret.md")));
+    QVERIFY(!QFileInfo::exists(root + QStringLiteral("/moved.md")));
+    QVERIFY(!QFileInfo::exists(outside + QStringLiteral("/copied.md")));
 }
 
 void TestMnemora::askpassSocketHardening()

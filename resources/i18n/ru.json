@@ -248,6 +248,7 @@
   "error.git.unstage_failed": "Не удалось убрать файл из индекса.",
   "error.git.commit_failed": "Коммит не выполнен.",
   "error.git.pull_failed": "Pull не выполнен.",
+  "error.git.pull_outside_vault": "Pull доступен только для хранилища, совпадающего с корнем репозитория.",
   "error.git.push_failed": "Push не выполнен.",
   "error.git.no_upstream": "У текущей ветки нет upstream. Настройте его в терминале.",
   "error.git.no_upstream_push": "У ветки нет upstream и не найден remote origin: %1",

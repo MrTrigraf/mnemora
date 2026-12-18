@@ -97,20 +97,15 @@ QString VaultController::relativePath(const QString &absPath) const
 {
     if (!isOpen() || absPath.isEmpty())
         return {};
-    const QFileInfo info(absPath);
-    const QString absolute = QDir::cleanPath(info.absoluteFilePath());
-    if (VaultUtils::entryExists(absolute)) {
-        const QString canonical = info.canonicalFilePath();
-        if (canonical.isEmpty() || !insideRoot(canonical))
-            return {};
-        return canonical == m_rootPath ? QString() : canonical.mid(m_rootPath.size() + 1);
-    }
+    const QString absolute = QDir::cleanPath(QFileInfo(absPath).absoluteFilePath());
     if (!VaultUtils::pathInside(absolute, m_rootPath))
         return {};
-    const QString parentCanonical = QFileInfo(info.absolutePath()).canonicalFilePath();
-    if (parentCanonical.isEmpty() || !insideRoot(parentCanonical))
+    const QString rel = absolute == m_rootPath ? QString()
+                                               : absolute.mid(m_rootPath.size() + 1);
+    QString error;
+    if (VaultUtils::resolveInsideRoot(m_rootPath, rel, true, &error).isEmpty())
         return {};
-    return absolute == m_rootPath ? QString() : absolute.mid(m_rootPath.size() + 1);
+    return rel;
 }
 
 QString VaultController::parentRel(const QString &relPath) const
@@ -174,71 +169,55 @@ QString VaultController::dirAbsForNewChild(const QString &parentRelPath, bool *o
     return dir;
 }
 
-bool VaultController::isAllowedEntry(const QFileInfo &info, const QString &parentCanonical) const
+bool VaultController::readChildren(const QString &relPath,
+                                   QVector<VaultUtils::DirEntry> *entries) const
 {
-    const QString name = info.fileName();
-    if (VaultUtils::isAlwaysHiddenName(name))
+    if (!entries)
         return false;
-    if (name.startsWith(QLatin1Char('.')) && !m_showHidden)
+    entries->clear();
+    QVector<VaultUtils::DirEntry> raw;
+    if (!VaultUtils::listDirectoryInsideRoot(m_rootPath, relPath, &raw))
         return false;
 
-    struct stat st{};
-    if (!VaultUtils::lstatPath(info.absoluteFilePath(), &st))
-        return false;
-    if (S_ISLNK(st.st_mode)) {
-        const QString target = info.canonicalFilePath();
-        if (target.isEmpty() || !insideRoot(target))
-            return false;
-        struct stat targetStat{};
-        if (::stat(QFile::encodeName(target).constData(), &targetStat) != 0
-            || (!S_ISDIR(targetStat.st_mode) && !S_ISREG(targetStat.st_mode)))
-            return false;
-        if (S_ISDIR(targetStat.st_mode) && !parentCanonical.isEmpty()
-            && (target == parentCanonical || parentCanonical.startsWith(target + QLatin1Char('/'))))
-            return false;
-    } else if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) {
-        return false;
+    QVector<VaultUtils::DirEntry> filtered;
+    for (VaultUtils::DirEntry entry : raw) {
+        if (VaultUtils::isAlwaysHiddenName(entry.name))
+            continue;
+        if (entry.name.startsWith(QLatin1Char('.')) && !m_showHidden)
+            continue;
+
+        if (entry.isSymlink) {
+            const QString childRel = relPath.isEmpty()
+                                         ? entry.name
+                                         : relPath + QLatin1Char('/') + entry.name;
+            const QString target = QFileInfo(absForRel(childRel)).canonicalFilePath();
+            if (target.isEmpty() || !insideRoot(target))
+                continue;
+            struct stat targetStat{};
+            if (::stat(QFile::encodeName(target).constData(), &targetStat) != 0
+                || !S_ISREG(targetStat.st_mode)) {
+                continue;
+            }
+            entry.isDir = false;
+            entry.isRegular = true;
+        }
+        if (!entry.isDir && !entry.isRegular)
+            continue;
+        if (!entry.isDir && VaultUtils::isBinaryName(entry.name))
+            continue;
+        filtered.append(entry);
     }
 
-    if (!info.isDir() && VaultUtils::isBinaryName(name))
-        return false;
-
-    return true;
-}
-
-bool VaultController::readChildren(const QString &relPath, QStringList *children) const
-{
-    const QString absDir = absForRel(relPath);
-    const QFileInfo dirInfo(absDir);
-    if (!dirInfo.exists() || !dirInfo.isDir())
-        return false;
-
-    const QString parentCanonical = dirInfo.canonicalFilePath();
-    if (parentCanonical.isEmpty() || !insideRoot(parentCanonical))
-        return false;
-
-    const QFileInfoList entries = QDir(absDir).entryInfoList(
-        QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
-
-    QFileInfoList filtered;
-    for (const QFileInfo &entry : entries) {
-        if (isAllowedEntry(entry, parentCanonical))
-            filtered.append(entry);
-    }
-
-    std::sort(filtered.begin(), filtered.end(), [this](const QFileInfo &a, const QFileInfo &b) {
-        if (a.isDir() != b.isDir())
-            return a.isDir();
-        const int compared = m_collator.compare(a.fileName(), b.fileName());
-        if (compared != 0)
-            return compared < 0;
-        return a.fileName() < b.fileName();
-    });
-
-    children->clear();
-    for (const QFileInfo &entry : filtered)
-        children->append(relPath.isEmpty() ? entry.fileName()
-                                           : relPath + QLatin1Char('/') + entry.fileName());
+    std::sort(filtered.begin(), filtered.end(),
+              [this](const VaultUtils::DirEntry &a, const VaultUtils::DirEntry &b) {
+                  if (a.isDir != b.isDir)
+                      return a.isDir;
+                  const int compared = m_collator.compare(a.name, b.name);
+                  if (compared != 0)
+                      return compared < 0;
+                  return a.name < b.name;
+              });
+    *entries = filtered;
     return true;
 }
 
@@ -272,20 +251,28 @@ bool VaultController::reloadDirectory(const QString &relPath)
     if (nodeIt == m_nodes.constEnd() || !nodeIt->isDir)
         return false;
 
-    QStringList newChildren;
-    if (!readChildren(relPath, &newChildren))
+    QVector<VaultUtils::DirEntry> entries;
+    if (!readChildren(relPath, &entries))
         return false;
+
+    QStringList newChildren;
+    newChildren.reserve(entries.size());
+    for (const VaultUtils::DirEntry &entry : entries) {
+        newChildren.append(relPath.isEmpty() ? entry.name
+                                             : relPath + QLatin1Char('/') + entry.name);
+    }
 
     const QStringList oldChildren = nodeIt->children;
 
-    for (const QString &childRel : newChildren) {
-        const QFileInfo childInfo(absForRel(childRel));
-        const bool isDir = childInfo.isDir();
-        const bool symLink = childInfo.isSymLink();
+    for (const VaultUtils::DirEntry &entry : entries) {
+        const QString childRel = relPath.isEmpty() ? entry.name
+                                                   : relPath + QLatin1Char('/') + entry.name;
+        const bool isDir = entry.isDir;
+        const bool symLink = entry.isSymlink;
         const auto existing = m_nodes.constFind(childRel);
         if (existing != m_nodes.constEnd() && existing->isDir == isDir) {
             Node updated = existing.value();
-            updated.name = childInfo.fileName();
+            updated.name = entry.name;
             updated.symLink = symLink;
             m_nodes.insert(childRel, updated);
         } else {
@@ -293,7 +280,7 @@ bool VaultController::reloadDirectory(const QString &relPath)
                 eraseSubtree(childRel);
             Node node;
             node.relPath = childRel;
-            node.name = childInfo.fileName();
+            node.name = entry.name;
             node.isDir = isDir;
             node.symLink = symLink;
             m_nodes.insert(childRel, node);
@@ -589,48 +576,29 @@ void VaultController::appendFolderChoices(const QString &dirRel, int depth, cons
 {
     if (depth > 64 || out.size() >= 10000)
         return;
-    const QString absDir = absForRel(dirRel);
-    const QFileInfo dirInfo(absDir);
-    const QString parentCanonical = dirInfo.canonicalFilePath();
-    if (parentCanonical.isEmpty() || !insideRoot(parentCanonical))
+    QVector<VaultUtils::DirEntry> entries;
+    if (!readChildren(dirRel, &entries))
         return;
 
-    QFileInfoList entries = QDir(absDir).entryInfoList(
-        QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
-    QFileInfoList filtered;
-    for (const QFileInfo &entry : entries) {
-        if (!entry.isDir())
+    for (const VaultUtils::DirEntry &entry : entries) {
+        if (!entry.isDir || entry.isSymlink)
             continue;
-        if (!isAllowedEntry(entry, parentCanonical))
-            continue;
-        filtered.append(entry);
-    }
-
-    std::sort(filtered.begin(), filtered.end(), [this](const QFileInfo &a, const QFileInfo &b) {
-        const int compared = m_collator.compare(a.fileName(), b.fileName());
-        if (compared != 0)
-            return compared < 0;
-        return a.fileName() < b.fileName();
-    });
-
-    for (const QFileInfo &entry : filtered) {
-        const QString childRel = dirRel.isEmpty() ? entry.fileName()
-                                                  : dirRel + QLatin1Char('/') + entry.fileName();
+        const QString childRel = dirRel.isEmpty() ? entry.name
+                                                  : dirRel + QLatin1Char('/') + entry.name;
         if (!excludeRel.isEmpty()
             && (childRel == excludeRel || childRel.startsWith(excludeRel + QLatin1Char('/'))))
             continue;
-        const QString canonical = entry.canonicalFilePath();
-        if (canonical.isEmpty() || ancestors.contains(canonical))
+        if (ancestors.contains(childRel))
             continue;
 
         QVariantMap item;
         item.insert(QStringLiteral("relPath"), childRel);
-        item.insert(QStringLiteral("name"), entry.fileName());
+        item.insert(QStringLiteral("name"), entry.name);
         item.insert(QStringLiteral("depth"), depth);
         out.append(item);
 
         QSet<QString> next = ancestors;
-        next.insert(canonical);
+        next.insert(childRel);
         appendFolderChoices(childRel, depth + 1, excludeRel, next, out);
     }
 }

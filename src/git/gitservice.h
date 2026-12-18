@@ -4,6 +4,7 @@
 #include <QHash>
 #include <QLocalServer>
 #include <QObject>
+#include <QPair>
 #include <QProcess>
 #include <QQueue>
 #include <QString>
@@ -174,7 +175,11 @@ private:
                            QString *validatedPath = nullptr,
                            QString *validatedFromPath = nullptr) const;
     QString unsafeConfigReason(const QByteArray &configList) const;
-    QString unsafeAttributesReason() const;
+    QString unsafeAttributeContent(const QByteArray &bytes, const QString &source) const;
+    void runAttributesCheck(std::function<void(bool, const QString &)> callback);
+    void runIndexAttributeCheck(const QString &repoRoot,
+                                const QVector<QPair<QString, QString>> &items, int index,
+                                std::function<void(bool, const QString &)> callback);
     void runSafetyCheck(std::function<void(bool, const QString &)> callback);
     void runPushCommand(const QString &branch, bool setUpstream, std::function<void()> done);
 

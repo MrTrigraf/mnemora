@@ -1,4 +1,4 @@
-MNEMORA_VERSION = 1.1.0
+MNEMORA_VERSION = 1.1.1
 
 isEmpty(PREFIX): PREFIX = /usr
 

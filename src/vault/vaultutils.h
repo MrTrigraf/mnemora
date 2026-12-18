@@ -2,11 +2,21 @@
 
 #include <QByteArray>
 #include <QString>
+#include <QVector>
 #include <sys/stat.h>
 
 namespace VaultUtils {
 
 constexpr qint64 MaxControlFileBytes = 1024 * 1024;
+
+struct DirEntry {
+    QString name;
+    bool isDir = false;
+    bool isRegular = false;
+    bool isSymlink = false;
+};
+
+enum class RootReadStatus { Ok, NotFound, Error };
 
 bool isBinaryName(const QString &name);
 bool isAlwaysHiddenName(const QString &name);
@@ -25,6 +35,15 @@ QString resolveInsideRoot(const QString &root, const QString &rel, bool allowMis
                           QString *error = nullptr);
 QString resolveAbsoluteInsideRoot(const QString &root, const QString &absPath, bool allowMissing,
                                   QString *error = nullptr);
+int openDirectoryFd(const QString &dirAbs, QString *error = nullptr, int *errnoOut = nullptr);
+bool ensureDirectoryNoFollow(const QString &dirAbs, QString *error = nullptr);
+RootReadStatus readFileInsideRoot(const QString &root, const QString &rel, qint64 maxBytes,
+                                  QByteArray *out, struct stat *statOut = nullptr,
+                                  QString *error = nullptr);
+bool lstatInsideRoot(const QString &root, const QString &rel, struct stat *out,
+                     bool *exists = nullptr, QString *error = nullptr);
+bool listDirectoryInsideRoot(const QString &root, const QString &relDir,
+                             QVector<DirEntry> *entries, QString *error = nullptr);
 bool writeNewFileNoFollow(const QString &dirAbs, const QString &name, const QByteArray &bytes,
                           QString *error = nullptr);
 bool replaceFileNoFollow(const QString &dirAbs, const QString &name, const QByteArray &bytes,

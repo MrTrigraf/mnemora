@@ -248,6 +248,7 @@
   "error.git.unstage_failed": "Could not unstage the file.",
   "error.git.commit_failed": "Commit failed.",
   "error.git.pull_failed": "Pull failed.",
+  "error.git.pull_outside_vault": "Pull is only available when the vault is the repository root.",
   "error.git.push_failed": "Push failed.",
   "error.git.no_upstream": "The current branch has no upstream. Configure it in a terminal.",
   "error.git.no_upstream_push": "The current branch has no upstream and no origin remote: %1",

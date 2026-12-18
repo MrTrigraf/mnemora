@@ -10,6 +10,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -79,28 +80,135 @@ bool fsyncFd(int fd)
     return true;
 }
 
-bool copyFileNoFollow(const QString &src, const QString &dst, QString *error)
+bool splitAbsoluteParent(const QString &path, QString *parentDir, QByteArray *name,
+                         QString *error)
 {
-    const QByteArray encodedSrc = QFile::encodeName(src);
-    const int srcFd = ::open(encodedSrc.constData(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    const QString clean = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+    if (clean.isEmpty() || clean == QStringLiteral("/")) {
+        setError(error, QStringLiteral("Invalid path: %1").arg(path));
+        return false;
+    }
+    const int slash = clean.lastIndexOf(QLatin1Char('/'));
+    const QString parent = slash <= 0 ? QStringLiteral("/") : clean.left(slash);
+    const QString base = clean.mid(slash + 1);
+    if (base.isEmpty() || base == QStringLiteral(".") || base == QStringLiteral("..")
+        || base.contains(QChar(0))) {
+        setError(error, QStringLiteral("Invalid path: %1").arg(path));
+        return false;
+    }
+    if (parentDir)
+        *parentDir = parent;
+    if (name)
+        *name = QFile::encodeName(base);
+    return true;
+}
+
+bool splitRelative(const QString &rel, QString *dirRel, QByteArray *name, QString *error)
+{
+    bool ok = false;
+    const QString clean = cleanRelPath(rel, &ok);
+    if (!ok || clean.isEmpty()) {
+        setError(error, QStringLiteral("Invalid relative path."));
+        return false;
+    }
+    const int slash = clean.lastIndexOf(QLatin1Char('/'));
+    const QString base = slash < 0 ? clean : clean.mid(slash + 1);
+    if (base.isEmpty() || base == QStringLiteral(".") || base == QStringLiteral("..")
+        || base.contains(QChar(0))) {
+        setError(error, QStringLiteral("Invalid relative path."));
+        return false;
+    }
+    if (dirRel)
+        *dirRel = slash < 0 ? QString() : clean.left(slash);
+    if (name)
+        *name = QFile::encodeName(base);
+    return true;
+}
+
+QString canonicalRoot(const QString &root, QString *error)
+{
+    if (root.isEmpty()) {
+        setError(error, QStringLiteral("Vault root is empty."));
+        return {};
+    }
+    const QFileInfo rootInfo(root);
+    const QString rootCanonical = rootInfo.canonicalFilePath();
+    if (rootCanonical.isEmpty() || !rootInfo.isDir()) {
+        setError(error, QStringLiteral("Vault root is not a directory."));
+        return {};
+    }
+    return rootCanonical;
+}
+
+bool readAtFd(int fd, qint64 maxBytes, QByteArray *out, struct stat *statOut, QString *error)
+{
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        setError(error, errnoString());
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        setError(error, QStringLiteral("Not a regular file."));
+        return false;
+    }
+    if (maxBytes > 0 && st.st_size > maxBytes) {
+        setError(error, QStringLiteral("File is too large."));
+        return false;
+    }
+    QByteArray data;
+    data.reserve(static_cast<qsizetype>(qMin<qint64>(st.st_size,
+                                                     maxBytes > 0 ? maxBytes : st.st_size)));
+    char buffer[64 * 1024];
+    for (;;) {
+        const ssize_t count = ::read(fd, buffer, sizeof(buffer));
+        if (count < 0) {
+            if (errno == EINTR)
+                continue;
+            setError(error, errnoString());
+            return false;
+        }
+        if (count == 0)
+            break;
+        if (maxBytes > 0 && data.size() + count > maxBytes) {
+            setError(error, QStringLiteral("File is too large."));
+            return false;
+        }
+        data.append(buffer, static_cast<qsizetype>(count));
+    }
+    if (out)
+        *out = data;
+    if (statOut)
+        *statOut = st;
+    return true;
+}
+
+bool copyFileAt(int srcDirFd, const QByteArray &srcName, int dstDirFd,
+                const QByteArray &dstName, bool *created, QString *error)
+{
+    const int srcFd = ::openat(srcDirFd, srcName.constData(),
+                               O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
     if (srcFd < 0) {
-        setError(error, QStringLiteral("Cannot open source file: %1").arg(src));
+        setError(error, QStringLiteral("Cannot open source file: %1")
+                            .arg(QString::fromLocal8Bit(srcName)));
         return false;
     }
     struct stat st{};
     if (::fstat(srcFd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        setError(error, QStringLiteral("Source is not a regular file: %1").arg(src));
+        setError(error, QStringLiteral("Source is not a regular file: %1")
+                            .arg(QString::fromLocal8Bit(srcName)));
         ::close(srcFd);
         return false;
     }
-    const QByteArray encodedDst = QFile::encodeName(dst);
-    const int dstFd = ::open(encodedDst.constData(),
-                             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+    const int dstFd = ::openat(dstDirFd, dstName.constData(),
+                               O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (dstFd < 0) {
-        setError(error, QStringLiteral("Cannot create file: %1").arg(dst));
+        setError(error, QStringLiteral("Cannot create file: %1")
+                            .arg(QString::fromLocal8Bit(dstName)));
         ::close(srcFd);
         return false;
     }
+    if (created)
+        *created = true;
 
     bool ok = true;
     char buffer[64 * 1024];
@@ -131,83 +239,149 @@ bool copyFileNoFollow(const QString &src, const QString &dst, QString *error)
     }
     ::close(srcFd);
     if (!ok) {
-        ::unlink(encodedDst.constData());
+        ::unlinkat(dstDirFd, dstName.constData(), 0);
+        if (created)
+            *created = false;
         return false;
     }
     return true;
 }
 
-bool copyRecursive(const QString &src, const QString &dst, QString *error)
+bool copyRecursiveAt(int srcDirFd, const QByteArray &srcName, int dstDirFd,
+                     const QByteArray &dstName, bool *created, QString *error)
 {
     struct stat st{};
-    if (!lstatPath(src, &st)) {
-        setError(error, QStringLiteral("Source does not exist: %1").arg(src));
+    if (::fstatat(srcDirFd, srcName.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        setError(error, QStringLiteral("Source does not exist: %1")
+                            .arg(QString::fromLocal8Bit(srcName)));
         return false;
     }
     if (S_ISLNK(st.st_mode)) {
-        setError(error, QStringLiteral("Copying symlinks is not allowed: %1").arg(src));
+        setError(error, QStringLiteral("Copying symlinks is not allowed: %1")
+                            .arg(QString::fromLocal8Bit(srcName)));
         return false;
     }
     if (S_ISDIR(st.st_mode)) {
-        const QByteArray encodedDst = QFile::encodeName(dst);
-        if (::mkdir(encodedDst.constData(), 0755) != 0) {
-            setError(error, QStringLiteral("Cannot create directory: %1").arg(dst));
+        if (::mkdirat(dstDirFd, dstName.constData(), 0755) != 0) {
+            setError(error, QStringLiteral("Cannot create directory: %1")
+                                .arg(QString::fromLocal8Bit(dstName)));
             return false;
         }
-        const QFileInfoList children = QDir(src).entryInfoList(
-            QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
-            QDir::Name);
-        for (const QFileInfo &child : children) {
-            if (!copyRecursive(child.absoluteFilePath(),
-                               dst + QLatin1Char('/') + child.fileName(), error))
-                return false;
+        if (created)
+            *created = true;
+        const int srcChildFd = ::openat(srcDirFd, srcName.constData(),
+                                        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (srcChildFd < 0) {
+            setError(error, QStringLiteral("Cannot open source directory: %1")
+                                .arg(QString::fromLocal8Bit(srcName)));
+            return false;
         }
-        return true;
+        const int dstChildFd = ::openat(dstDirFd, dstName.constData(),
+                                        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (dstChildFd < 0) {
+            setError(error, QStringLiteral("Cannot open destination directory: %1")
+                                .arg(QString::fromLocal8Bit(dstName)));
+            ::close(srcChildFd);
+            return false;
+        }
+        DIR *dir = ::fdopendir(srcChildFd);
+        if (!dir) {
+            setError(error, errnoString());
+            ::close(srcChildFd);
+            ::close(dstChildFd);
+            return false;
+        }
+        bool ok = true;
+        const int dirFd = ::dirfd(dir);
+        for (;;) {
+            errno = 0;
+            struct dirent *child = ::readdir(dir);
+            if (!child) {
+                if (errno != 0) {
+                    setError(error, errnoString());
+                    ok = false;
+                }
+                break;
+            }
+            const QByteArray childName(child->d_name);
+            if (childName == "." || childName == "..")
+                continue;
+            if (!copyRecursiveAt(dirFd, childName, dstChildFd, childName, nullptr, error)) {
+                ok = false;
+                break;
+            }
+        }
+        ::closedir(dir);
+        ::close(dstChildFd);
+        return ok;
     }
     if (!S_ISREG(st.st_mode)) {
-        setError(error, QStringLiteral("Unsupported file type: %1").arg(src));
+        setError(error, QStringLiteral("Unsupported file type: %1")
+                            .arg(QString::fromLocal8Bit(srcName)));
         return false;
     }
-    return copyFileNoFollow(src, dst, error);
+    return copyFileAt(srcDirFd, srcName, dstDirFd, dstName, created, error);
 }
 
-bool removeRecursive(const QString &path, QString *error)
+bool removeRecursiveAt(int dirFd, const QByteArray &name, QString *error)
 {
     struct stat st{};
-    if (!lstatPath(path, &st)) {
+    if (::fstatat(dirFd, name.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
         if (errno == ENOENT)
             return true;
         setError(error, errnoString());
         return false;
     }
     if (!S_ISDIR(st.st_mode)) {
-        if (::unlink(QFile::encodeName(path).constData()) != 0) {
-            setError(error, QStringLiteral("Cannot remove: %1").arg(path));
+        if (::unlinkat(dirFd, name.constData(), 0) != 0) {
+            if (errno == ENOENT)
+                return true;
+            setError(error, QStringLiteral("Cannot remove: %1")
+                                .arg(QString::fromLocal8Bit(name)));
             return false;
         }
         return true;
     }
 
-    const QFileInfoList children = QDir(path).entryInfoList(
-        QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
-        QDir::Name);
-    for (const QFileInfo &child : children) {
-        if (!removeRecursive(child.absoluteFilePath(), error))
-            return false;
-    }
-    if (::rmdir(QFile::encodeName(path).constData()) != 0) {
-        setError(error, QStringLiteral("Cannot remove directory: %1").arg(path));
+    const int childFd = ::openat(dirFd, name.constData(),
+                                 O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (childFd < 0) {
+        setError(error, QStringLiteral("Cannot open directory: %1")
+                            .arg(QString::fromLocal8Bit(name)));
         return false;
     }
-    return true;
-}
-
-bool openDirectoryNoFollow(const QString &dirAbs, int *fd, QString *error)
-{
-    *fd = ::open(QFile::encodeName(dirAbs).constData(),
-                 O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (*fd < 0) {
-        setError(error, QStringLiteral("Cannot open directory: %1").arg(dirAbs));
+    DIR *dir = ::fdopendir(childFd);
+    if (!dir) {
+        setError(error, errnoString());
+        ::close(childFd);
+        return false;
+    }
+    bool ok = true;
+    const int currentFd = ::dirfd(dir);
+    for (;;) {
+        errno = 0;
+        struct dirent *child = ::readdir(dir);
+        if (!child) {
+            if (errno != 0) {
+                setError(error, errnoString());
+                ok = false;
+            }
+            break;
+        }
+        const QByteArray childName(child->d_name);
+        if (childName == "." || childName == "..")
+            continue;
+        if (!removeRecursiveAt(currentFd, childName, error)) {
+            ok = false;
+            break;
+        }
+    }
+    ::closedir(dir);
+    if (!ok)
+        return false;
+    if (::unlinkat(dirFd, name.constData(), AT_REMOVEDIR) != 0) {
+        setError(error, QStringLiteral("Cannot remove directory: %1")
+                            .arg(QString::fromLocal8Bit(name)));
         return false;
     }
     return true;
@@ -281,6 +455,237 @@ bool entryExists(const QString &path)
     return lstatPath(path, &st);
 }
 
+int openDirectoryFd(const QString &dirAbs, QString *error, int *errnoOut)
+{
+    if (errnoOut)
+        *errnoOut = 0;
+    if (dirAbs.isEmpty() || !dirAbs.startsWith(QLatin1Char('/'))) {
+        setError(error, QStringLiteral("Invalid directory path."));
+        if (errnoOut)
+            *errnoOut = EINVAL;
+        return -1;
+    }
+    const QString clean = QDir::cleanPath(dirAbs);
+    int current = ::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (current < 0) {
+        const int code = errno;
+        setError(error, errnoString(code));
+        if (errnoOut)
+            *errnoOut = code;
+        return -1;
+    }
+    const QStringList parts = clean.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    for (const QString &part : parts) {
+        const QByteArray encoded = QFile::encodeName(part);
+        const int next = ::openat(current, encoded.constData(),
+                                  O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (next < 0) {
+            int code = errno;
+            if (code == ELOOP || code == ENOTDIR) {
+                struct stat linkSt{};
+                if (::fstatat(current, encoded.constData(), &linkSt,
+                              AT_SYMLINK_NOFOLLOW) == 0
+                    && S_ISLNK(linkSt.st_mode)) {
+                    code = ELOOP;
+                }
+            }
+            if (code == ELOOP)
+                setError(error, QStringLiteral("Symlink path components are not allowed."));
+            else
+                setError(error, errnoString(code));
+            if (errnoOut)
+                *errnoOut = code;
+            ::close(current);
+            return -1;
+        }
+        ::close(current);
+        current = next;
+    }
+    return current;
+}
+
+bool ensureDirectoryNoFollow(const QString &dirAbs, QString *error)
+{
+    if (dirAbs.isEmpty() || !dirAbs.startsWith(QLatin1Char('/'))) {
+        setError(error, QStringLiteral("Invalid directory path."));
+        return false;
+    }
+    const QString clean = QDir::cleanPath(dirAbs);
+    int current = ::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (current < 0) {
+        setError(error, errnoString());
+        return false;
+    }
+    const QStringList parts = clean.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    for (const QString &part : parts) {
+        const QByteArray encoded = QFile::encodeName(part);
+        int next = ::openat(current, encoded.constData(),
+                            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (next < 0 && errno == ENOENT) {
+            if (::mkdirat(current, encoded.constData(), 0755) != 0 && errno != EEXIST) {
+                const int code = errno;
+                setError(error, errnoString(code));
+                ::close(current);
+                return false;
+            }
+            next = ::openat(current, encoded.constData(),
+                            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        }
+        if (next < 0) {
+            const int code = errno;
+            if (code == ELOOP)
+                setError(error, QStringLiteral("Symlink path components are not allowed."));
+            else
+                setError(error, errnoString(code));
+            ::close(current);
+            return false;
+        }
+        ::close(current);
+        current = next;
+    }
+    ::close(current);
+    return true;
+}
+
+RootReadStatus readFileInsideRoot(const QString &root, const QString &rel, qint64 maxBytes,
+                                  QByteArray *out, struct stat *statOut, QString *error)
+{
+    if (out)
+        out->clear();
+    const QString rootCanonical = canonicalRoot(root, error);
+    if (rootCanonical.isEmpty())
+        return RootReadStatus::Error;
+    QString dirRel;
+    QByteArray name;
+    if (!splitRelative(rel, &dirRel, &name, error))
+        return RootReadStatus::Error;
+    const QString parentAbs = dirRel.isEmpty() ? rootCanonical
+                                               : rootCanonical + QLatin1Char('/') + dirRel;
+    int err = 0;
+    const int parentFd = openDirectoryFd(parentAbs, error, &err);
+    if (parentFd < 0)
+        return (err == ENOENT || err == ENOTDIR) ? RootReadStatus::NotFound
+                                                 : RootReadStatus::Error;
+    const int fd = ::openat(parentFd, name.constData(),
+                            O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    const int openErr = errno;
+    ::close(parentFd);
+    if (fd < 0) {
+        if (openErr == ENOENT || openErr == ENOTDIR)
+            return RootReadStatus::NotFound;
+        if (openErr == ELOOP)
+            setError(error, QStringLiteral("Symlink path components are not allowed."));
+        else
+            setError(error, errnoString(openErr));
+        return RootReadStatus::Error;
+    }
+    const bool ok = readAtFd(fd, maxBytes, out, statOut, error);
+    ::close(fd);
+    return ok ? RootReadStatus::Ok : RootReadStatus::Error;
+}
+
+bool lstatInsideRoot(const QString &root, const QString &rel, struct stat *out,
+                     bool *exists, QString *error)
+{
+    if (exists)
+        *exists = false;
+    const QString rootCanonical = canonicalRoot(root, error);
+    if (rootCanonical.isEmpty())
+        return false;
+    QString dirRel;
+    QByteArray name;
+    if (!splitRelative(rel, &dirRel, &name, error))
+        return false;
+    const QString parentAbs = dirRel.isEmpty() ? rootCanonical
+                                               : rootCanonical + QLatin1Char('/') + dirRel;
+    int err = 0;
+    const int parentFd = openDirectoryFd(parentAbs, error, &err);
+    if (parentFd < 0) {
+        if (err == ENOENT || err == ENOTDIR) {
+            if (error)
+                error->clear();
+            return false;
+        }
+        return false;
+    }
+    struct stat st{};
+    const int result = ::fstatat(parentFd, name.constData(), &st, AT_SYMLINK_NOFOLLOW);
+    const int statErr = errno;
+    ::close(parentFd);
+    if (result != 0) {
+        if (statErr == ENOENT || statErr == ENOTDIR) {
+            if (error)
+                error->clear();
+            return false;
+        }
+        setError(error, errnoString(statErr));
+        return false;
+    }
+    if (exists)
+        *exists = true;
+    if (out)
+        *out = st;
+    return true;
+}
+
+bool listDirectoryInsideRoot(const QString &root, const QString &relDir,
+                             QVector<DirEntry> *entries, QString *error)
+{
+    if (entries)
+        entries->clear();
+    if (!entries) {
+        setError(error, QStringLiteral("No output list."));
+        return false;
+    }
+    const QString rootCanonical = canonicalRoot(root, error);
+    if (rootCanonical.isEmpty())
+        return false;
+    bool ok = false;
+    const QString clean = cleanRelPath(relDir, &ok);
+    if (!ok) {
+        setError(error, QStringLiteral("Invalid relative path."));
+        return false;
+    }
+    const QString dirAbs = clean.isEmpty() ? rootCanonical
+                                           : rootCanonical + QLatin1Char('/') + clean;
+    const int fd = openDirectoryFd(dirAbs, error);
+    if (fd < 0)
+        return false;
+    DIR *dir = ::fdopendir(fd);
+    if (!dir) {
+        setError(error, errnoString());
+        ::close(fd);
+        return false;
+    }
+    const int dirFd = ::dirfd(dir);
+    for (;;) {
+        errno = 0;
+        struct dirent *child = ::readdir(dir);
+        if (!child) {
+            if (errno != 0) {
+                setError(error, errnoString());
+                ::closedir(dir);
+                return false;
+            }
+            break;
+        }
+        const QByteArray rawName(child->d_name);
+        if (rawName == "." || rawName == "..")
+            continue;
+        struct stat st{};
+        if (::fstatat(dirFd, rawName.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0)
+            continue;
+        DirEntry entry;
+        entry.name = QFile::decodeName(rawName);
+        entry.isDir = S_ISDIR(st.st_mode);
+        entry.isRegular = S_ISREG(st.st_mode);
+        entry.isSymlink = S_ISLNK(st.st_mode);
+        entries->append(entry);
+    }
+    ::closedir(dir);
+    return true;
+}
+
 QString suggestFreeName(const QString &dirPath, const QString &name)
 {
     const QFileInfo info(name);
@@ -311,55 +716,149 @@ QString duplicateName(const QString &dirPath, const QString &name, bool isDir)
 
 bool copyEntry(const QString &src, const QString &dst, QString *error)
 {
-    if (entryExists(dst)) {
+    QString parent;
+    QByteArray name;
+    if (!splitAbsoluteParent(src, &parent, &name, error))
+        return false;
+    const int srcParentFd = openDirectoryFd(parent, error);
+    if (srcParentFd < 0)
+        return false;
+
+    QString dstParent;
+    QByteArray dstName;
+    if (!splitAbsoluteParent(dst, &dstParent, &dstName, error)) {
+        ::close(srcParentFd);
+        return false;
+    }
+    const int dstParentFd = openDirectoryFd(dstParent, error);
+    if (dstParentFd < 0) {
+        ::close(srcParentFd);
+        return false;
+    }
+
+    struct stat dstSt{};
+    if (::fstatat(dstParentFd, dstName.constData(), &dstSt, AT_SYMLINK_NOFOLLOW) == 0) {
         setError(error, QStringLiteral("Destination already exists: %1").arg(dst));
+        ::close(srcParentFd);
+        ::close(dstParentFd);
         return false;
     }
-    if (!copyRecursive(src, dst, error)) {
-        QString ignored;
-        removeRecursive(dst, &ignored);
+
+    bool created = false;
+    if (!copyRecursiveAt(srcParentFd, name, dstParentFd, dstName, &created, error)) {
+        if (created) {
+            QString ignored;
+            removeRecursiveAt(dstParentFd, dstName, &ignored);
+        }
+        ::close(srcParentFd);
+        ::close(dstParentFd);
         return false;
     }
+    fsyncFd(dstParentFd);
+    ::close(srcParentFd);
+    ::close(dstParentFd);
     return true;
 }
 
 bool removeEntry(const QString &path, QString *error)
 {
-    return removeRecursive(path, error);
+    QString parent;
+    QByteArray name;
+    if (!splitAbsoluteParent(path, &parent, &name, error))
+        return false;
+    const int parentFd = openDirectoryFd(parent, error);
+    if (parentFd < 0)
+        return false;
+    const bool ok = removeRecursiveAt(parentFd, name, error);
+    if (ok)
+        fsyncFd(parentFd);
+    ::close(parentFd);
+    return ok;
 }
 
 bool moveEntry(const QString &src, const QString &dst, QString *error)
 {
-    if (entryExists(dst)) {
-        setError(error, QStringLiteral("Destination already exists: %1").arg(dst));
+    QString srcParent;
+    QByteArray srcName;
+    if (!splitAbsoluteParent(src, &srcParent, &srcName, error))
         return false;
-    }
-    const QByteArray encodedSrc = QFile::encodeName(src);
-    const QByteArray encodedDst = QFile::encodeName(dst);
-    if (::syscall(SYS_renameat2, AT_FDCWD, encodedSrc.constData(),
-                  AT_FDCWD, encodedDst.constData(), RENAME_NOREPLACE) == 0)
-        return true;
-    if (errno == EEXIST) {
-        setError(error, QStringLiteral("Destination already exists: %1").arg(dst));
+    QString dstParent;
+    QByteArray dstName;
+    if (!splitAbsoluteParent(dst, &dstParent, &dstName, error))
         return false;
-    }
-    if (errno != EXDEV && errno != ENOSYS && errno != EINVAL) {
-        setError(error, errnoString());
+    const int srcParentFd = openDirectoryFd(srcParent, error);
+    if (srcParentFd < 0)
+        return false;
+    const int dstParentFd = openDirectoryFd(dstParent, error);
+    if (dstParentFd < 0) {
+        ::close(srcParentFd);
         return false;
     }
 
-    QString copyError;
-    if (!copyRecursive(src, dst, &copyError)) {
-        QString ignored;
-        removeRecursive(dst, &ignored);
-        setError(error, copyError);
+    struct stat srcSt{};
+    if (::fstatat(srcParentFd, srcName.constData(), &srcSt, AT_SYMLINK_NOFOLLOW) != 0) {
+        setError(error, QStringLiteral("Source does not exist: %1").arg(src));
+        ::close(srcParentFd);
+        ::close(dstParentFd);
+        return false;
+    }
+    if (S_ISLNK(srcSt.st_mode)) {
+        setError(error, QStringLiteral("Moving symlinks is not allowed: %1").arg(src));
+        ::close(srcParentFd);
+        ::close(dstParentFd);
+        return false;
+    }
+
+    struct stat dstSt{};
+    if (::fstatat(dstParentFd, dstName.constData(), &dstSt, AT_SYMLINK_NOFOLLOW) == 0) {
+        setError(error, QStringLiteral("Destination already exists: %1").arg(dst));
+        ::close(srcParentFd);
+        ::close(dstParentFd);
+        return false;
+    }
+
+    const long renameResult = ::syscall(SYS_renameat2, srcParentFd, srcName.constData(),
+                                        dstParentFd, dstName.constData(), RENAME_NOREPLACE);
+    if (renameResult == 0) {
+        fsyncFd(dstParentFd);
+        ::close(srcParentFd);
+        ::close(dstParentFd);
+        return true;
+    }
+    const int renameErr = errno;
+    if (renameErr == EEXIST) {
+        setError(error, QStringLiteral("Destination already exists: %1").arg(dst));
+        ::close(srcParentFd);
+        ::close(dstParentFd);
+        return false;
+    }
+    if (renameErr != EXDEV && renameErr != ENOSYS && renameErr != EINVAL) {
+        setError(error, errnoString(renameErr));
+        ::close(srcParentFd);
+        ::close(dstParentFd);
+        return false;
+    }
+
+    bool created = false;
+    if (!copyRecursiveAt(srcParentFd, srcName, dstParentFd, dstName, &created, error)) {
+        if (created) {
+            QString ignored;
+            removeRecursiveAt(dstParentFd, dstName, &ignored);
+        }
+        ::close(srcParentFd);
+        ::close(dstParentFd);
         return false;
     }
     QString removeError;
-    if (!removeRecursive(src, &removeError)) {
+    if (!removeRecursiveAt(srcParentFd, srcName, &removeError)) {
         setError(error, removeError);
+        ::close(srcParentFd);
+        ::close(dstParentFd);
         return false;
     }
+    fsyncFd(dstParentFd);
+    ::close(srcParentFd);
+    ::close(dstParentFd);
     return true;
 }
 
@@ -416,7 +915,7 @@ QString cleanRelPath(const QString &rel, bool *ok)
             *ok = true;
         return {};
     }
-    if (QDir::isAbsolutePath(cleaned))
+    if (cleaned.startsWith(QLatin1Char('/')))
         return {};
     cleaned = QDir::cleanPath(cleaned);
     if (cleaned == QStringLiteral("..") || cleaned.startsWith(QStringLiteral("../")))
@@ -442,16 +941,9 @@ bool pathInside(const QString &path, const QString &root)
 QString resolveInsideRoot(const QString &root, const QString &rel, bool allowMissing,
                           QString *error)
 {
-    if (root.isEmpty()) {
-        setError(error, QStringLiteral("Vault root is empty."));
+    const QString rootCanonical = canonicalRoot(root, error);
+    if (rootCanonical.isEmpty())
         return {};
-    }
-    const QFileInfo rootInfo(root);
-    const QString rootCanonical = rootInfo.canonicalFilePath();
-    if (rootCanonical.isEmpty() || !rootInfo.isDir()) {
-        setError(error, QStringLiteral("Vault root is not a directory."));
-        return {};
-    }
     bool ok = false;
     const QString clean = cleanRelPath(rel, &ok);
     if (!ok) {
@@ -482,27 +974,14 @@ QString resolveInsideRoot(const QString &root, const QString &rel, bool allowMis
             return {};
         }
         if (S_ISLNK(st.st_mode)) {
-            const QString target = QFileInfo(next).canonicalFilePath();
-            if (target.isEmpty() || !pathInside(target, rootCanonical)) {
-                setError(error, QStringLiteral("Symlink escapes the vault root."));
-                return {};
-            }
-            current = target;
-        } else {
-            current = next;
+            setError(error, QStringLiteral("Symlink path components are not allowed."));
+            return {};
         }
-        if (i + 1 < parts.size()) {
-            struct stat dirStat{};
-            if (::stat(QFile::encodeName(current).constData(), &dirStat) != 0
-                || !S_ISDIR(dirStat.st_mode)) {
-                setError(error, QStringLiteral("Path component is not a directory."));
-                return {};
-            }
+        if (i + 1 < parts.size() && !S_ISDIR(st.st_mode)) {
+            setError(error, QStringLiteral("Path component is not a directory."));
+            return {};
         }
-    }
-    if (!pathInside(current, rootCanonical)) {
-        setError(error, QStringLiteral("Path escapes the vault root."));
-        return {};
+        current = next;
     }
     return current;
 }
@@ -510,25 +989,18 @@ QString resolveInsideRoot(const QString &root, const QString &rel, bool allowMis
 QString resolveAbsoluteInsideRoot(const QString &root, const QString &absPath, bool allowMissing,
                                   QString *error)
 {
-    if (root.isEmpty() || absPath.isEmpty()) {
+    const QString rootCanonical = canonicalRoot(root, error);
+    if (rootCanonical.isEmpty())
+        return {};
+    if (absPath.isEmpty()) {
         setError(error, QStringLiteral("Invalid path."));
         return {};
     }
-    const QFileInfo rootInfo(root);
-    const QString rootCanonical = rootInfo.canonicalFilePath();
-    if (rootCanonical.isEmpty()) {
-        setError(error, QStringLiteral("Vault root is not available."));
-        return {};
-    }
     const QFileInfo info(absPath);
-    QString clean = QDir::cleanPath(info.absoluteFilePath());
+    const QString clean = QDir::cleanPath(info.absoluteFilePath());
     if (!pathInside(clean, rootCanonical)) {
-        const QString canonical = info.canonicalFilePath();
-        if (canonical.isEmpty() || !pathInside(canonical, rootCanonical)) {
-            setError(error, QStringLiteral("Path is outside the vault root."));
-            return {};
-        }
-        clean = canonical;
+        setError(error, QStringLiteral("Path is outside the vault root."));
+        return {};
     }
     const QString rel = clean == rootCanonical ? QString() : clean.mid(rootCanonical.size() + 1);
     return resolveInsideRoot(rootCanonical, rel, allowMissing, error);
@@ -541,10 +1013,11 @@ bool writeNewFileNoFollow(const QString &dirAbs, const QString &name, const QByt
         setError(error, QStringLiteral("Invalid file name."));
         return false;
     }
-    int dirFd = -1;
-    if (!openDirectoryNoFollow(dirAbs, &dirFd, error))
+    const int dirFd = openDirectoryFd(dirAbs, error);
+    if (dirFd < 0)
         return false;
-    const int fd = ::openat(dirFd, QFile::encodeName(name).constData(),
+    const QByteArray encoded = QFile::encodeName(name);
+    const int fd = ::openat(dirFd, encoded.constData(),
                             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (fd < 0) {
         setError(error, errnoString());
@@ -559,7 +1032,7 @@ bool writeNewFileNoFollow(const QString &dirAbs, const QString &name, const QByt
         ok = false;
     }
     if (!ok)
-        ::unlinkat(dirFd, QFile::encodeName(name).constData(), 0);
+        ::unlinkat(dirFd, encoded.constData(), 0);
     if (ok)
         fsyncFd(dirFd);
     ::close(dirFd);
@@ -573,8 +1046,8 @@ bool replaceFileNoFollow(const QString &dirAbs, const QString &name, const QByte
         setError(error, QStringLiteral("Invalid file name."));
         return false;
     }
-    int dirFd = -1;
-    if (!openDirectoryNoFollow(dirAbs, &dirFd, error))
+    const int dirFd = openDirectoryFd(dirAbs, error);
+    if (dirFd < 0)
         return false;
 
     QByteArray tempName;
@@ -607,7 +1080,8 @@ bool replaceFileNoFollow(const QString &dirAbs, const QString &name, const QByte
         setError(error, errnoString());
         ok = false;
     }
-    if (ok && ::renameat(dirFd, tempName.constData(), dirFd, QFile::encodeName(name).constData()) != 0) {
+    const QByteArray encoded = QFile::encodeName(name);
+    if (ok && ::renameat(dirFd, tempName.constData(), dirFd, encoded.constData()) != 0) {
         setError(error, errnoString());
         ok = false;
     }
@@ -625,10 +1099,11 @@ bool mkdirNoFollow(const QString &dirAbs, const QString &name, QString *error)
         setError(error, QStringLiteral("Invalid directory name."));
         return false;
     }
-    int dirFd = -1;
-    if (!openDirectoryNoFollow(dirAbs, &dirFd, error))
+    const int dirFd = openDirectoryFd(dirAbs, error);
+    if (dirFd < 0)
         return false;
-    if (::mkdirat(dirFd, QFile::encodeName(name).constData(), 0755) != 0) {
+    const QByteArray encoded = QFile::encodeName(name);
+    if (::mkdirat(dirFd, encoded.constData(), 0755) != 0) {
         setError(error, errnoString());
         ::close(dirFd);
         return false;
@@ -647,53 +1122,23 @@ bool readFileNoFollow(const QString &dirAbs, const QString &name, qint64 maxByte
         setError(error, QStringLiteral("Invalid file name."));
         return false;
     }
-    int dirFd = -1;
-    if (!openDirectoryNoFollow(dirAbs, &dirFd, error))
+    const int dirFd = openDirectoryFd(dirAbs, error);
+    if (dirFd < 0)
         return false;
-    const int fd = ::openat(dirFd, QFile::encodeName(name).constData(),
+    const QByteArray encoded = QFile::encodeName(name);
+    const int fd = ::openat(dirFd, encoded.constData(),
                             O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    const int openErr = errno;
     ::close(dirFd);
     if (fd < 0) {
-        if (errno != ENOENT)
-            setError(error, errnoString());
+        if (openErr != ENOENT)
+            setError(error, openErr == ELOOP ? QStringLiteral("Symlink path components are not allowed.")
+                                             : errnoString(openErr));
         return false;
     }
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        setError(error, QStringLiteral("Not a regular file."));
-        ::close(fd);
-        return false;
-    }
-    if (st.st_size < 0 || (maxBytes > 0 && st.st_size > maxBytes)) {
-        setError(error, QStringLiteral("File is too large."));
-        ::close(fd);
-        return false;
-    }
-    QByteArray data;
-    data.reserve(static_cast<qsizetype>(st.st_size));
-    char buffer[64 * 1024];
-    for (;;) {
-        const ssize_t count = ::read(fd, buffer, sizeof(buffer));
-        if (count < 0) {
-            if (errno == EINTR)
-                continue;
-            setError(error, errnoString());
-            ::close(fd);
-            return false;
-        }
-        if (count == 0)
-            break;
-        if (maxBytes > 0 && data.size() + count > maxBytes) {
-            setError(error, QStringLiteral("File is too large."));
-            ::close(fd);
-            return false;
-        }
-        data.append(buffer, static_cast<qsizetype>(count));
-    }
+    const bool ok = readAtFd(fd, maxBytes, out, nullptr, error);
     ::close(fd);
-    if (out)
-        *out = data;
-    return true;
+    return ok;
 }
 
 } // namespace VaultUtils

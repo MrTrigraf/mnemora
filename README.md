@@ -6,7 +6,7 @@
 # Mnemora
 
 [![Тесты](https://github.com/MrTrigraf/mnemora/actions/workflows/test.yml/badge.svg)](https://github.com/MrTrigraf/mnemora/actions/workflows/test.yml)
-![Версия](https://img.shields.io/badge/version-1.1.0-FFD60A?style=flat-square)
+![Версия](https://img.shields.io/badge/version-1.1.1-FFD60A?style=flat-square)
 ![Qt](https://img.shields.io/badge/Qt-6-41CD52?style=flat-square&logo=qt&logoColor=white)
 ![Wayland](https://img.shields.io/badge/Linux-Wayland-1793D1?style=flat-square&logo=linux&logoColor=white)
 ![Лицензия](https://img.shields.io/badge/license-MIT-blue?style=flat-square)

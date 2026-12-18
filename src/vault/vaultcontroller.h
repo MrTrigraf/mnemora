@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vaulttreemodel.h"
+#include "vaultutils.h"
 
 #include <QByteArray>
 #include <QCollator>
@@ -133,8 +134,7 @@ private:
     QString dirAbsForNewChild(const QString &parentRel, bool *ok = nullptr) const;
     bool insideRoot(const QString &canonicalPath) const;
     bool relItemExists(const QString &relPath) const;
-    bool isAllowedEntry(const QFileInfo &info, const QString &parentCanonical) const;
-    bool readChildren(const QString &relPath, QStringList *children) const;
+    bool readChildren(const QString &relPath, QVector<VaultUtils::DirEntry> *entries) const;
     void combineRelAfterMove(const QString &oldRel, const QString &newRel);
     void clearClipboard();
     void clearConflict();
