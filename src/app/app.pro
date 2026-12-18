@@ -33,9 +33,12 @@ license.path = $$PREFIX/share/licenses/mnemora
 license.files = $$PWD/../../LICENSE
 
 readme.path = $$PREFIX/share/doc/mnemora
-readme.files = $$PWD/../../README.md
+readme.files = $$PWD/../../README.md $$PWD/../../README.en.md
+
+screenshots.path = $$PREFIX/share/doc/mnemora/docs/screenshots
+screenshots.files = $$PWD/../../docs/screenshots/live-preview.png $$PWD/../../docs/screenshots/main-menu.png $$PWD/../../docs/screenshots/quick-open.png
 
 notices.path = $$PREFIX/share/doc/mnemora
 notices.files = $$PWD/../../THIRD_PARTY_NOTICES.md
 
-INSTALLS += target desktop icon license readme notices
+INSTALLS += target desktop icon license readme screenshots notices
