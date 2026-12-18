@@ -2,6 +2,7 @@
 
 #include "vaulttreemodel.h"
 
+#include <QByteArray>
 #include <QCollator>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
@@ -69,6 +70,8 @@ public:
     Q_INVOKABLE QVariantList folderChoices(const QString &excludeRelPath) const;
 
     Q_INVOKABLE int createFile(const QString &parentRel, const QString &name);
+    int createFileWithContent(const QString &parentRel, const QString &name,
+                              const QByteArray &content);
     Q_INVOKABLE int createFolder(const QString &parentRel, const QString &name);
     Q_INVOKABLE int renameItem(const QString &relPath, const QString &newName);
     Q_INVOKABLE int duplicateItem(const QString &relPath);
@@ -124,6 +127,8 @@ private:
     Node *findNode(const QString &relPath);
     const Node *findNode(const QString &relPath) const;
     QString absForRel(const QString &relPath) const;
+    bool resolveNoSymlink(const QString &relPath, bool allowMissing, QString *cleanOut = nullptr,
+                          QString *absOut = nullptr) const;
     QString destDirAbs(const QString &destDirRel, bool *ok = nullptr) const;
     QString dirAbsForNewChild(const QString &parentRel, bool *ok = nullptr) const;
     bool insideRoot(const QString &canonicalPath) const;

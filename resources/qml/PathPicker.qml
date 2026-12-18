@@ -962,6 +962,7 @@ Rectangle {
                                     spacing: 10
 
                                     Text {
+                                        textFormat: Text.PlainText
                                         visible: index > 0 && !parent.afterRoot
                                         anchors.verticalCenter: parent.verticalCenter
                                         text: "/"

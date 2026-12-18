@@ -87,6 +87,9 @@ int runAskpassHelper(int argc, char **argv)
     const QString prompt = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QString();
     const QString socketName = qEnvironmentVariable("MNEMORA_ASKPASS_SOCKET");
     const QString token = qEnvironmentVariable("MNEMORA_ASKPASS_TOKEN");
+    qunsetenv("MNEMORA_ASKPASS_SOCKET");
+    qunsetenv("MNEMORA_ASKPASS_TOKEN");
+    qunsetenv("MNEMORA_ASKPASS_MODE");
     if (socketName.isEmpty() || token.isEmpty())
         return 1;
 
@@ -120,6 +123,8 @@ int runAskpassHelper(int argc, char **argv)
             socket.waitForReadyRead(1000);
         }
         response.append(socket.readAll());
+        if (response.size() > 1024 * 1024 + 64)
+            return 1;
         if (expectedLength < 0) {
             const int newline = response.indexOf('\n');
             if (newline >= 0) {

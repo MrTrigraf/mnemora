@@ -6,7 +6,7 @@
 # Mnemora
 
 [![Тесты](https://github.com/MrTrigraf/mnemora/actions/workflows/test.yml/badge.svg)](https://github.com/MrTrigraf/mnemora/actions/workflows/test.yml)
-![Версия](https://img.shields.io/badge/version-1.0.0-FFD60A?style=flat-square)
+![Версия](https://img.shields.io/badge/version-1.1.0-FFD60A?style=flat-square)
 ![Qt](https://img.shields.io/badge/Qt-6-41CD52?style=flat-square&logo=qt&logoColor=white)
 ![Wayland](https://img.shields.io/badge/Linux-Wayland-1793D1?style=flat-square&logo=linux&logoColor=white)
 ![Лицензия](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
@@ -17,6 +17,7 @@
 
 - [Возможности](#возможности)
 - [Скриншоты](#скриншоты)
+- [Производительность и сравнение с Obsidian](#производительность-и-сравнение-с-obsidian)
 - [Установка](#установка)
 - [Запуск](#запуск)
 - [Горячие клавиши](#горячие-клавиши)
@@ -40,6 +41,34 @@
 | Главное меню | Быстрый переход |
 | :---: | :---: |
 | ![Главное меню Mnemora](docs/screenshots/main-menu.png) | ![Быстрый переход по файлам](docs/screenshots/quick-open.png) |
+
+## Производительность и сравнение с Obsidian
+
+Замеры 2026-12-18: Mnemora 1.0.0 и Obsidian 1.15.1 на реальном vault (155 МБ,
+498 файлов, 209 Markdown-заметок, 5 community-плагинов; крупнейшая заметка
+188 250 Б). Профили конфигурации и кэша изолированы, медиана двух запусков,
+память — сумма PSS/RSS по дереву процессов, page cache ОС не сбрасывался.
+
+| Метрика | Mnemora, заметка | Mnemora, vault | Obsidian, vault + заметка |
+|---|---:|---:|---:|
+| Холодный старт | 660 мс | 338 мс | 866 мс; окно через 519 мс |
+| Тёплый старт | 563 мс | 267 мс | 884 мс; окно через 493 мс |
+| Peak PSS, холодный / тёплый | 97 / 94 MiB | 96 / 93 MiB | 434 / 419 MiB |
+| Peak RSS, холодный / тёплый | 175 / 171 MiB | 174 / 170 MiB | 797 / 776 MiB |
+| CPU за 8 с | 0.93 / 0.86 с | 0.46 / 0.37 с | 3.82 / 3.05 с |
+| Процессов | 1 | 1 | 6 |
+
+| | Mnemora | Obsidian |
+|---|---:|---:|
+| Установленный размер приложения | 1.86 MiB | 23.81 MiB + Electron 337.98 MiB = 361.79 MiB |
+| Сжатые пакеты | 0.92 MiB | 6.26 + 95.98 = 102.24 MiB |
+| Пользовательские данные | config 0.4 KiB, cache 0.90 MiB, метаданных vault нет | `~/.config/obsidian` 42.7 MiB; `.obsidian` vault 9.7 MiB, из них Excalidraw около 8 MiB |
+| Прямые зависимости | 4 (+ 2 опциональных) | 5, включая `electron43` |
+| Полное дерево зависимостей Arch | 144 пакета / 832.50 MiB; вместе с приложением 834.36 MiB | 189 пакетов / 1136.66 MiB; вместе с приложением 1160.47 MiB |
+| Реально установлено в транзакции на этой системе | 1 пакет, зависимости уже были | 2 пакета: `obsidian` и `electron43` |
+
+Примечание: Obsidian в тесте загружал 5 плагинов; Mnemora плагинов не имеет.
+Полное дерево зависимостей включает уже установленные базовые библиотеки Arch.
 
 ## Установка
 

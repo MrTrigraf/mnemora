@@ -5,7 +5,6 @@
 
 #include <QDir>
 #include <QFileInfo>
-#include <QSaveFile>
 #include <QUrl>
 #include <QVariantMap>
 
@@ -46,7 +45,9 @@ AppController::AppController(Settings *settings, QObject *parent)
             m_notes->notifyVaultChanged();
         if (m_document && !m_document->filePath().isEmpty()) {
             if (!m_document->isModified()) {
-                if (m_document->reloadFromDisk()) {
+                const QString vaultRoot = (m_vault && m_vault->isOpen()) ? m_vault->rootPath()
+                                                                         : QString();
+                if (m_document->reloadFromDisk(vaultRoot)) {
                     refreshDocumentFacts();
                     emit editorStateChanged();
                 }
@@ -118,7 +119,7 @@ AppController::AppController(Settings *settings, QObject *parent)
                         emit editorStateChanged();
                     } else if (openExists && !openModified
                                && openAbs.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
-                        if (m_document->reloadFromDisk()) {
+                        if (m_document->reloadFromDisk(m_vault->rootPath())) {
                             refreshDocumentFacts();
                             emit editorStateChanged();
                         }
@@ -252,7 +253,10 @@ int AppController::openFileWithEncoding(const QString &path,
                                         std::optional<TextCodec::Encoding> forcedEncoding,
                                         bool vaultMode)
 {
-    const TextDocument::OpenOutcome outcome = m_document->openFile(path, forcedEncoding);
+    const QString vaultRoot = (vaultMode && m_vault && m_vault->isOpen())
+                                  ? m_vault->rootPath()
+                                  : QString();
+    const TextDocument::OpenOutcome outcome = m_document->openFile(path, forcedEncoding, vaultRoot);
     switch (outcome.status) {
     case TextDocument::OpenStatus::Ok:
         m_pendingEncodingPath.clear();
@@ -538,7 +542,7 @@ int AppController::setNoteIcon(const QString &relPath, const QString &iconName, 
         return 2;
     }
     if (openSame) {
-        if (m_document->reloadFromDisk()) {
+        if (m_document->reloadFromDisk(m_vault->rootPath())) {
             refreshDocumentFacts();
             emit editorStateChanged();
         }
@@ -566,31 +570,10 @@ int AppController::createFileFromTemplate(const QString &parentRelPath, const QS
         setError(QStringLiteral("error.template_failed"), templateError);
         return 2;
     }
-    const int created = m_vault->createFile(parentRelPath, trimmed);
+    const int created = m_vault->createFileWithContent(parentRelPath, trimmed,
+                                                       content.toUtf8());
     if (created != 0)
         return created;
-    const QString newRel = m_vault->selectedRelPath();
-    const QString abs = m_vault->absolutePath(newRel);
-    if (abs.isEmpty()) {
-        setError(QStringLiteral("error.vault.create_failed"));
-        return 2;
-    }
-    QSaveFile file(abs);
-    if (!file.open(QIODevice::WriteOnly)) {
-        setError(QStringLiteral("error.vault.create_failed"), file.errorString());
-        QFile::remove(abs);
-        m_vault->refresh();
-        return 2;
-    }
-    file.write(content.toUtf8());
-    if (!file.commit()) {
-        setError(QStringLiteral("error.vault.create_failed"), file.errorString());
-        QFile::remove(abs);
-        m_vault->refresh();
-        return 2;
-    }
-    m_vault->refresh();
-    m_vault->selectItem(newRel);
     m_notes->notifyVaultChanged();
     clearErrorInternal();
     return 0;
@@ -734,6 +717,8 @@ int AppController::saveDocument(int flags)
     FileIO::SaveOptions options;
     options.allowInPlace = (flags & SaveAllowInPlace) != 0;
     options.forceOverwrite = (flags & SaveForceOverwrite) != 0;
+    if (m_vault && m_vault->isOpen())
+        options.vaultRoot = m_vault->rootPath();
     const bool normalizeMixed = (flags & SaveNormalizeMixed) != 0;
 
     const TextDocument::SaveOutcome outcome = m_document->save(options, normalizeMixed);
@@ -767,7 +752,13 @@ bool AppController::reloadDocument()
 {
     if (!m_document || !editorOpen())
         return false;
-    if (!m_document->reloadFromDisk()) {
+    if (m_vault && m_vault->isOpen()
+        && m_vault->relativePath(m_document->filePath()).isEmpty()) {
+        setError(QStringLiteral("error.vault.outside_root"));
+        return false;
+    }
+    const QString vaultRoot = (m_vault && m_vault->isOpen()) ? m_vault->rootPath() : QString();
+    if (!m_document->reloadFromDisk(vaultRoot)) {
         setError(QStringLiteral("error.reload_failed"), QStringLiteral("Cannot reload the file from disk."));
         return false;
     }

@@ -138,14 +138,8 @@ private:
     struct AskpassRequest {
         QLocalSocket *socket = nullptr;
         QString prompt;
-        QString cacheKey;
         bool password = false;
         bool yesNo = false;
-    };
-
-    struct AskpassCacheEntry {
-        QString answer;
-        qint64 expiresAt = 0;
     };
 
     void resetForVault();
@@ -174,19 +168,28 @@ private:
     void reportProcessError(const QString &key, const ProcessResult &result);
     QString summarizeError(const QByteArray &error) const;
     QString pathToVault(const QString &repoPath) const;
-
+    bool isInVaultScope(const QString &repoPath) const;
+    bool findCurrentChange(const QString &path, const QString &state,
+                           const QString &fromPath = QString(),
+                           QString *validatedPath = nullptr,
+                           QString *validatedFromPath = nullptr) const;
+    QString unsafeConfigReason(const QByteArray &configList) const;
+    QString unsafeAttributesReason() const;
+    void runSafetyCheck(std::function<void(bool, const QString &)> callback);
     void runPushCommand(const QString &branch, bool setUpstream, std::function<void()> done);
-    void clearAskpassCache();
 
     void onAskpassConnection();
     void readAskpassSocket(QLocalSocket *socket);
     void onAskpassDisconnected(QLocalSocket *socket);
     void maybeShowAskpass();
     void closeAskpassSockets();
+    void onAskpassTimeout();
     static bool askpassPromptIsYesNo(const QString &prompt);
     static bool askpassPromptIsPassword(const QString &prompt);
+    static bool constantTimeEquals(const QByteArray &a, const QByteArray &b);
 
     QString m_vaultRoot;
+    QString m_gitExecutable;
     QString m_repoRoot;
     QString m_gitDir;
     QString m_vaultPrefix;
@@ -232,10 +235,9 @@ private:
     QHash<QLocalSocket *, QByteArray> m_askpassBuffers;
     QQueue<AskpassRequest> m_askpassQueue;
     QLocalSocket *m_askpassActive = nullptr;
-    QString m_askpassActivePrompt;
     QString m_askpassPrompt;
     bool m_askpassPassword = false;
     bool m_askpassYesNo = false;
     bool m_askpassVisible = false;
-    QHash<QString, AskpassCacheEntry> m_askpassCache;
+    QTimer m_askpassTimeout;
 };

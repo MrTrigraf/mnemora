@@ -58,6 +58,7 @@ Rectangle {
             spacing: 12
 
             Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: translator.t("git.askpass.title")
                 color: theme.brightForeground

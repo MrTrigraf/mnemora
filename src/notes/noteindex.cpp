@@ -274,10 +274,10 @@ struct ReadText {
     QString error;
 };
 
-ReadText readTextFile(const QString &absPath)
+ReadText readTextFile(const QString &absPath, const QString &vaultRoot = QString())
 {
     ReadText result;
-    const FileIO::ReadResult read = FileIO::readFile(absPath);
+    const FileIO::ReadResult read = FileIO::readFile(absPath, FileIO::MaxFileBytes, vaultRoot);
     if (read.status != FileIO::ReadStatus::Ok) {
         result.error = read.error;
         return result;
@@ -306,7 +306,8 @@ ReadText readTextFile(const QString &absPath)
 }
 
 bool writeTextFile(const QString &absPath, const ReadText &read, const QString &text,
-                   QString *error, FileIO::SaveOptions options = {})
+                   QString *error, FileIO::SaveOptions options = {},
+                   const QString &vaultRoot = QString())
 {
     bool ok = false;
     QString encodeError;
@@ -316,6 +317,8 @@ bool writeTextFile(const QString &absPath, const ReadText &read, const QString &
             *error = encodeError;
         return false;
     }
+    if (!vaultRoot.isEmpty())
+        options.vaultRoot = vaultRoot;
     const FileIO::SaveResult saved = FileIO::saveFile(absPath, read.identity, bytes, options);
     if (saved.status != FileIO::SaveStatus::Ok) {
         if (error)
@@ -565,12 +568,18 @@ QString NoteIndex::relativePath(const QString &absPath) const
         return {};
     const QFileInfo info(absPath);
     const QString absolute = QDir::cleanPath(info.absoluteFilePath());
-    if (VaultUtils::pathInside(absolute, m_root))
-        return absolute == m_root ? QString() : absolute.mid(m_root.size() + 1);
-    const QString canonical = info.canonicalFilePath();
-    if (!canonical.isEmpty() && VaultUtils::pathInside(canonical, m_root))
+    if (VaultUtils::entryExists(absolute)) {
+        const QString canonical = info.canonicalFilePath();
+        if (canonical.isEmpty() || !VaultUtils::pathInside(canonical, m_root))
+            return {};
         return canonical == m_root ? QString() : canonical.mid(m_root.size() + 1);
-    return {};
+    }
+    if (!VaultUtils::pathInside(absolute, m_root))
+        return {};
+    const QString parentCanonical = QFileInfo(info.absolutePath()).canonicalFilePath();
+    if (parentCanonical.isEmpty() || !VaultUtils::pathInside(parentCanonical, m_root))
+        return {};
+    return absolute == m_root ? QString() : absolute.mid(m_root.size() + 1);
 }
 
 QString NoteIndex::absolutePath(const QString &relPath) const
@@ -581,62 +590,79 @@ QString NoteIndex::absolutePath(const QString &relPath) const
     const QString clean = VaultUtils::cleanRelPath(relPath, &ok);
     if (!ok)
         return {};
-    return clean.isEmpty() ? m_root : m_root + QLatin1Char('/') + clean;
+    return VaultUtils::resolveInsideRoot(m_root, clean, true);
 }
 
 bool NoteIndex::pathExistsInsideRoot(const QString &absPath) const
 {
     if (m_root.isEmpty())
         return false;
-    const QString clean = QDir::cleanPath(QFileInfo(absPath).absoluteFilePath());
-    if (!VaultUtils::pathInside(clean, m_root))
-        return false;
-    const QString parentCanonical = QFileInfo(QFileInfo(clean).absolutePath()).canonicalFilePath();
-    if (parentCanonical.isEmpty() || !VaultUtils::pathInside(parentCanonical, m_root))
-        return false;
-    return true;
+    return !VaultUtils::resolveAbsoluteInsideRoot(m_root, absPath, false).isEmpty();
 }
 
 void NoteIndex::collectFiles(const QString &relDir, bool notesOnly, QVector<QString> *out) const
 {
-    if (m_root.isEmpty())
+    if (m_root.isEmpty() || !out)
         return;
-    const QString absDir = relDir.isEmpty() ? m_root : m_root + QLatin1Char('/') + relDir;
-    const QFileInfo dirInfo(absDir);
-    if (!dirInfo.exists() || !dirInfo.isDir())
-        return;
-    const QString parentCanonical = dirInfo.canonicalFilePath();
-    if (parentCanonical.isEmpty())
-        return;
-    QFileInfoList entries = QDir(absDir).entryInfoList(
-        QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::Name);
-    for (const QFileInfo &info : entries) {
-        const QString name = info.fileName();
-        if (VaultUtils::isAlwaysHiddenName(name))
-            continue;
-        if (name.startsWith(QLatin1Char('.')) && !m_showHidden)
-            continue;
-        if (info.isSymLink()) {
-            const QString target = info.canonicalFilePath();
-            if (target.isEmpty() || !VaultUtils::pathInside(target, m_root))
+    constexpr int MaxDepth = 64;
+    constexpr int MaxEntries = 100000;
+    QSet<QString> visited;
+    std::function<void(const QString &, int)> scan = [&](const QString &rel, int depth) {
+        if (depth > MaxDepth || out->size() >= MaxEntries)
+            return;
+        const QString absDir = rel.isEmpty() ? m_root : m_root + QLatin1Char('/') + rel;
+        const QFileInfo dirInfo(absDir);
+        const QString canonical = dirInfo.canonicalFilePath();
+        if (canonical.isEmpty() || !dirInfo.isDir()
+            || !VaultUtils::pathInside(canonical, m_root) || visited.contains(canonical))
+            return;
+        visited.insert(canonical);
+        const QFileInfoList entries = QDir(absDir).entryInfoList(
+            QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::Name);
+        for (const QFileInfo &info : entries) {
+            if (out->size() >= MaxEntries)
+                return;
+            const QString name = info.fileName();
+            if (VaultUtils::isAlwaysHiddenName(name))
                 continue;
-            if (info.isDir() && (target == parentCanonical
-                                 || parentCanonical.startsWith(target + QLatin1Char('/'))))
+            if (name.startsWith(QLatin1Char('.')) && !m_showHidden)
                 continue;
-        }
-        const QString rel = relDir.isEmpty() ? name : relDir + QLatin1Char('/') + name;
-        if (info.isDir()) {
-            collectFiles(rel, notesOnly, out);
-            continue;
-        }
-        if (notesOnly) {
-            if (!relIsMarkdown(rel))
+            const QString childAbs = info.absoluteFilePath();
+            struct stat st{};
+            if (!VaultUtils::lstatPath(childAbs, &st))
                 continue;
-        } else if (VaultUtils::isBinaryName(name)) {
-            continue;
+            bool isDir = false;
+            if (S_ISLNK(st.st_mode)) {
+                const QString target = info.canonicalFilePath();
+                if (target.isEmpty() || !VaultUtils::pathInside(target, m_root))
+                    continue;
+                struct stat targetStat{};
+                if (::stat(QFile::encodeName(target).constData(), &targetStat) != 0)
+                    continue;
+                if (S_ISDIR(targetStat.st_mode))
+                    isDir = true;
+                else if (!S_ISREG(targetStat.st_mode))
+                    continue;
+            } else if (S_ISDIR(st.st_mode)) {
+                isDir = true;
+            } else if (!S_ISREG(st.st_mode)) {
+                continue;
+            }
+            const QString childRel = rel.isEmpty() ? name : rel + QLatin1Char('/') + name;
+            if (isDir) {
+                scan(childRel, depth + 1);
+                continue;
+            }
+            if (notesOnly) {
+                if (!relIsMarkdown(childRel))
+                    continue;
+            } else if (VaultUtils::isBinaryName(name)) {
+                continue;
+            }
+            out->append(childRel);
         }
-        out->append(rel);
-    }
+    };
+    scan(relDir, 0);
 }
 
 QStringList NoteIndex::noteRels() const
@@ -722,7 +748,7 @@ int NoteIndex::headingLine(const QString &relPath, const QString &heading) const
     const QString abs = absolutePath(relPath);
     if (abs.isEmpty())
         return -1;
-    const ReadText read = readTextFile(abs);
+    const ReadText read = readTextFile(abs, m_root);
     if (!read.ok)
         return -1;
     const QVector<LineSlice> lines = splitLinesKeepEnds(read.text);
@@ -811,7 +837,7 @@ QVariantList NoteIndex::wikiSuggestions(const QString &noteFragment,
         if (targetRel.isEmpty())
             return result;
         const QString abs = absolutePath(targetRel);
-        const ReadText read = readTextFile(abs);
+        const ReadText read = readTextFile(abs, m_root);
         if (!read.ok)
             return result;
         const QString needle = headingFragment.trimmed();
@@ -907,7 +933,7 @@ QVariantList NoteIndex::backlinksForPath(const QString &absPath) const
     static const QRegularExpression linkRe(QStringLiteral("!?\\[\\[([^\\[\\]\\n]+)\\]\\]"));
     for (const QString &sourceRel : noteRels()) {
         const QString abs = absolutePath(sourceRel);
-        const ReadText read = readTextFile(abs);
+        const ReadText read = readTextFile(abs, m_root);
         if (!read.ok)
             continue;
         const QVector<LineSlice> lines = splitLinesKeepEnds(read.text);
@@ -962,7 +988,7 @@ QVariantList NoteIndex::tags() const
     static const QRegularExpression frontTagRe(QStringLiteral("^\\s*(?:tags?)\\s*:\\s*(.*)$"));
     static const QRegularExpression yamlItemRe(QStringLiteral("^\\s*-\\s+(.+)$"));
     for (const QString &rel : noteRels()) {
-        const ReadText read = readTextFile(absolutePath(rel));
+        const ReadText read = readTextFile(absolutePath(rel), m_root);
         if (!read.ok)
             continue;
         const QVector<LineSlice> lines = splitLinesKeepEnds(read.text);
@@ -1052,7 +1078,7 @@ QVariantList NoteIndex::tagMatches(const QString &tag) const
     static const QRegularExpression frontTagRe(QStringLiteral("^\\s*(?:tags?)\\s*:\\s*(.*)$"));
     static const QRegularExpression yamlItemRe(QStringLiteral("^\\s*-\\s+(.+)$"));
     for (const QString &rel : noteRels()) {
-        const ReadText read = readTextFile(absolutePath(rel));
+        const ReadText read = readTextFile(absolutePath(rel), m_root);
         if (!read.ok)
             continue;
         const QVector<LineSlice> lines = splitLinesKeepEnds(read.text);
@@ -1131,34 +1157,69 @@ QVariantList NoteIndex::templates() const
     QVariantList result;
     if (m_root.isEmpty())
         return result;
-    const QString templatesDir = m_root + QStringLiteral("/Templates");
-    QFileInfo dirInfo(templatesDir);
-    if (!dirInfo.exists() || !dirInfo.isDir())
+    const QString templatesDir = VaultUtils::resolveInsideRoot(
+        m_root, QStringLiteral("Templates"), false);
+    if (templatesDir.isEmpty())
+        return result;
+    const QFileInfo dirInfo(templatesDir);
+    if (!dirInfo.exists() || !dirInfo.isDir()
+        || !VaultUtils::pathInside(dirInfo.canonicalFilePath(), m_root))
         return result;
     struct Entry {
         QString rel;
         QString name;
     };
     QVector<Entry> entries;
-    std::function<void(const QString &)> scan = [&](const QString &relDir) {
+    QSet<QString> visited;
+    std::function<void(const QString &, int)> scan = [&](const QString &relDir, int depth) {
+        if (depth > 64 || entries.size() >= 10000)
+            return;
         const QString absDir = relDir.isEmpty() ? templatesDir
                                                 : templatesDir + QLatin1Char('/') + relDir;
+        const QFileInfo scanInfo(absDir);
+        const QString canonical = scanInfo.canonicalFilePath();
+        if (canonical.isEmpty() || !scanInfo.isDir()
+            || !VaultUtils::pathInside(canonical, m_root) || visited.contains(canonical))
+            return;
+        visited.insert(canonical);
         const QFileInfoList infos = QDir(absDir).entryInfoList(
-            QDir::Files | QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot, QDir::Name);
+            QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::Name);
         for (const QFileInfo &info : infos) {
+            if (entries.size() >= 10000)
+                return;
             const QString name = info.fileName();
             if (VaultUtils::isAlwaysHiddenName(name) || name.startsWith(QLatin1Char('.')))
                 continue;
+            struct stat st{};
+            if (!VaultUtils::lstatPath(info.absoluteFilePath(), &st))
+                continue;
+            bool isDir = false;
+            if (S_ISLNK(st.st_mode)) {
+                const QString target = info.canonicalFilePath();
+                if (target.isEmpty() || !VaultUtils::pathInside(target, m_root)
+                    || !VaultUtils::pathInside(target, templatesDir))
+                    continue;
+                struct stat targetStat{};
+                if (::stat(QFile::encodeName(target).constData(), &targetStat) != 0)
+                    continue;
+                if (S_ISDIR(targetStat.st_mode))
+                    isDir = true;
+                else if (!S_ISREG(targetStat.st_mode))
+                    continue;
+            } else if (S_ISDIR(st.st_mode)) {
+                isDir = true;
+            } else if (!S_ISREG(st.st_mode)) {
+                continue;
+            }
             const QString rel = relDir.isEmpty() ? name : relDir + QLatin1Char('/') + name;
-            if (info.isDir()) {
-                scan(rel);
+            if (isDir) {
+                scan(rel, depth + 1);
             } else if (relIsMarkdown(name)) {
-                const QString under = rel; // relative to Templates/
-                entries.append({QStringLiteral("Templates/") + rel, stripMdSuffix(under)});
+                entries.append({QStringLiteral("Templates/") + rel, stripMdSuffix(rel)});
             }
         }
     };
-    scan(QString());
+    scan(QString(), 0);
     std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
         return QString::compare(a.name, b.name, Qt::CaseInsensitive) < 0;
     });
@@ -1207,22 +1268,42 @@ QString NoteIndex::renderTemplate(const QString &templateRel, const QString &tit
             *error = QStringLiteral("Template is not inside Templates/.");
         return {};
     }
-    const QString abs = m_root + QLatin1Char('/') + clean;
+    const QString templatesDir = VaultUtils::resolveInsideRoot(
+        m_root, QStringLiteral("Templates"), false);
+    if (templatesDir.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("Template path is outside Templates/.");
+        return {};
+    }
+    const QFileInfo templatesInfo(templatesDir);
+    if (!templatesInfo.isDir()
+        || !VaultUtils::pathInside(templatesInfo.canonicalFilePath(), m_root)) {
+        if (error)
+            *error = QStringLiteral("Template path is outside Templates/.");
+        return {};
+    }
+    const QString abs = VaultUtils::resolveInsideRoot(m_root, clean, false);
+    if (abs.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("Template not found.");
+        return {};
+    }
     const QFileInfo info(abs);
     if (!info.exists() || !info.isFile()) {
         if (error)
             *error = QStringLiteral("Template not found.");
         return {};
     }
-    const QString templatesCanonical = QFileInfo(m_root + QStringLiteral("/Templates")).canonicalFilePath();
+    const QString templatesCanonical = templatesInfo.canonicalFilePath();
     const QString canonical = info.canonicalFilePath();
     if (templatesCanonical.isEmpty() || canonical.isEmpty()
-        || !VaultUtils::pathInside(canonical, templatesCanonical)) {
+        || !VaultUtils::pathInside(canonical, templatesCanonical)
+        || !VaultUtils::pathInside(canonical, m_root)) {
         if (error)
             *error = QStringLiteral("Template path is outside Templates/.");
         return {};
     }
-    const ReadText read = readTextFile(abs);
+    const ReadText read = readTextFile(abs, m_root);
     if (!read.ok) {
         if (error)
             *error = read.error;
@@ -1251,7 +1332,13 @@ bool NoteIndex::setIcon(const QString &relPath, const QString &iconName, bool is
             *error = QStringLiteral("Unknown icon: %1").arg(iconName);
         return false;
     }
-    const QString abs = m_root + QLatin1Char('/') + clean;
+    const QString abs = VaultUtils::resolveInsideRoot(m_root, clean, false);
+    const QString expectedAbs = m_root + QLatin1Char('/') + clean;
+    if (abs.isEmpty() || QDir::cleanPath(expectedAbs) != abs) {
+        if (error)
+            *error = QStringLiteral("Invalid path.");
+        return false;
+    }
     if (isDir) {
         const QFileInfo dirInfo(abs);
         if (!dirInfo.exists() || !dirInfo.isDir()) {
@@ -1260,16 +1347,25 @@ bool NoteIndex::setIcon(const QString &relPath, const QString &iconName, bool is
             return false;
         }
         const QString mnemoraDir = m_root + QStringLiteral("/.mnemora");
-        if (!QDir().mkpath(mnemoraDir)) {
+        struct stat mnemoraStat{};
+        if (VaultUtils::lstatPath(mnemoraDir, &mnemoraStat)) {
+            if (!S_ISDIR(mnemoraStat.st_mode) || S_ISLNK(mnemoraStat.st_mode)) {
+                if (error)
+                    *error = QStringLiteral("Cannot create .mnemora directory.");
+                return false;
+            }
+        } else if (::mkdir(QFile::encodeName(mnemoraDir).constData(), 0755) != 0) {
             if (error)
                 *error = QStringLiteral("Cannot create .mnemora directory.");
             return false;
         }
-        const QString iconsPath = mnemoraDir + QStringLiteral("/icons.json");
         QJsonObject object;
-        QFile existing(iconsPath);
-        if (existing.open(QIODevice::ReadOnly)) {
-            const QJsonDocument document = QJsonDocument::fromJson(existing.readAll());
+        QByteArray existingBytes;
+        QString readError;
+        if (VaultUtils::readFileNoFollow(mnemoraDir, QStringLiteral("icons.json"),
+                                         VaultUtils::MaxControlFileBytes, &existingBytes, &readError)
+            && !existingBytes.isEmpty()) {
+            const QJsonDocument document = QJsonDocument::fromJson(existingBytes);
             if (document.isObject())
                 object = document.object();
         }
@@ -1277,16 +1373,12 @@ bool NoteIndex::setIcon(const QString &relPath, const QString &iconName, bool is
             object.remove(clean);
         else
             object.insert(clean, iconName);
-        QSaveFile file(iconsPath);
-        if (!file.open(QIODevice::WriteOnly)) {
+        QString writeError;
+        if (!VaultUtils::replaceFileNoFollow(
+                mnemoraDir, QStringLiteral("icons.json"),
+                QJsonDocument(object).toJson(QJsonDocument::Indented), &writeError)) {
             if (error)
-                *error = file.errorString();
-            return false;
-        }
-        file.write(QJsonDocument(object).toJson(QJsonDocument::Indented));
-        if (!file.commit()) {
-            if (error)
-                *error = file.errorString();
+                *error = writeError;
             return false;
         }
         m_folderIconsCached = false;
@@ -1294,12 +1386,12 @@ bool NoteIndex::setIcon(const QString &relPath, const QString &iconName, bool is
         emitChanged();
         return true;
     }
-    if (!relIsMarkdown(relPath)) {
+    if (!relIsMarkdown(clean)) {
         if (error)
             *error = QStringLiteral("Note icons are stored in Markdown frontmatter.");
         return false;
     }
-    const ReadText read = readTextFile(abs);
+    const ReadText read = readTextFile(abs, m_root);
     if (!read.ok) {
         if (error)
             *error = read.error;
@@ -1311,7 +1403,7 @@ bool NoteIndex::setIcon(const QString &relPath, const QString &iconName, bool is
     if (updated == read.text)
         return true;
     QString writeError;
-    if (!writeTextFile(abs, read, updated, &writeError)) {
+    if (!writeTextFile(abs, read, updated, &writeError, {}, m_root)) {
         if (error)
             *error = writeError;
         return false;
@@ -1326,14 +1418,23 @@ QString NoteIndex::iconNameForPath(const QString &relPath, bool isDir) const
     if (m_root.isEmpty())
         return isDir ? QStringLiteral("folder") : QStringLiteral("file");
     if (isDir) {
-        const QFileInfo iconsInfo(m_root + QStringLiteral("/.mnemora/icons.json"));
-        const qint64 mtime = iconsInfo.exists() ? iconsInfo.lastModified().toMSecsSinceEpoch() : -1;
+        const QString mnemoraDir = m_root + QStringLiteral("/.mnemora");
+        const QString iconsPath = mnemoraDir + QStringLiteral("/icons.json");
+        struct stat iconsStat{};
+        const bool iconsRegular = VaultUtils::lstatPath(iconsPath, &iconsStat)
+                                  && S_ISREG(iconsStat.st_mode);
+        const qint64 mtime = iconsRegular
+                                 ? static_cast<qint64>(iconsStat.st_mtim.tv_sec) * 1000000000LL
+                                       + static_cast<qint64>(iconsStat.st_mtim.tv_nsec)
+                                 : -1;
         if (!m_folderIconsCached || mtime != m_folderIconsMtime) {
             m_folderIcons.clear();
-            if (iconsInfo.exists() && iconsInfo.isFile()) {
-                QFile file(iconsInfo.absoluteFilePath());
-                if (file.open(QIODevice::ReadOnly)) {
-                    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+            if (iconsRegular) {
+                QByteArray data;
+                if (VaultUtils::readFileNoFollow(
+                        mnemoraDir, QStringLiteral("icons.json"),
+                        VaultUtils::MaxControlFileBytes, &data)) {
+                    const QJsonDocument doc = QJsonDocument::fromJson(data);
                     if (doc.isObject()) {
                         const QJsonObject object = doc.object();
                         for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
@@ -1354,17 +1455,24 @@ QString NoteIndex::iconNameForPath(const QString &relPath, bool isDir) const
             m_folderIconsCached = true;
             m_folderIconsMtime = mtime;
         }
-        const QString icon = m_folderIcons.value(relPath);
+        bool cleanOk = false;
+        const QString clean = VaultUtils::cleanRelPath(relPath, &cleanOk);
+        const QString icon = cleanOk ? m_folderIcons.value(clean) : QString();
         return isSupportedIcon(icon) ? icon : QStringLiteral("folder");
     }
-    if (!relIsMarkdown(relPath))
+    bool cleanOk = false;
+    const QString clean = VaultUtils::cleanRelPath(relPath, &cleanOk);
+    if (!cleanOk || !relIsMarkdown(clean))
         return QStringLiteral("file");
-    const QString abs = m_root + QLatin1Char('/') + relPath;
-    const QFileInfo info(abs);
-    if (!info.exists() || !info.isFile())
+    const QString abs = VaultUtils::resolveInsideRoot(m_root, clean, false);
+    if (abs.isEmpty() || QDir::cleanPath(m_root + QLatin1Char('/') + clean) != abs)
         return QStringLiteral("file");
-    const qint64 mtime = info.lastModified().toMSecsSinceEpoch();
-    const auto cached = m_noteIcons.constFind(relPath);
+    struct stat st{};
+    if (!VaultUtils::lstatPath(abs, &st) || !S_ISREG(st.st_mode))
+        return QStringLiteral("file");
+    const qint64 mtime = static_cast<qint64>(st.st_mtim.tv_sec) * 1000000000LL
+                         + static_cast<qint64>(st.st_mtim.tv_nsec);
+    const auto cached = m_noteIcons.constFind(clean);
     if (cached != m_noteIcons.constEnd() && cached->mtimeNs == mtime)
         return cached->icon;
     QString icon = QStringLiteral("file");
@@ -1392,7 +1500,7 @@ QString NoteIndex::iconNameForPath(const QString &relPath, bool isDir) const
             }
         }
     }
-    m_noteIcons.insert(relPath, {mtime, icon});
+    m_noteIcons.insert(clean, {mtime, icon});
     return icon;
 }
 
@@ -1410,7 +1518,7 @@ QString NoteIndex::embedExcerptForTarget(const QString &target,
     const QString rel = resolveWikiTarget(inner.base, relativePath(fromAbsPath));
     if (rel.isEmpty())
         return {};
-    const ReadText read = readTextFile(absolutePath(rel));
+    const ReadText read = readTextFile(absolutePath(rel), m_root);
     if (!read.ok)
         return {};
     const QVector<LineSlice> lines = splitLinesKeepEnds(read.text);
@@ -1521,7 +1629,7 @@ void NoteIndex::startSearchTask()
         for (const QString &rel : files) {
             if (hits.size() >= 1000)
                 break;
-            const ReadText read = readTextFile(root + QLatin1Char('/') + rel);
+            const ReadText read = readTextFile(root + QLatin1Char('/') + rel, root);
             if (!read.ok)
                 continue;
             const QVector<LineSlice> lines = splitLinesKeepEnds(read.text);
@@ -1736,7 +1844,10 @@ bool NoteIndex::rewriteLinksAfterMove(const QString &oldAbsPath, const QString &
     const QString openClean = openAbsPath.isEmpty() ? QString()
                                                     : QDir::cleanPath(QFileInfo(openAbsPath).absoluteFilePath());
     for (const QString &rel : currentRels) {
-        const QString abs = m_root + QLatin1Char('/') + rel;
+        const QString absPath = absolutePath(rel);
+        if (absPath.isEmpty())
+            continue;
+        const QString abs = absPath;
         QString sourceRelOld = rel;
         if (dirMove && rel.startsWith(newRel + QLatin1Char('/')))
             sourceRelOld = oldRel + rel.mid(newRel.size());
@@ -1751,15 +1862,14 @@ bool NoteIndex::rewriteLinksAfterMove(const QString &oldAbsPath, const QString &
             *updatedOpenText = rewriteText(sourceRelOld, openBufferText);
             continue;
         }
-        const QString absPath = m_root + QLatin1Char('/') + rel;
-        const ReadText read = readTextFile(absPath);
+        const ReadText read = readTextFile(absPath, m_root);
         if (!read.ok)
             continue;
         const QString rewritten = rewriteText(sourceRelOld, read.text);
         if (rewritten == read.text)
             continue;
         QString writeError;
-        if (!writeTextFile(absPath, read, rewritten, &writeError)) {
+        if (!writeTextFile(absPath, read, rewritten, &writeError, {}, m_root)) {
             if (errors)
                 errors->append(absPath + QStringLiteral(": ") + writeError);
         }

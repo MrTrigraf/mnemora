@@ -60,6 +60,7 @@ Rectangle {
             spacing: 10
 
             Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: translator.t("icons.title")
                 color: theme.brightForeground
@@ -68,6 +69,7 @@ Rectangle {
             }
 
             Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: translator.t("icons.message").replace("%1", root.targetRel)
                 color: theme.secondaryForeground
@@ -135,6 +137,7 @@ Rectangle {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             width: parent.width - 26
                             anchors.verticalCenter: parent.verticalCenter
                             text: modelData
@@ -144,6 +147,7 @@ Rectangle {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             visible: modelData === root.currentIcon
                             anchors.verticalCenter: parent.verticalCenter
                             text: "\u2713"

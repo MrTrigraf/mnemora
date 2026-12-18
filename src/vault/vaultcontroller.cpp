@@ -67,7 +67,30 @@ QString VaultController::absolutePath(const QString &relPath) const
     const QString clean = VaultUtils::cleanRelPath(relPath, &ok);
     if (!ok)
         return {};
-    return absForRel(clean);
+    return VaultUtils::resolveInsideRoot(m_rootPath, clean, true);
+}
+
+bool VaultController::resolveNoSymlink(const QString &relPath, bool allowMissing,
+                                       QString *cleanOut, QString *absOut) const
+{
+    if (!isOpen())
+        return false;
+    bool ok = false;
+    const QString clean = VaultUtils::cleanRelPath(relPath, &ok);
+    if (!ok)
+        return false;
+    const QString resolved = VaultUtils::resolveInsideRoot(m_rootPath, clean, allowMissing);
+    if (resolved.isEmpty())
+        return false;
+    const QString expected = clean.isEmpty() ? m_rootPath
+                                             : m_rootPath + QLatin1Char('/') + clean;
+    if (QDir::cleanPath(expected) != resolved)
+        return false;
+    if (cleanOut)
+        *cleanOut = clean;
+    if (absOut)
+        *absOut = resolved;
+    return true;
 }
 
 QString VaultController::relativePath(const QString &absPath) const
@@ -76,12 +99,18 @@ QString VaultController::relativePath(const QString &absPath) const
         return {};
     const QFileInfo info(absPath);
     const QString absolute = QDir::cleanPath(info.absoluteFilePath());
-    if (VaultUtils::pathInside(absolute, m_rootPath))
-        return absolute == m_rootPath ? QString() : absolute.mid(m_rootPath.size() + 1);
-    const QString canonical = info.canonicalFilePath();
-    if (!canonical.isEmpty() && VaultUtils::pathInside(canonical, m_rootPath))
+    if (VaultUtils::entryExists(absolute)) {
+        const QString canonical = info.canonicalFilePath();
+        if (canonical.isEmpty() || !insideRoot(canonical))
+            return {};
         return canonical == m_rootPath ? QString() : canonical.mid(m_rootPath.size() + 1);
-    return {};
+    }
+    if (!VaultUtils::pathInside(absolute, m_rootPath))
+        return {};
+    const QString parentCanonical = QFileInfo(info.absolutePath()).canonicalFilePath();
+    if (parentCanonical.isEmpty() || !insideRoot(parentCanonical))
+        return {};
+    return absolute == m_rootPath ? QString() : absolute.mid(m_rootPath.size() + 1);
 }
 
 QString VaultController::parentRel(const QString &relPath) const
@@ -111,11 +140,8 @@ bool VaultController::relItemExists(const QString &relPath) const
 {
     if (!isOpen() || relPath.isEmpty())
         return false;
-    const QString abs = absForRel(relPath);
-    if (!VaultUtils::entryExists(abs))
-        return false;
-    const QString parentCanonical = QFileInfo(QFileInfo(abs).absolutePath()).canonicalFilePath();
-    return !parentCanonical.isEmpty() && insideRoot(parentCanonical);
+    const QString resolved = VaultUtils::resolveInsideRoot(m_rootPath, relPath, false);
+    return !resolved.isEmpty() && VaultUtils::entryExists(resolved);
 }
 
 QString VaultController::destDirAbs(const QString &destDirRel, bool *ok) const
@@ -128,11 +154,11 @@ QString VaultController::destDirAbs(const QString &destDirRel, bool *ok) const
     const QString clean = VaultUtils::cleanRelPath(destDirRel, &valid);
     if (!valid)
         return {};
-    const QFileInfo info(absForRel(clean));
-    if (!info.exists() || !info.isDir())
+    const QString canonical = VaultUtils::resolveInsideRoot(m_rootPath, clean, false);
+    if (canonical.isEmpty())
         return {};
-    const QString canonical = info.canonicalFilePath();
-    if (canonical.isEmpty() || !insideRoot(canonical))
+    const QFileInfo info(canonical);
+    if (!info.exists() || !info.isDir())
         return {};
     if (ok)
         *ok = true;
@@ -156,13 +182,22 @@ bool VaultController::isAllowedEntry(const QFileInfo &info, const QString &paren
     if (name.startsWith(QLatin1Char('.')) && !m_showHidden)
         return false;
 
-    if (info.isSymLink()) {
+    struct stat st{};
+    if (!VaultUtils::lstatPath(info.absoluteFilePath(), &st))
+        return false;
+    if (S_ISLNK(st.st_mode)) {
         const QString target = info.canonicalFilePath();
         if (target.isEmpty() || !insideRoot(target))
             return false;
-        if (info.isDir() && !parentCanonical.isEmpty()
+        struct stat targetStat{};
+        if (::stat(QFile::encodeName(target).constData(), &targetStat) != 0
+            || (!S_ISDIR(targetStat.st_mode) && !S_ISREG(targetStat.st_mode)))
+            return false;
+        if (S_ISDIR(targetStat.st_mode) && !parentCanonical.isEmpty()
             && (target == parentCanonical || parentCanonical.startsWith(target + QLatin1Char('/'))))
             return false;
+    } else if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) {
+        return false;
     }
 
     if (!info.isDir() && VaultUtils::isBinaryName(name))
@@ -179,7 +214,7 @@ bool VaultController::readChildren(const QString &relPath, QStringList *children
         return false;
 
     const QString parentCanonical = dirInfo.canonicalFilePath();
-    if (parentCanonical.isEmpty())
+    if (parentCanonical.isEmpty() || !insideRoot(parentCanonical))
         return false;
 
     const QFileInfoList entries = QDir(absDir).entryInfoList(
@@ -552,10 +587,12 @@ bool VaultController::nameTaken(const QString &destDirRel, const QString &name) 
 void VaultController::appendFolderChoices(const QString &dirRel, int depth, const QString &excludeRel,
                                           QSet<QString> &ancestors, QVariantList &out) const
 {
+    if (depth > 64 || out.size() >= 10000)
+        return;
     const QString absDir = absForRel(dirRel);
     const QFileInfo dirInfo(absDir);
     const QString parentCanonical = dirInfo.canonicalFilePath();
-    if (parentCanonical.isEmpty())
+    if (parentCanonical.isEmpty() || !insideRoot(parentCanonical))
         return;
 
     QFileInfoList entries = QDir(absDir).entryInfoList(
@@ -626,6 +663,12 @@ void VaultController::setError(const QString &key, const QString &detail)
 
 int VaultController::createFile(const QString &parentRelPath, const QString &name)
 {
+    return createFileWithContent(parentRelPath, name, QByteArray());
+}
+
+int VaultController::createFileWithContent(const QString &parentRelPath, const QString &name,
+                                           const QByteArray &content)
+{
     if (!isOpen())
         return 2;
     bool ok = false;
@@ -653,12 +696,14 @@ int VaultController::createFile(const QString &parentRelPath, const QString &nam
         setError(QStringLiteral("error.vault.name_exists"), trimmed);
         return 2;
     }
-    QFile file(dest);
-    if (!file.open(QIODevice::WriteOnly)) {
-        setError(QStringLiteral("error.vault.create_failed"), file.errorString());
+    QString writeError;
+    if (!VaultUtils::writeNewFileNoFollow(dirAbs, trimmed, content, &writeError)) {
+        if (VaultUtils::entryExists(dest))
+            setError(QStringLiteral("error.vault.name_exists"), trimmed);
+        else
+            setError(QStringLiteral("error.vault.create_failed"), writeError);
         return 2;
     }
-    file.close();
 
     const QString newRel = parent.isEmpty() ? trimmed : parent + QLatin1Char('/') + trimmed;
     reloadDirectory(parent);
@@ -694,8 +739,12 @@ int VaultController::createFolder(const QString &parentRelPath, const QString &n
         setError(QStringLiteral("error.vault.name_exists"), trimmed);
         return 2;
     }
-    if (!QDir(dirAbs).mkdir(trimmed)) {
-        setError(QStringLiteral("error.vault.create_failed"), trimmed);
+    QString mkdirError;
+    if (!VaultUtils::mkdirNoFollow(dirAbs, trimmed, &mkdirError)) {
+        if (VaultUtils::entryExists(dest))
+            setError(QStringLiteral("error.vault.name_exists"), trimmed);
+        else
+            setError(QStringLiteral("error.vault.create_failed"), trimmed);
         return 2;
     }
 
@@ -740,9 +789,14 @@ int VaultController::renameItem(const QString &relPath, const QString &newName)
 {
     if (!isOpen())
         return 2;
-    bool ok = false;
-    const QString rel = VaultUtils::cleanRelPath(relPath, &ok);
-    if (!ok || rel.isEmpty() || !relItemExists(rel)) {
+    QString rel;
+    QString oldAbs;
+    if (!resolveNoSymlink(relPath, false, &rel, &oldAbs) || rel.isEmpty()) {
+        setError(QStringLiteral("error.vault.rename_failed"));
+        return 2;
+    }
+    struct stat st{};
+    if (!VaultUtils::lstatPath(oldAbs, &st) || S_ISLNK(st.st_mode)) {
         setError(QStringLiteral("error.vault.rename_failed"));
         return 2;
     }
@@ -755,20 +809,24 @@ int VaultController::renameItem(const QString &relPath, const QString &newName)
     if (trimmed == oldName)
         return 0;
 
+    bool ok = false;
     const QString parent = parentRel(rel);
     const QString dirAbs = destDirAbs(parent, &ok);
     if (!ok) {
         setError(QStringLiteral("error.vault.invalid_target"));
         return 2;
     }
-    const QString oldAbs = absForRel(rel);
     const QString newAbs = dirAbs + QLatin1Char('/') + trimmed;
     if (VaultUtils::entryExists(newAbs)) {
         setError(QStringLiteral("error.vault.name_exists"), trimmed);
         return 2;
     }
-    if (!QFile::rename(oldAbs, newAbs)) {
-        setError(QStringLiteral("error.vault.rename_failed"), oldName);
+    QString moveError;
+    if (!VaultUtils::moveEntry(oldAbs, newAbs, &moveError)) {
+        if (VaultUtils::entryExists(newAbs))
+            setError(QStringLiteral("error.vault.name_exists"), trimmed);
+        else
+            setError(QStringLiteral("error.vault.rename_failed"), oldName);
         return 2;
     }
 
@@ -785,16 +843,23 @@ int VaultController::duplicateItem(const QString &relPath)
 {
     if (!isOpen())
         return 2;
-    bool ok = false;
-    const QString rel = VaultUtils::cleanRelPath(relPath, &ok);
-    if (!ok || rel.isEmpty() || !relItemExists(rel)) {
+    QString rel;
+    QString srcAbs;
+    if (!resolveNoSymlink(relPath, false, &rel, &srcAbs) || rel.isEmpty()) {
         setError(QStringLiteral("error.vault.copy_failed"));
         return 2;
     }
-    const QFileInfo info(absForRel(rel));
+    struct stat st{};
+    if (!VaultUtils::lstatPath(srcAbs, &st) || S_ISLNK(st.st_mode)
+        || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))) {
+        setError(QStringLiteral("error.vault.copy_failed"));
+        return 2;
+    }
+    const QFileInfo info(srcAbs);
     const QString name = info.fileName();
-    const bool isDir = info.isDir();
+    const bool isDir = S_ISDIR(st.st_mode);
     const QString parent = parentRel(rel);
+    bool ok = false;
     const QString dirAbs = destDirAbs(parent, &ok);
     if (!ok) {
         setError(QStringLiteral("error.vault.invalid_target"));
@@ -803,7 +868,7 @@ int VaultController::duplicateItem(const QString &relPath)
     const QString newName = VaultUtils::duplicateName(dirAbs, name, isDir);
     const QString destAbs = dirAbs + QLatin1Char('/') + newName;
     QString error;
-    if (!VaultUtils::copyEntry(absForRel(rel), destAbs, &error)) {
+    if (!VaultUtils::copyEntry(srcAbs, destAbs, &error)) {
         setError(QStringLiteral("error.vault.copy_failed"), error);
         return 2;
     }
@@ -879,8 +944,15 @@ int VaultController::pasteInto(const QString &destDirRel)
         setError(QStringLiteral("error.vault.clipboard_empty"));
         return 2;
     }
-    if (!relItemExists(m_clipboardRel)) {
+    QString sourceRel;
+    QString sourceAbs;
+    if (!resolveNoSymlink(m_clipboardRel, false, &sourceRel, &sourceAbs)) {
         clearClipboard();
+        setError(QStringLiteral("error.vault.source_missing"));
+        return 2;
+    }
+    struct stat srcSt{};
+    if (!VaultUtils::lstatPath(sourceAbs, &srcSt) || S_ISLNK(srcSt.st_mode)) {
         setError(QStringLiteral("error.vault.source_missing"));
         return 2;
     }
@@ -895,9 +967,8 @@ int VaultController::pasteInto(const QString &destDirRel)
         setError(QStringLiteral("error.vault.invalid_target"));
         return 2;
     }
-    const QString sourceRel = m_clipboardRel;
     const bool cut = m_clipboardCut;
-    const bool sourceIsDir = QFileInfo(absForRel(sourceRel)).isDir();
+    const bool sourceIsDir = S_ISDIR(srcSt.st_mode);
     const QString sourceParent = parentRel(sourceRel);
     if (cut && dest == sourceParent) {
         clearClipboard();
@@ -914,7 +985,7 @@ int VaultController::pasteInto(const QString &destDirRel)
     pending.cut = cut;
     pending.destDirRel = dest;
 
-    const QString name = QFileInfo(absForRel(sourceRel)).fileName();
+    const QString name = QFileInfo(sourceAbs).fileName();
     const QString destAbs = destAbsDir + QLatin1Char('/') + name;
     if (VaultUtils::entryExists(destAbs)) {
         setConflict(pending, name);
@@ -927,12 +998,18 @@ int VaultController::moveItem(const QString &relPath, const QString &destDirRel)
 {
     if (!isOpen())
         return 2;
-    bool ok = false;
-    const QString rel = VaultUtils::cleanRelPath(relPath, &ok);
-    if (!ok || rel.isEmpty() || !relItemExists(rel)) {
+    QString rel;
+    QString sourceAbs;
+    if (!resolveNoSymlink(relPath, false, &rel, &sourceAbs) || rel.isEmpty()) {
         setError(QStringLiteral("error.vault.move_failed"));
         return 2;
     }
+    struct stat st{};
+    if (!VaultUtils::lstatPath(sourceAbs, &st) || S_ISLNK(st.st_mode)) {
+        setError(QStringLiteral("error.vault.move_failed"));
+        return 2;
+    }
+    bool ok = false;
     const QString dest = VaultUtils::cleanRelPath(destDirRel, &ok);
     if (!ok) {
         setError(QStringLiteral("error.vault.invalid_target"));
@@ -946,8 +1023,8 @@ int VaultController::moveItem(const QString &relPath, const QString &destDirRel)
     if (dest == parentRel(rel))
         return 0;
 
-    const QFileInfo sourceInfo(absForRel(rel));
-    const bool sourceIsDir = sourceInfo.isDir();
+    const QFileInfo sourceInfo(sourceAbs);
+    const bool sourceIsDir = S_ISDIR(st.st_mode);
     const QString sourceName = sourceInfo.fileName();
     if (sourceIsDir && (dest == rel || dest.startsWith(rel + QLatin1Char('/')))) {
         setError(QStringLiteral("error.vault.invalid_target"));
@@ -992,9 +1069,12 @@ int VaultController::importUrls(const QVariantList &urls, const QString &destDir
         if (!url.isLocalFile())
             continue;
         const QString local = url.toLocalFile();
-        if (!VaultUtils::entryExists(local))
+        const QString absolute = QFileInfo(local).absoluteFilePath();
+        struct stat st{};
+        if (!VaultUtils::lstatPath(absolute, &st) || S_ISLNK(st.st_mode)
+            || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)))
             continue;
-        paths.append(QFileInfo(local).absoluteFilePath());
+        paths.append(QDir::cleanPath(absolute));
     }
     if (paths.isEmpty())
         return 0;
@@ -1024,7 +1104,9 @@ int VaultController::continueImport(PendingConflict pending, const QString &targ
     QString lastRel;
     while (!remaining.isEmpty()) {
         const QString srcAbs = remaining.first();
-        if (!VaultUtils::entryExists(srcAbs)) {
+        struct stat srcSt{};
+        if (!VaultUtils::lstatPath(srcAbs, &srcSt) || S_ISLNK(srcSt.st_mode)
+            || (!S_ISDIR(srcSt.st_mode) && !S_ISREG(srcSt.st_mode))) {
             remaining.removeFirst();
             overrideName.clear();
             replace = false;
@@ -1047,7 +1129,7 @@ int VaultController::continueImport(PendingConflict pending, const QString &targ
         }
         const QString destAbs = destAbsDir + QLatin1Char('/') + name;
 
-        if (srcInfo.isDir()) {
+        if (S_ISDIR(srcSt.st_mode)) {
             const QString srcCanonical = srcInfo.canonicalFilePath();
             if (!srcCanonical.isEmpty()
                 && (destCanonical == srcCanonical
@@ -1096,14 +1178,20 @@ int VaultController::executePending(PendingConflict pending, const QString &targ
     if (pending.kind == ConflictKind::Import)
         return continueImport(pending, targetName, replaceFirst);
 
-    if (!relItemExists(pending.sourceRel)) {
+    QString sourceRel;
+    QString srcAbs;
+    if (!resolveNoSymlink(pending.sourceRel, false, &sourceRel, &srcAbs)
+        || sourceRel.isEmpty()) {
+        setError(QStringLiteral("error.vault.source_missing"));
+        return 2;
+    }
+    struct stat srcSt{};
+    if (!VaultUtils::lstatPath(srcAbs, &srcSt) || S_ISLNK(srcSt.st_mode)) {
         setError(QStringLiteral("error.vault.source_missing"));
         return 2;
     }
 
     bool ok = false;
-    const QString sourceRel = pending.sourceRel;
-    const QString srcAbs = absForRel(sourceRel);
     const QString dest = VaultUtils::cleanRelPath(pending.destDirRel, &ok);
     const QString destAbsDir = ok ? destDirAbs(dest, &ok) : QString();
     if (!ok) {
@@ -1218,14 +1306,19 @@ int VaultController::removeItem(const QString &relPath)
 {
     if (!isOpen())
         return 2;
-    bool ok = false;
-    const QString rel = VaultUtils::cleanRelPath(relPath, &ok);
-    if (!ok || rel.isEmpty() || !m_nodes.contains(rel)) {
+    QString rel;
+    QString abs;
+    if (!resolveNoSymlink(relPath, false, &rel, &abs) || rel.isEmpty()
+        || !m_nodes.contains(rel)) {
+        setError(QStringLiteral("error.vault.delete_failed"));
+        return 2;
+    }
+    struct stat st{};
+    if (!VaultUtils::lstatPath(abs, &st) || S_ISLNK(st.st_mode)) {
         setError(QStringLiteral("error.vault.delete_failed"));
         return 2;
     }
 
-    const QString abs = absForRel(rel);
     QString error;
     if (VaultUtils::trashEntry(abs, &error)) {
         afterRemoved(abs, rel);
@@ -1240,11 +1333,24 @@ int VaultController::confirmPermanentDelete()
 {
     if (m_pendingDeleteRel.isEmpty())
         return 0;
-    const QString rel = m_pendingDeleteRel;
+    QString rel;
+    QString abs;
+    if (!resolveNoSymlink(m_pendingDeleteRel, false, &rel, &abs)) {
+        m_pendingDeleteRel.clear();
+        emit pendingDeleteChanged();
+        setError(QStringLiteral("error.vault.delete_failed"));
+        return 2;
+    }
+    struct stat st{};
+    if (!VaultUtils::lstatPath(abs, &st) || S_ISLNK(st.st_mode)) {
+        m_pendingDeleteRel.clear();
+        emit pendingDeleteChanged();
+        setError(QStringLiteral("error.vault.delete_failed"));
+        return 2;
+    }
     m_pendingDeleteRel.clear();
     emit pendingDeleteChanged();
 
-    const QString abs = absForRel(rel);
     QString error;
     if (!VaultUtils::removeEntry(abs, &error)) {
         setError(QStringLiteral("error.vault.delete_failed"), error);

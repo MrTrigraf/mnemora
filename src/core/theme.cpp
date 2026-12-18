@@ -1,9 +1,9 @@
 #include "theme.h"
+#include "fileio.h"
 #include "paths.h"
 #include "pathwatch.h"
 
 #include <QDir>
-#include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -110,14 +110,14 @@ bool readColorMap(const QJsonValue &value, const QSet<QString> &allowed,
 
 bool readThemeJson(const QString &path, ThemeData *data, QString *error)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) {
-        *error = QStringLiteral("Cannot read theme file: %1.").arg(file.errorString());
+    const FileIO::ReadResult read = FileIO::readFile(path, 1024 * 1024);
+    if (read.status != FileIO::ReadStatus::Ok) {
+        *error = QStringLiteral("Cannot read theme file: %1.").arg(read.error);
         return false;
     }
 
     QJsonParseError parseError{};
-    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    const QJsonDocument document = QJsonDocument::fromJson(read.bytes, &parseError);
     if (parseError.error != QJsonParseError::NoError) {
         *error = QStringLiteral("Invalid theme JSON: %1.").arg(parseError.errorString());
         return false;

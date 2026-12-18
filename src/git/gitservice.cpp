@@ -1,4 +1,6 @@
 #include "gitservice.h"
+#include "fileio.h"
+#include "vaultutils.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -8,14 +10,41 @@
 #include <QLocalSocket>
 #include <QRandomGenerator>
 #include <QRegularExpression>
+#include <QSet>
 #include <QUuid>
 #include <algorithm>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
 constexpr int MaxDiffBytes = 256 * 1024;
 constexpr int MaxStatusBytes = 8 * 1024 * 1024;
-constexpr qint64 AskpassCacheMs = 60000;
+constexpr int MaxAskpassConnections = 8;
+constexpr int MaxAskpassBufferBytes = 64 * 1024 + 1024;
+constexpr int AskpassTimeoutMs = 120000;
+
+QString trustedGitExecutable()
+{
+    static const QStringList candidates{
+        QStringLiteral("/usr/bin/git"),
+        QStringLiteral("/bin/git"),
+        QStringLiteral("/usr/local/bin/git")
+    };
+    for (const QString &candidate : candidates) {
+        struct stat st{};
+        if (::stat(QFile::encodeName(candidate).constData(), &st) != 0)
+            continue;
+        if (!S_ISREG(st.st_mode) || st.st_uid != 0)
+            continue;
+        if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0)
+            continue;
+        if (::access(QFile::encodeName(candidate).constData(), X_OK) != 0)
+            continue;
+        return candidate;
+    }
+    return {};
+}
 
 bool takeFields(const QByteArray &line, int count, QList<QByteArray> *parts, QByteArray *rest)
 {
@@ -41,6 +70,7 @@ QString decodePath(const QByteArray &path)
 
 GitService::GitService(QObject *parent) : QObject(parent)
 {
+    m_gitExecutable = trustedGitExecutable();
     m_statusTimer.setSingleShot(true);
     connect(&m_statusTimer, &QTimer::timeout, this, [this] {
         if (m_vaultRoot.isEmpty())
@@ -52,15 +82,26 @@ GitService::GitService(QObject *parent) : QObject(parent)
         enqueueStatusJob();
     });
 
+    m_askpassServer.setSocketOptions(QLocalServer::UserAccessOption);
+    m_askpassServer.setMaxPendingConnections(MaxAskpassConnections);
     m_askpassToken = QUuid::createUuid().toByteArray(QUuid::WithoutBraces);
     for (int attempt = 0; attempt < 4 && !m_askpassServer.isListening(); ++attempt) {
         const QString name = QStringLiteral("mnemora-askpass-%1-%2")
                                  .arg(QCoreApplication::applicationPid())
                                  .arg(QRandomGenerator::global()->generate64(), 8, 16);
         QLocalServer::removeServer(name);
-        m_askpassServer.listen(name);
+        if (m_askpassServer.listen(name)) {
+            const QString socketPath = m_askpassServer.fullServerName();
+            if (!socketPath.isEmpty()) {
+                QFile::setPermissions(socketPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+            }
+            break;
+        }
     }
     connect(&m_askpassServer, &QLocalServer::newConnection, this, &GitService::onAskpassConnection);
+    m_askpassTimeout.setSingleShot(true);
+    m_askpassTimeout.setInterval(AskpassTimeoutMs);
+    connect(&m_askpassTimeout, &QTimer::timeout, this, &GitService::onAskpassTimeout);
 }
 
 GitService::~GitService()
@@ -77,9 +118,15 @@ GitService::~GitService()
 
 void GitService::setVaultRoot(const QString &rootPath)
 {
-    const QString clean = rootPath.isEmpty()
-                              ? QString()
-                              : QDir::cleanPath(QFileInfo(rootPath).absoluteFilePath());
+    QString clean = rootPath.isEmpty()
+                        ? QString()
+                        : QDir::cleanPath(QFileInfo(rootPath).absoluteFilePath());
+    if (!clean.isEmpty()) {
+        const QFileInfo rootInfo(clean);
+        const QString canonical = rootInfo.canonicalFilePath();
+        if (!canonical.isEmpty() && rootInfo.isDir())
+            clean = canonical;
+    }
     if (clean == m_vaultRoot) {
         if (!clean.isEmpty())
             refresh();
@@ -142,7 +189,6 @@ void GitService::resetForVault()
     m_askpassYesNo = false;
     if (hadAskpass)
         emit askpassChanged();
-    clearAskpassCache();
 }
 
 void GitService::clearRepositoryState()
@@ -201,10 +247,18 @@ void GitService::enqueueStatusJob()
             if (dirty)
                 scheduleStatusRefresh(0);
         };
-        if (detect)
+        if (detect) {
             runDetection(finishStatus);
-        else
-            runStatusCommand(finishStatus);
+        } else {
+            runSafetyCheck([this, finishStatus](bool safe, const QString &reason) {
+                if (!safe) {
+                    emit errorOccurred(QStringLiteral("error.git.unsafe_config"), reason);
+                    finishStatus();
+                    return;
+                }
+                runStatusCommand(finishStatus);
+            });
+        }
     }, false);
 }
 
@@ -264,7 +318,18 @@ void GitService::updateBusy()
 
 QProcessEnvironment GitService::processEnvironment() const
 {
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    QProcessEnvironment env;
+    const QProcessEnvironment system = QProcessEnvironment::systemEnvironment();
+    const QStringList keys = system.keys();
+    for (const QString &key : keys) {
+        if (key.startsWith(QStringLiteral("GIT_"))
+            || key.startsWith(QStringLiteral("MNEMORA_ASKPASS_"))
+            || key == QStringLiteral("SSH_ASKPASS")
+            || key == QStringLiteral("SSH_ASKPASS_REQUIRE")) {
+            continue;
+        }
+        env.insert(key, system.value(key));
+    }
     env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
     env.insert(QStringLiteral("LANG"), QStringLiteral("C"));
     env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
@@ -275,15 +340,15 @@ QProcessEnvironment GitService::processEnvironment() const
     if (m_askpassServer.isListening()) {
         env.insert(QStringLiteral("MNEMORA_ASKPASS_SOCKET"), m_askpassServer.serverName());
         env.insert(QStringLiteral("MNEMORA_ASKPASS_TOKEN"), QString::fromLatin1(m_askpassToken));
-        QString self = env.value(QStringLiteral("MNEMORA_ASKPASS_PROGRAM"));
-        if (self.isEmpty())
-            self = QCoreApplication::applicationFilePath();
-        if (env.value(QStringLiteral("GIT_ASKPASS")).isEmpty())
-            env.insert(QStringLiteral("GIT_ASKPASS"), self);
-        if (env.value(QStringLiteral("SSH_ASKPASS")).isEmpty()) {
-            env.insert(QStringLiteral("SSH_ASKPASS"), self);
-            env.insert(QStringLiteral("SSH_ASKPASS_REQUIRE"), QStringLiteral("force"));
+        QString self = QCoreApplication::applicationFilePath();
+        if (QFileInfo(self).fileName() == QStringLiteral("mnemora_tests")) {
+            const QString override = system.value(QStringLiteral("MNEMORA_ASKPASS_PROGRAM"));
+            if (!override.isEmpty())
+                self = override;
         }
+        env.insert(QStringLiteral("GIT_ASKPASS"), self);
+        env.insert(QStringLiteral("SSH_ASKPASS"), self);
+        env.insert(QStringLiteral("SSH_ASKPASS_REQUIRE"), QStringLiteral("force"));
     }
     return env;
 }
@@ -299,11 +364,29 @@ void GitService::runProcess(const QStringList &args, int maxBytes,
             callback(busy);
         return;
     }
+    if (m_gitExecutable.isEmpty()) {
+        ProcessResult missing;
+        missing.failedToStart = true;
+        missing.error = QStringLiteral("Trusted git executable not found.");
+        if (callback)
+            callback(missing);
+        return;
+    }
     m_processOut.clear();
     m_processErr.clear();
     m_processTruncated = false;
     m_processMaxBytes = maxBytes;
     m_processCallback = std::move(callback);
+
+    QStringList safeArgs;
+    safeArgs << QStringLiteral("-c") << QStringLiteral("core.fsmonitor=false")
+             << QStringLiteral("-c") << QStringLiteral("core.hooksPath=/dev/null")
+             << QStringLiteral("-c") << QStringLiteral("core.sshCommand=ssh")
+             << QStringLiteral("-c") << QStringLiteral("core.attributesFile=/dev/null")
+             << QStringLiteral("-c") << QStringLiteral("protocol.ext.allow=never")
+             << QStringLiteral("-c") << QStringLiteral("protocol.file.allow=never")
+             << QStringLiteral("-c") << QStringLiteral("core.pager=cat");
+    safeArgs << args;
 
     QProcess *process = new QProcess(this);
     m_process = process;
@@ -323,7 +406,7 @@ void GitService::runProcess(const QStringList &args, int maxBytes,
         if (error == QProcess::FailedToStart && m_process == process)
             completeProcess(-1, false, process->errorString());
     });
-    process->start(QStringLiteral("git"), args);
+    process->start(m_gitExecutable, safeArgs);
 }
 
 void GitService::appendProcessOutput(QProcess *process)
@@ -443,7 +526,14 @@ void GitService::runDetection(std::function<void()> done)
                    m_vaultPrefix = prefix;
                    if (changed)
                        emit repositoryChanged();
-                   runStatusCommand(done);
+                   runSafetyCheck([this, done](bool safe, const QString &reason) {
+                       if (!safe) {
+                           emit errorOccurred(QStringLiteral("error.git.unsafe_config"), reason);
+                           done();
+                           return;
+                       }
+                       runStatusCommand(done);
+                   });
                },
                m_vaultRoot);
 }
@@ -483,6 +573,230 @@ QString GitService::pathToVault(const QString &repoPath) const
     return {};
 }
 
+bool GitService::isInVaultScope(const QString &repoPath) const
+{
+    if (repoPath.isEmpty())
+        return false;
+    if (m_vaultPrefix.isEmpty())
+        return true;
+    return repoPath == m_vaultPrefix
+           || repoPath.startsWith(m_vaultPrefix + QLatin1Char('/'));
+}
+
+bool GitService::findCurrentChange(const QString &path, const QString &state,
+                                   const QString &fromPath, QString *validatedPath,
+                                   QString *validatedFromPath) const
+{
+    if (path.isEmpty())
+        return false;
+    for (const QVariant &value : m_changes) {
+        const QVariantMap entry = value.toMap();
+        if (entry.value(QStringLiteral("path")).toString() != path)
+            continue;
+        if (!state.isEmpty() && entry.value(QStringLiteral("state")).toString() != state)
+            continue;
+        const QString entryFrom = entry.value(QStringLiteral("fromPath")).toString();
+        if (!fromPath.isEmpty() && entryFrom != fromPath)
+            continue;
+        if (entry.value(QStringLiteral("vaultPath")).toString().isEmpty())
+            continue;
+        if (!isInVaultScope(path))
+            continue;
+        if (validatedPath)
+            *validatedPath = path;
+        if (validatedFromPath)
+            *validatedFromPath = entryFrom;
+        return true;
+    }
+    return false;
+}
+
+QString GitService::unsafeConfigReason(const QByteArray &configList) const
+{
+    const QList<QByteArray> entries = configList.split('\0');
+    for (const QByteArray &entry : entries) {
+        if (entry.isEmpty())
+            continue;
+        const int newline = entry.indexOf('\n');
+        const QByteArray keyBytes = newline >= 0 ? entry.left(newline) : entry;
+        const QByteArray valueBytes = newline >= 0 ? entry.mid(newline + 1) : QByteArray();
+        const QString key = QString::fromUtf8(keyBytes).trimmed().toLower();
+        const QString value = QString::fromUtf8(valueBytes).trimmed();
+        if (key.isEmpty() || value.isEmpty())
+            continue;
+        bool unsafe = false;
+        if (key.startsWith(QStringLiteral("filter."))
+            && (key.endsWith(QStringLiteral(".clean"))
+                || key.endsWith(QStringLiteral(".smudge"))
+                || key.endsWith(QStringLiteral(".process")))) {
+            unsafe = true;
+        } else if (key.startsWith(QStringLiteral("merge."))
+                   && key.endsWith(QStringLiteral(".driver"))) {
+            unsafe = true;
+        } else if (key == QStringLiteral("gpg.program")
+                   || key == QStringLiteral("gpg.ssh.program")
+                   || (key.startsWith(QStringLiteral("gpg."))
+                       && key.endsWith(QStringLiteral(".program")))) {
+            unsafe = true;
+        } else if (key.startsWith(QStringLiteral("credential."))
+                   && key.endsWith(QStringLiteral(".helper"))) {
+            unsafe = true;
+        } else if (key == QStringLiteral("diff.external")
+                   || (key.startsWith(QStringLiteral("diff."))
+                       && (key.endsWith(QStringLiteral(".command"))
+                           || key.endsWith(QStringLiteral(".textconv"))))) {
+            unsafe = true;
+        } else if (key == QStringLiteral("include.path")
+                   || (key.startsWith(QStringLiteral("includeif."))
+                       && key.endsWith(QStringLiteral(".path")))) {
+            unsafe = true;
+        }
+        if (unsafe)
+            return key;
+    }
+    return {};
+}
+
+QString GitService::unsafeAttributesReason() const
+{
+    if (m_repoRoot.isEmpty() || m_gitDir.isEmpty())
+        return {};
+    const QString repoRoot = QFileInfo(m_repoRoot).canonicalFilePath().isEmpty()
+                                 ? m_repoRoot
+                                 : QFileInfo(m_repoRoot).canonicalFilePath();
+    const QString vaultRoot = QFileInfo(m_vaultRoot).canonicalFilePath().isEmpty()
+                                  ? m_vaultRoot
+                                  : QFileInfo(m_vaultRoot).canonicalFilePath();
+    QStringList files;
+    files.append(QDir::cleanPath(m_gitDir + QStringLiteral("/info/attributes")));
+
+    QStringList dirs;
+    if (VaultUtils::pathInside(vaultRoot, repoRoot)) {
+        dirs.append(repoRoot);
+        if (vaultRoot != repoRoot) {
+            const QStringList parts = vaultRoot.mid(repoRoot.size() + 1)
+                                          .split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            QString current = repoRoot;
+            for (const QString &part : parts) {
+                current += QLatin1Char('/') + part;
+                dirs.append(current);
+            }
+        }
+    } else {
+        dirs.append(vaultRoot);
+    }
+    for (const QString &dir : dirs)
+        files.append(QDir::cleanPath(dir + QStringLiteral("/.gitattributes")));
+
+    QSet<QString> visited;
+    std::function<void(const QString &, int)> walk = [&](const QString &dirPath, int depth) {
+        if (depth > 64 || files.size() >= 4096)
+            return;
+        const QFileInfo dirInfo(dirPath);
+        const QString canonical = dirInfo.canonicalFilePath();
+        if (canonical.isEmpty() || !dirInfo.isDir() || visited.contains(canonical))
+            return;
+        visited.insert(canonical);
+        const QFileInfoList entries = QDir(dirPath).entryInfoList(
+            QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::Name);
+        for (const QFileInfo &entry : entries) {
+            if (files.size() >= 4096)
+                return;
+            if (entry.fileName() == QStringLiteral(".git"))
+                continue;
+            struct stat st{};
+            if (!VaultUtils::lstatPath(entry.absoluteFilePath(), &st))
+                continue;
+            if (entry.fileName() == QStringLiteral(".gitattributes")) {
+                files.append(entry.absoluteFilePath());
+                continue;
+            }
+            if (S_ISDIR(st.st_mode))
+                walk(entry.absoluteFilePath(), depth + 1);
+        }
+    };
+    walk(vaultRoot, 0);
+
+    files.removeDuplicates();
+    for (const QString &filePath : files) {
+        struct stat st{};
+        if (!VaultUtils::lstatPath(filePath, &st))
+            continue;
+        if (S_ISLNK(st.st_mode))
+            return QStringLiteral("symlink %1").arg(filePath);
+        if (!S_ISREG(st.st_mode))
+            continue;
+        const FileIO::ReadResult read = FileIO::readFile(filePath, VaultUtils::MaxControlFileBytes);
+        if (read.status != FileIO::ReadStatus::Ok)
+            return QStringLiteral("unreadable %1").arg(filePath);
+        const QStringList lines = QString::fromUtf8(read.bytes).split(QLatin1Char('\n'));
+        for (const QString &rawLine : lines) {
+            QString line = rawLine.trimmed();
+            if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
+                continue;
+            const int hash = line.indexOf(QLatin1Char('#'));
+            if (hash >= 0)
+                line = line.left(hash).trimmed();
+            const QStringList tokens = line.split(QRegularExpression(QStringLiteral("\\s+")),
+                                                  Qt::SkipEmptyParts);
+            if (tokens.size() < 2)
+                continue;
+            for (int i = 1; i < tokens.size(); ++i) {
+                const QString token = tokens.at(i);
+                bool unsafe = false;
+                if (token == QStringLiteral("filter")
+                    || token.startsWith(QStringLiteral("filter="))) {
+                    unsafe = true;
+                } else if (token == QStringLiteral("merge")) {
+                    unsafe = true;
+                } else if (token.startsWith(QStringLiteral("merge="))) {
+                    const QString value = token.mid(6).toLower();
+                    if (value != QStringLiteral("text") && value != QStringLiteral("binary")
+                        && value != QStringLiteral("union")) {
+                        unsafe = true;
+                    }
+                } else if (token.startsWith(QStringLiteral("diff="))
+                           && token.size() > 5) {
+                    unsafe = true;
+                }
+                if (unsafe) {
+                    return QStringLiteral("%1: %2").arg(filePath, token);
+                }
+            }
+        }
+    }
+    return {};
+}
+
+void GitService::runSafetyCheck(std::function<void(bool, const QString &)> callback)
+{
+    if (!m_repository || m_repoRoot.isEmpty()) {
+        callback(true, QString());
+        return;
+    }
+    runProcess({QStringLiteral("config"), QStringLiteral("--local"),
+                QStringLiteral("--no-includes"), QStringLiteral("--list"), QStringLiteral("-z")},
+               4 * 1024 * 1024,
+               [this, callback](const ProcessResult &result) {
+                   if (result.failedToStart || result.exitCode != 0 || result.truncated) {
+                       callback(false, summarizeError(result.err));
+                       return;
+                   }
+                   const QString configReason = unsafeConfigReason(result.out);
+                   if (!configReason.isEmpty()) {
+                       callback(false, QStringLiteral("unsafe config: ") + configReason);
+                       return;
+                   }
+                   const QString attrReason = unsafeAttributesReason();
+                   if (!attrReason.isEmpty()) {
+                       callback(false, QStringLiteral("unsafe attributes: ") + attrReason);
+                       return;
+                   }
+                   callback(true, QString());
+               },
+               m_repoRoot);
+}
+
 GitService::StatusInfo GitService::parseStatus(const QByteArray &data) const
 {
     StatusInfo status;
@@ -494,15 +808,28 @@ GitService::StatusInfo GitService::parseStatus(const QByteArray &data) const
                          const QString &state, const QString &code) {
         if (path.isEmpty())
             return;
+        if (!isInVaultScope(path))
+            return;
+        if (!fromPath.isEmpty() && !isInVaultScope(fromPath))
+            return;
         ChangeEntry entry;
         entry.path = path;
         entry.fromPath = fromPath;
         entry.state = state;
         entry.code = code;
         entry.vaultPath = pathToVault(path);
-        if (!entry.vaultPath.isEmpty()) {
-            const QFileInfo info(m_repoRoot + QLatin1Char('/') + path);
-            entry.openable = info.exists() && info.isFile();
+        if (entry.vaultPath.isEmpty())
+            return;
+        bool relOk = false;
+        const QString cleanVaultRel = VaultUtils::cleanRelPath(entry.vaultPath, &relOk);
+        if (!relOk || cleanVaultRel.isEmpty())
+            return;
+        entry.vaultPath = cleanVaultRel;
+        const QString resolved = VaultUtils::resolveInsideRoot(m_vaultRoot, entry.vaultPath, false);
+        if (!resolved.isEmpty()) {
+            struct stat st{};
+            entry.openable = ::stat(QFile::encodeName(resolved).constData(), &st) == 0
+                             && S_ISREG(st.st_mode);
         }
         status.changes.append(entry);
         if (state == QStringLiteral("staged")) {
@@ -691,13 +1018,18 @@ void GitService::loadDiff(const QString &path, const QString &state, const QStri
     m_diffError.clear();
     emit diffChanged();
 
-    if (!m_repository || path.isEmpty()) {
+    QString validatedPath;
+    QString validatedFrom;
+    if (!m_repository || path.isEmpty()
+        || !findCurrentChange(path, state, fromPath, &validatedPath, &validatedFrom)) {
         m_diffLoading = false;
+        if (m_repository && !path.isEmpty())
+            m_diffError = QStringLiteral("File is not in the current status.");
         emit diffChanged();
         return;
     }
 
-    enqueueJob([this, path, state, fromPath, requestId] {
+    enqueueJob([this, validatedPath, state, validatedFrom, requestId] {
         auto finish = [this, requestId] {
             if (requestId == m_diffRequestId) {
                 m_diffLoading = false;
@@ -706,76 +1038,95 @@ void GitService::loadDiff(const QString &path, const QString &state, const QStri
             finishJob();
         };
 
-        if (state == QStringLiteral("untracked")) {
+        runSafetyCheck([this, validatedPath, state, validatedFrom, requestId, finish](
+                           bool safe, const QString &reason) {
+            if (!safe) {
+                if (requestId == m_diffRequestId)
+                    m_diffError = reason;
+                finish();
+                return;
+            }
             if (requestId != m_diffRequestId) {
                 finish();
                 return;
             }
-            const QString absolute = m_repoRoot + QLatin1Char('/') + path;
-            QFile file(absolute);
-            if (!file.open(QIODevice::ReadOnly)) {
-                m_diffError = file.errorString();
-                finish();
-                return;
-            }
-            const qint64 size = file.size();
-            if (size > MaxDiffBytes) {
-                m_diffTooLarge = true;
-                finish();
-                return;
-            }
-            const QByteArray data = file.read(MaxDiffBytes + 1);
-            if (data.contains('\0')) {
-                m_diffBinary = true;
-                finish();
-                return;
-            }
-            QString text = QString::fromUtf8(data);
-            if (text.endsWith(QLatin1Char('\n')))
-                text.chop(1);
-            if (text.isEmpty()) {
-                m_diffText = QStringLiteral("+");
-            } else {
-                QStringList lines = text.split(QLatin1Char('\n'));
-                for (QString &line : lines) {
-                    if (line.endsWith(QLatin1Char('\r')))
-                        line.chop(1);
-                    line.prepend(QLatin1Char('+'));
+
+            if (state == QStringLiteral("untracked")) {
+                const QString vaultRel = pathToVault(validatedPath);
+                const QString absolute = VaultUtils::resolveInsideRoot(m_vaultRoot, vaultRel, false);
+                if (absolute.isEmpty()) {
+                    m_diffError = QStringLiteral("Path is outside the vault.");
+                    finish();
+                    return;
                 }
-                m_diffText = lines.join(QLatin1Char('\n'));
-            }
-            finish();
-            return;
-        }
-
-        QStringList args;
-        args << QStringLiteral("diff") << QStringLiteral("--no-color")
-             << QStringLiteral("--no-ext-diff") << QStringLiteral("--no-textconv");
-        if (state == QStringLiteral("staged"))
-            args << QStringLiteral("--cached");
-        if (state == QStringLiteral("conflict"))
-            args << QStringLiteral("--cc");
-        args << QStringLiteral("--") << path;
-        if (!fromPath.isEmpty())
-            args << fromPath;
-
-        runProcess(args, MaxDiffBytes, [this, requestId, finish](const ProcessResult &result) {
-            if (requestId == m_diffRequestId) {
-                if (result.truncated) {
+                const FileIO::ReadResult read = FileIO::readFile(
+                    absolute, MaxDiffBytes + 1, m_vaultRoot);
+                if (read.status != FileIO::ReadStatus::Ok) {
+                    if (QFileInfo(absolute).size() > MaxDiffBytes)
+                        m_diffTooLarge = true;
+                    else
+                        m_diffError = read.error;
+                    finish();
+                    return;
+                }
+                if (read.bytes.size() > MaxDiffBytes) {
                     m_diffTooLarge = true;
-                } else if (result.failedToStart) {
-                    m_diffError = QStringLiteral("git");
-                } else if (result.exitCode != 0) {
-                    m_diffError = summarizeError(result.err);
-                } else if (result.out.contains('\0')
-                           || result.out.contains("Binary files ")) {
-                    m_diffBinary = true;
-                } else {
-                    m_diffText = QString::fromUtf8(result.out);
+                    finish();
+                    return;
                 }
+                const QByteArray &data = read.bytes;
+                if (data.contains('\0')) {
+                    m_diffBinary = true;
+                    finish();
+                    return;
+                }
+                QString text = QString::fromUtf8(data);
+                if (text.endsWith(QLatin1Char('\n')))
+                    text.chop(1);
+                if (text.isEmpty()) {
+                    m_diffText = QStringLiteral("+");
+                } else {
+                    QStringList lines = text.split(QLatin1Char('\n'));
+                    for (QString &line : lines) {
+                        if (line.endsWith(QLatin1Char('\r')))
+                            line.chop(1);
+                        line.prepend(QLatin1Char('+'));
+                    }
+                    m_diffText = lines.join(QLatin1Char('\n'));
+                }
+                finish();
+                return;
             }
-            finish();
-        }, m_repoRoot);
+
+            QStringList args;
+            args << QStringLiteral("diff") << QStringLiteral("--no-color")
+                 << QStringLiteral("--no-ext-diff") << QStringLiteral("--no-textconv");
+            if (state == QStringLiteral("staged"))
+                args << QStringLiteral("--cached");
+            if (state == QStringLiteral("conflict"))
+                args << QStringLiteral("--cc");
+            args << QStringLiteral("--") << validatedPath;
+            if (!validatedFrom.isEmpty())
+                args << validatedFrom;
+
+            runProcess(args, MaxDiffBytes, [this, requestId, finish](const ProcessResult &result) {
+                if (requestId == m_diffRequestId) {
+                    if (result.truncated) {
+                        m_diffTooLarge = true;
+                    } else if (result.failedToStart) {
+                        m_diffError = QStringLiteral("git");
+                    } else if (result.exitCode != 0) {
+                        m_diffError = summarizeError(result.err);
+                    } else if (result.out.contains('\0')
+                               || result.out.contains("Binary files ")) {
+                        m_diffBinary = true;
+                    } else {
+                        m_diffText = QString::fromUtf8(result.out);
+                    }
+                }
+                finish();
+            }, m_repoRoot);
+        });
     }, false);
 }
 
@@ -787,60 +1138,21 @@ void GitService::stage(const QString &path)
     }
     if (path.isEmpty())
         return;
-    enqueueUserJob([this, path] {
-        runProcess({QStringLiteral("add"), QStringLiteral("-A"), QStringLiteral("--"), path},
-                   131072,
-                   [this](const ProcessResult &result) {
-                       if (result.failedToStart || result.exitCode != 0) {
-                           reportProcessError(QStringLiteral("error.git.stage_failed"), result);
-                           finishJob();
-                           return;
-                       }
-                       runStatusCommand([this] { finishJob(); });
-                   },
-                   m_repoRoot);
-    });
-}
-
-void GitService::unstage(const QString &path, const QString &fromPath)
-{
-    if (!m_repository) {
-        emit errorOccurred(QStringLiteral("error.git.not_repo"));
+    QString validatedPath;
+    if (!findCurrentChange(path, QString(), QString(), &validatedPath)) {
+        emit errorOccurred(QStringLiteral("error.git.path_not_in_status"));
         return;
     }
-    if (path.isEmpty())
-        return;
-    enqueueUserJob([this, path, fromPath] {
-        QStringList args;
-        args << QStringLiteral("reset") << QStringLiteral("-q") << QStringLiteral("--") << path;
-        if (!fromPath.isEmpty())
-            args << fromPath;
-        runProcess(args, 131072, [this](const ProcessResult &result) {
-            if (result.failedToStart || result.exitCode != 0) {
-                reportProcessError(QStringLiteral("error.git.unstage_failed"), result);
+    enqueueUserJob([this, validatedPath] {
+        runSafetyCheck([this, validatedPath](bool safe, const QString &reason) {
+            if (!safe) {
+                emit errorOccurred(QStringLiteral("error.git.unsafe_config"), reason);
                 finishJob();
                 return;
             }
-            runStatusCommand([this] { finishJob(); });
-        }, m_repoRoot);
-    });
-}
-
-void GitService::stageAll()
-{
-    if (!m_repository) {
-        emit errorOccurred(QStringLiteral("error.git.not_repo"));
-        return;
-    }
-    enqueueUserJob([this] {
-        runStatusQuery([this](const StatusInfo &status) {
-            applyStatus(status);
-            if (status.conflicts > 0) {
-                emit errorOccurred(QStringLiteral("error.git.resolve_conflicts_first"));
-                finishJob();
-                return;
-            }
-            runProcess({QStringLiteral("add"), QStringLiteral("-A")}, 131072,
+            runProcess({QStringLiteral("add"), QStringLiteral("-A"), QStringLiteral("--"),
+                        validatedPath},
+                       131072,
                        [this](const ProcessResult &result) {
                            if (result.failedToStart || result.exitCode != 0) {
                                reportProcessError(QStringLiteral("error.git.stage_failed"), result);
@@ -854,6 +1166,84 @@ void GitService::stageAll()
     });
 }
 
+void GitService::unstage(const QString &path, const QString &fromPath)
+{
+    if (!m_repository) {
+        emit errorOccurred(QStringLiteral("error.git.not_repo"));
+        return;
+    }
+    if (path.isEmpty())
+        return;
+    QString validatedPath;
+    QString validatedFrom;
+    if (!findCurrentChange(path, QStringLiteral("staged"), fromPath,
+                           &validatedPath, &validatedFrom)) {
+        emit errorOccurred(QStringLiteral("error.git.path_not_in_status"));
+        return;
+    }
+    enqueueUserJob([this, validatedPath, validatedFrom] {
+        runSafetyCheck([this, validatedPath, validatedFrom](bool safe, const QString &reason) {
+            if (!safe) {
+                emit errorOccurred(QStringLiteral("error.git.unsafe_config"), reason);
+                finishJob();
+                return;
+            }
+            QStringList args;
+            args << QStringLiteral("reset") << QStringLiteral("-q") << QStringLiteral("--")
+                 << validatedPath;
+            if (!validatedFrom.isEmpty())
+                args << validatedFrom;
+            runProcess(args, 131072, [this](const ProcessResult &result) {
+                if (result.failedToStart || result.exitCode != 0) {
+                    reportProcessError(QStringLiteral("error.git.unstage_failed"), result);
+                    finishJob();
+                    return;
+                }
+                runStatusCommand([this] { finishJob(); });
+            }, m_repoRoot);
+        });
+    });
+}
+
+void GitService::stageAll()
+{
+    if (!m_repository) {
+        emit errorOccurred(QStringLiteral("error.git.not_repo"));
+        return;
+    }
+    enqueueUserJob([this] {
+        runSafetyCheck([this](bool safe, const QString &reason) {
+            if (!safe) {
+                emit errorOccurred(QStringLiteral("error.git.unsafe_config"), reason);
+                finishJob();
+                return;
+            }
+            runStatusQuery([this](const StatusInfo &status) {
+                applyStatus(status);
+                if (status.conflicts > 0) {
+                    emit errorOccurred(QStringLiteral("error.git.resolve_conflicts_first"));
+                    finishJob();
+                    return;
+                }
+                QStringList args;
+                args << QStringLiteral("add") << QStringLiteral("-A");
+                if (!m_vaultPrefix.isEmpty())
+                    args << QStringLiteral("--") << m_vaultPrefix;
+                runProcess(args, 131072,
+                           [this](const ProcessResult &result) {
+                               if (result.failedToStart || result.exitCode != 0) {
+                                   reportProcessError(QStringLiteral("error.git.stage_failed"), result);
+                                   finishJob();
+                                   return;
+                               }
+                               runStatusCommand([this] { finishJob(); });
+                           },
+                           m_repoRoot);
+            });
+        });
+    });
+}
+
 void GitService::unstageAll()
 {
     if (!m_repository) {
@@ -861,16 +1251,27 @@ void GitService::unstageAll()
         return;
     }
     enqueueUserJob([this] {
-        runProcess({QStringLiteral("reset"), QStringLiteral("-q")}, 131072,
-                   [this](const ProcessResult &result) {
-                       if (result.failedToStart || result.exitCode != 0) {
-                           reportProcessError(QStringLiteral("error.git.unstage_failed"), result);
-                           finishJob();
-                           return;
-                       }
-                       runStatusCommand([this] { finishJob(); });
-                   },
-                   m_repoRoot);
+        runSafetyCheck([this](bool safe, const QString &reason) {
+            if (!safe) {
+                emit errorOccurred(QStringLiteral("error.git.unsafe_config"), reason);
+                finishJob();
+                return;
+            }
+            QStringList args;
+            args << QStringLiteral("reset") << QStringLiteral("-q");
+            if (!m_vaultPrefix.isEmpty())
+                args << QStringLiteral("--") << m_vaultPrefix;
+            runProcess(args, 131072,
+                       [this](const ProcessResult &result) {
+                           if (result.failedToStart || result.exitCode != 0) {
+                               reportProcessError(QStringLiteral("error.git.unstage_failed"), result);
+                               finishJob();
+                               return;
+                           }
+                           runStatusCommand([this] { finishJob(); });
+                       },
+                       m_repoRoot);
+        });
     });
 }
 
@@ -886,49 +1287,111 @@ void GitService::commit(const QString &message)
     }
     const QString commitMessage = message;
     enqueueUserJob([this, commitMessage] {
-        runStatusQuery([this, commitMessage](const StatusInfo &status) {
-            applyStatus(status);
-            if (status.conflicts > 0) {
-                emit errorOccurred(QStringLiteral("error.git.unresolved_conflicts"));
+        runSafetyCheck([this, commitMessage](bool safe, const QString &reason) {
+            if (!safe) {
+                emit errorOccurred(QStringLiteral("error.git.unsafe_config"), reason);
                 finishJob();
                 return;
             }
+            runStatusQuery([this, commitMessage](const StatusInfo &status) {
+                applyStatus(status);
+                if (status.conflicts > 0) {
+                    emit errorOccurred(QStringLiteral("error.git.unresolved_conflicts"));
+                    finishJob();
+                    return;
+                }
 
-            auto doCommit = [this, commitMessage] {
-                runProcess({QStringLiteral("commit"), QStringLiteral("-m"), commitMessage},
-                           0,
-                           [this](const ProcessResult &result) {
-                               runStatusCommand([this, result] {
-                                   if (result.failedToStart || result.exitCode != 0) {
-                                       clearAskpassCache();
+                auto checkScopeThenCommit = [this, commitMessage] {
+                    if (m_vaultPrefix.isEmpty()) {
+                        auto doCommit = [this, commitMessage] {
+                            runProcess({QStringLiteral("commit"), QStringLiteral("--no-verify"),
+                                        QStringLiteral("-m"), commitMessage},
+                                       0,
+                                       [this](const ProcessResult &result) {
+                                           runStatusCommand([this, result] {
+                                               if (result.failedToStart || result.exitCode != 0) {
+                                                   reportProcessError(
+                                                       QStringLiteral("error.git.commit_failed"),
+                                                       result);
+                                               }
+                                               finishJob();
+                                           });
+                                       },
+                                       m_repoRoot);
+                        };
+                        doCommit();
+                        return;
+                    }
+                    runProcess({QStringLiteral("diff"), QStringLiteral("--cached"),
+                                QStringLiteral("--name-only"), QStringLiteral("--no-renames"),
+                                QStringLiteral("-z")},
+                               MaxStatusBytes,
+                               [this, commitMessage](const ProcessResult &cachedResult) {
+                                   if (cachedResult.failedToStart || cachedResult.exitCode != 0
+                                       || cachedResult.truncated) {
                                        reportProcessError(QStringLiteral("error.git.commit_failed"),
-                                                          result);
+                                                          cachedResult);
+                                       finishJob();
+                                       return;
                                    }
+                                   const QList<QByteArray> paths = cachedResult.out.split('\0');
+                                   for (const QByteArray &raw : paths) {
+                                       if (raw.isEmpty())
+                                           continue;
+                                       const QString repoPath = decodePath(raw);
+                                       if (!isInVaultScope(repoPath)) {
+                                           emit errorOccurred(
+                                               QStringLiteral("error.git.staged_outside_vault"));
+                                           finishJob();
+                                           return;
+                                       }
+                                   }
+                                   runProcess({QStringLiteral("commit"), QStringLiteral("--no-verify"),
+                                               QStringLiteral("-m"), commitMessage},
+                                              0,
+                                              [this](const ProcessResult &result) {
+                                                  runStatusCommand([this, result] {
+                                                      if (result.failedToStart
+                                                          || result.exitCode != 0) {
+                                                          reportProcessError(
+                                                              QStringLiteral("error.git.commit_failed"),
+                                                              result);
+                                                      }
+                                                      finishJob();
+                                                  });
+                                              },
+                                              m_repoRoot);
+                               },
+                               m_repoRoot);
+                };
+
+                auto doCommit = [checkScopeThenCommit] { checkScopeThenCommit(); };
+
+                if (status.staged > 0) {
+                    doCommit();
+                    return;
+                }
+                if (status.changes.isEmpty()) {
+                    emit errorOccurred(QStringLiteral("error.git.nothing_to_commit"));
+                    finishJob();
+                    return;
+                }
+                QStringList addArgs;
+                addArgs << QStringLiteral("add") << QStringLiteral("-A");
+                if (!m_vaultPrefix.isEmpty())
+                    addArgs << QStringLiteral("--") << m_vaultPrefix;
+                runProcess(addArgs, 131072,
+                           [this, doCommit](const ProcessResult &addResult) {
+                               if (addResult.failedToStart || addResult.exitCode != 0) {
+                                   reportProcessError(QStringLiteral("error.git.stage_failed"),
+                                                      addResult);
                                    finishJob();
-                               });
+                                   return;
+                               }
+                               doCommit();
                            },
                            m_repoRoot);
-            };
-
-            if (status.staged > 0) {
-                doCommit();
-                return;
-            }
-            if (status.changes.isEmpty()) {
-                emit errorOccurred(QStringLiteral("error.git.nothing_to_commit"));
-                finishJob();
-                return;
-            }
-            runProcess({QStringLiteral("add"), QStringLiteral("-A")}, 131072,
-                       [this, doCommit](const ProcessResult &addResult) {
-                           if (addResult.failedToStart || addResult.exitCode != 0) {
-                               reportProcessError(QStringLiteral("error.git.stage_failed"), addResult);
-                               finishJob();
-                               return;
-                           }
-                           doCommit();
-                       },
-                       m_repoRoot);
+            });
         });
     });
 }
@@ -940,45 +1403,51 @@ void GitService::pull()
         return;
     }
     enqueueUserJob([this] {
-        runProcess({QStringLiteral("rev-parse"), QStringLiteral("--abbrev-ref"),
-                    QStringLiteral("--symbolic-full-name"), QStringLiteral("@{u}")},
-                   4096,
-                   [this](const ProcessResult &upstream) {
-                       if (upstream.failedToStart) {
-                           reportProcessError(QStringLiteral("error.git.not_installed"), upstream);
-                           finishJob();
-                           return;
-                       }
-                       if (upstream.exitCode != 0) {
-                           emit errorOccurred(QStringLiteral("error.git.no_upstream"));
-                           finishJob();
-                           return;
-                       }
-                       runProcess({QStringLiteral("pull"), QStringLiteral("--no-rebase"),
-                                   QStringLiteral("--no-edit"), QStringLiteral("--quiet")},
-                                  0,
-                                  [this](const ProcessResult &result) {
-                                      runStatusCommand([this, result] {
-                                          const bool conflicted = m_conflictedCount > 0
-                                                                  || m_mergeInProgress;
-                                          if (conflicted) {
-                                              emit worktreeChanged();
-                                              emit mergeConflictDetected();
-                                              if (result.failedToStart || result.exitCode != 0)
-                                                  emit errorOccurred(QStringLiteral("error.git.merge_conflict"));
-                                          } else if (result.failedToStart || result.exitCode != 0) {
-                                              clearAskpassCache();
-                                              reportProcessError(QStringLiteral("error.git.pull_failed"),
-                                                                 result);
-                                          } else {
-                                              emit worktreeChanged();
-                                          }
-                                          finishJob();
-                                      });
-                                  },
-                                  m_repoRoot);
-                   },
-                   m_repoRoot);
+        runSafetyCheck([this](bool safe, const QString &reason) {
+            if (!safe) {
+                emit errorOccurred(QStringLiteral("error.git.unsafe_config"), reason);
+                finishJob();
+                return;
+            }
+            runProcess({QStringLiteral("rev-parse"), QStringLiteral("--abbrev-ref"),
+                        QStringLiteral("--symbolic-full-name"), QStringLiteral("@{u}")},
+                       4096,
+                       [this](const ProcessResult &upstream) {
+                           if (upstream.failedToStart) {
+                               reportProcessError(QStringLiteral("error.git.not_installed"), upstream);
+                               finishJob();
+                               return;
+                           }
+                           if (upstream.exitCode != 0) {
+                               emit errorOccurred(QStringLiteral("error.git.no_upstream"));
+                               finishJob();
+                               return;
+                           }
+                           runProcess({QStringLiteral("pull"), QStringLiteral("--no-rebase"),
+                                       QStringLiteral("--no-edit"), QStringLiteral("--quiet")},
+                                      0,
+                                      [this](const ProcessResult &result) {
+                                          runStatusCommand([this, result] {
+                                              const bool conflicted = m_conflictedCount > 0
+                                                                      || m_mergeInProgress;
+                                              if (conflicted) {
+                                                  emit worktreeChanged();
+                                                  emit mergeConflictDetected();
+                                                  if (result.failedToStart || result.exitCode != 0)
+                                                      emit errorOccurred(QStringLiteral("error.git.merge_conflict"));
+                                              } else if (result.failedToStart || result.exitCode != 0) {
+                                                  reportProcessError(QStringLiteral("error.git.pull_failed"),
+                                                                     result);
+                                              } else {
+                                                  emit worktreeChanged();
+                                              }
+                                              finishJob();
+                                          });
+                                      },
+                                      m_repoRoot);
+                       },
+                       m_repoRoot);
+        });
     });
 }
 
@@ -991,7 +1460,6 @@ void GitService::runPushCommand(const QString &branch, bool setUpstream, std::fu
     runProcess(args, 0, [this, done](const ProcessResult &result) {
         runStatusCommand([this, done, result] {
             if (result.failedToStart || result.exitCode != 0) {
-                clearAskpassCache();
                 reportProcessError(QStringLiteral("error.git.push_failed"), result);
             }
             done();
@@ -1006,54 +1474,62 @@ void GitService::push()
         return;
     }
     enqueueUserJob([this] {
-        runProcess({QStringLiteral("symbolic-ref"), QStringLiteral("--short"),
-                    QStringLiteral("-q"), QStringLiteral("HEAD")},
-                   4096,
-                   [this](const ProcessResult &branchResult) {
-                       if (branchResult.failedToStart) {
-                           reportProcessError(QStringLiteral("error.git.not_installed"), branchResult);
-                           finishJob();
-                           return;
-                       }
-                       const QString branch = QString::fromUtf8(branchResult.out).trimmed();
-                       if (branchResult.exitCode != 0 || branch.isEmpty()) {
-                           emit errorOccurred(QStringLiteral("error.git.no_branch"));
-                           finishJob();
-                           return;
-                       }
-                       runProcess({QStringLiteral("rev-parse"), QStringLiteral("--abbrev-ref"),
-                                   QStringLiteral("--symbolic-full-name"), QStringLiteral("@{u}")},
-                                  4096,
-                                  [this, branch](const ProcessResult &upstream) {
-                                      if (upstream.failedToStart) {
-                                          reportProcessError(QStringLiteral("error.git.not_installed"),
-                                                             upstream);
-                                          finishJob();
-                                          return;
-                                      }
-                                      if (upstream.exitCode == 0) {
-                                          runPushCommand(branch, false, [this] { finishJob(); });
-                                          return;
-                                      }
-                                      runProcess({QStringLiteral("remote"), QStringLiteral("get-url"),
-                                                  QStringLiteral("origin")},
-                                                 4096,
-                                                 [this, branch](const ProcessResult &remote) {
-                                                     if (!remote.failedToStart
-                                                         && remote.exitCode == 0) {
-                                                         emit pushUpstreamRequested(branch);
-                                                     } else {
-                                                         emit errorOccurred(
-                                                             QStringLiteral("error.git.no_upstream_push"),
-                                                             branch);
-                                                     }
-                                                     finishJob();
-                                                 },
-                                                 m_repoRoot);
-                                  },
-                                  m_repoRoot);
-                   },
-                   m_repoRoot);
+        runSafetyCheck([this](bool safe, const QString &reason) {
+            if (!safe) {
+                emit errorOccurred(QStringLiteral("error.git.unsafe_config"), reason);
+                finishJob();
+                return;
+            }
+            runProcess({QStringLiteral("symbolic-ref"), QStringLiteral("--short"),
+                        QStringLiteral("-q"), QStringLiteral("HEAD")},
+                       4096,
+                       [this](const ProcessResult &branchResult) {
+                           if (branchResult.failedToStart) {
+                               reportProcessError(QStringLiteral("error.git.not_installed"), branchResult);
+                               finishJob();
+                               return;
+                           }
+                           const QString branch = QString::fromUtf8(branchResult.out).trimmed();
+                           if (branchResult.exitCode != 0 || branch.isEmpty()) {
+                               emit errorOccurred(QStringLiteral("error.git.no_branch"));
+                               finishJob();
+                               return;
+                           }
+                           runProcess({QStringLiteral("rev-parse"), QStringLiteral("--abbrev-ref"),
+                                       QStringLiteral("--symbolic-full-name"), QStringLiteral("@{u}")},
+                                      4096,
+                                      [this, branch](const ProcessResult &upstream) {
+                                          if (upstream.failedToStart) {
+                                              reportProcessError(
+                                                  QStringLiteral("error.git.not_installed"), upstream);
+                                              finishJob();
+                                              return;
+                                          }
+                                          if (upstream.exitCode == 0) {
+                                              runPushCommand(branch, false, [this] { finishJob(); });
+                                              return;
+                                          }
+                                          runProcess({QStringLiteral("remote"),
+                                                      QStringLiteral("get-url"),
+                                                      QStringLiteral("origin")},
+                                                     4096,
+                                                     [this, branch](const ProcessResult &remote) {
+                                                         if (!remote.failedToStart
+                                                             && remote.exitCode == 0) {
+                                                             emit pushUpstreamRequested(branch);
+                                                         } else {
+                                                             emit errorOccurred(
+                                                                 QStringLiteral("error.git.no_upstream_push"),
+                                                                 branch);
+                                                         }
+                                                         finishJob();
+                                                     },
+                                                     m_repoRoot);
+                                      },
+                                      m_repoRoot);
+                       },
+                       m_repoRoot);
+        });
     });
 }
 
@@ -1069,7 +1545,29 @@ void GitService::pushUpstream(const QString &branch)
         return;
     }
     enqueueUserJob([this, clean] {
-        runPushCommand(clean, true, [this] { finishJob(); });
+        runSafetyCheck([this, clean](bool safe, const QString &reason) {
+            if (!safe) {
+                emit errorOccurred(QStringLiteral("error.git.unsafe_config"), reason);
+                finishJob();
+                return;
+            }
+            runProcess({QStringLiteral("check-ref-format"), QStringLiteral("--branch"), clean},
+                       4096,
+                       [this, clean](const ProcessResult &check) {
+                           if (check.failedToStart) {
+                               reportProcessError(QStringLiteral("error.git.not_installed"), check);
+                               finishJob();
+                               return;
+                           }
+                           if (check.exitCode != 0) {
+                               emit errorOccurred(QStringLiteral("error.git.no_branch"));
+                               finishJob();
+                               return;
+                           }
+                           runPushCommand(clean, true, [this] { finishJob(); });
+                       },
+                       m_repoRoot);
+        });
     });
 }
 
@@ -1080,26 +1578,39 @@ void GitService::abortMerge()
         return;
     }
     enqueueUserJob([this] {
-        runProcess({QStringLiteral("merge"), QStringLiteral("--abort")}, 131072,
-                   [this](const ProcessResult &result) {
-                       if (result.failedToStart || result.exitCode != 0) {
-                           reportProcessError(QStringLiteral("error.git.abort_merge_failed"), result);
-                           finishJob();
-                           return;
-                       }
-                       runStatusCommand([this] {
-                           emit worktreeChanged();
-                           finishJob();
-                       });
-                   },
-                   m_repoRoot);
+        runSafetyCheck([this](bool safe, const QString &reason) {
+            if (!safe) {
+                emit errorOccurred(QStringLiteral("error.git.unsafe_config"), reason);
+                finishJob();
+                return;
+            }
+            runProcess({QStringLiteral("merge"), QStringLiteral("--abort")}, 131072,
+                       [this](const ProcessResult &result) {
+                           if (result.failedToStart || result.exitCode != 0) {
+                               reportProcessError(QStringLiteral("error.git.abort_merge_failed"), result);
+                               finishJob();
+                               return;
+                           }
+                           runStatusCommand([this] {
+                               emit worktreeChanged();
+                               finishJob();
+                           });
+                       },
+                       m_repoRoot);
+        });
     });
 }
 
 void GitService::onAskpassConnection()
 {
     while (QLocalSocket *socket = m_askpassServer.nextPendingConnection()) {
+        if (m_askpassSockets.size() >= MaxAskpassConnections) {
+            socket->abort();
+            socket->deleteLater();
+            continue;
+        }
         socket->setParent(this);
+        socket->setReadBufferSize(MaxAskpassBufferBytes);
         m_askpassSockets.append(socket);
         m_askpassBuffers.insert(socket, QByteArray());
         connect(socket, &QLocalSocket::readyRead, this,
@@ -1114,15 +1625,20 @@ void GitService::readAskpassSocket(QLocalSocket *socket)
     if (!m_askpassBuffers.contains(socket))
         return;
     QByteArray buffer = m_askpassBuffers.value(socket) + socket->readAll();
+    if (buffer.size() > MaxAskpassBufferBytes) {
+        m_askpassBuffers.remove(socket);
+        socket->abort();
+        return;
+    }
     const int tokenLine = buffer.indexOf('\n');
     if (tokenLine < 0) {
         m_askpassBuffers.insert(socket, buffer);
         return;
     }
     const QByteArray token = buffer.left(tokenLine);
-    if (token != m_askpassToken) {
+    if (!constantTimeEquals(token, m_askpassToken)) {
         m_askpassBuffers.remove(socket);
-        socket->disconnectFromServer();
+        socket->abort();
         return;
     }
     const int lengthStart = tokenLine + 1;
@@ -1135,7 +1651,7 @@ void GitService::readAskpassSocket(QLocalSocket *socket)
     const int promptLength = buffer.mid(lengthStart, lengthLine - lengthStart).toInt(&ok);
     if (!ok || promptLength < 0 || promptLength > 64 * 1024) {
         m_askpassBuffers.remove(socket);
-        socket->disconnectFromServer();
+        socket->abort();
         return;
     }
     const int promptStart = lengthLine + 1;
@@ -1149,7 +1665,6 @@ void GitService::readAskpassSocket(QLocalSocket *socket)
     AskpassRequest request;
     request.socket = socket;
     request.prompt = prompt;
-    request.cacheKey = prompt;
     request.yesNo = askpassPromptIsYesNo(prompt);
     request.password = !request.yesNo && askpassPromptIsPassword(prompt);
     m_askpassQueue.enqueue(request);
@@ -1168,8 +1683,8 @@ void GitService::onAskpassDisconnected(QLocalSocket *socket)
     }
     m_askpassQueue = remaining;
     if (m_askpassActive == socket) {
+        m_askpassTimeout.stop();
         m_askpassActive = nullptr;
-        m_askpassActivePrompt.clear();
         m_askpassPrompt.clear();
         m_askpassPassword = false;
         m_askpassYesNo = false;
@@ -1184,32 +1699,20 @@ void GitService::maybeShowAskpass()
 {
     if (m_askpassActive)
         return;
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
     while (!m_askpassQueue.isEmpty()) {
         const AskpassRequest request = m_askpassQueue.dequeue();
         if (!request.socket || request.socket->state() != QLocalSocket::ConnectedState)
             continue;
-        const auto cached = m_askpassCache.constFind(request.cacheKey);
-        if (cached != m_askpassCache.constEnd()) {
-            if (cached->expiresAt > now) {
-                const QByteArray bytes = cached->answer.toUtf8();
-                const QByteArray response = QByteArray::number(bytes.size()) + '\n' + bytes;
-                request.socket->write(response);
-                request.socket->flush();
-                request.socket->disconnectFromServer();
-                continue;
-            }
-            m_askpassCache.erase(cached);
-        }
         m_askpassActive = request.socket;
-        m_askpassActivePrompt = request.cacheKey;
         m_askpassPrompt = request.prompt;
         m_askpassPassword = request.password;
         m_askpassYesNo = request.yesNo;
         m_askpassVisible = true;
+        m_askpassTimeout.start();
         emit askpassChanged();
         return;
     }
+    m_askpassTimeout.stop();
     if (m_askpassVisible) {
         m_askpassVisible = false;
         m_askpassPrompt.clear();
@@ -1225,14 +1728,7 @@ void GitService::answerAskpass(const QString &answer)
         return;
     QLocalSocket *socket = m_askpassActive;
     m_askpassActive = nullptr;
-    const QString cacheKey = m_askpassActivePrompt;
-    m_askpassActivePrompt.clear();
-    if (!answer.isEmpty() && !cacheKey.isEmpty()) {
-        m_askpassCache.insert(cacheKey,
-                              AskpassCacheEntry{answer,
-                                                QDateTime::currentMSecsSinceEpoch()
-                                                    + AskpassCacheMs});
-    }
+    m_askpassTimeout.stop();
     const QByteArray bytes = answer.toUtf8();
     const QByteArray response = QByteArray::number(bytes.size()) + '\n' + bytes;
     socket->write(response);
@@ -1249,10 +1745,10 @@ void GitService::answerAskpass(const QString &answer)
 
 void GitService::cancelAskpass()
 {
+    m_askpassTimeout.stop();
     if (m_askpassActive) {
         QLocalSocket *socket = m_askpassActive;
         m_askpassActive = nullptr;
-        m_askpassActivePrompt.clear();
         if (socket) {
             socket->abort();
         }
@@ -1262,7 +1758,6 @@ void GitService::cancelAskpass()
         if (request.socket)
             request.socket->abort();
     }
-    clearAskpassCache();
     if (m_askpassVisible || !m_askpassPrompt.isEmpty()) {
         m_askpassVisible = false;
         m_askpassPrompt.clear();
@@ -1274,11 +1769,11 @@ void GitService::cancelAskpass()
 
 void GitService::closeAskpassSockets()
 {
+    m_askpassTimeout.stop();
     if (m_askpassActive) {
         m_askpassActive->abort();
         m_askpassActive = nullptr;
     }
-    m_askpassActivePrompt.clear();
     for (QLocalSocket *socket : m_askpassSockets) {
         if (!socket)
             continue;
@@ -1291,9 +1786,19 @@ void GitService::closeAskpassSockets()
     m_askpassQueue.clear();
 }
 
-void GitService::clearAskpassCache()
+void GitService::onAskpassTimeout()
 {
-    m_askpassCache.clear();
+    cancelAskpass();
+}
+
+bool GitService::constantTimeEquals(const QByteArray &a, const QByteArray &b)
+{
+    if (a.size() != b.size())
+        return false;
+    unsigned char diff = 0;
+    for (int i = 0; i < a.size(); ++i)
+        diff |= static_cast<unsigned char>(a.at(i) ^ b.at(i));
+    return diff == 0;
 }
 
 bool GitService::askpassPromptIsYesNo(const QString &prompt)

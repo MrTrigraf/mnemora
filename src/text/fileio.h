@@ -33,6 +33,7 @@ enum class SaveStatus { Ok, Conflict, NeedsInPlace, IoError };
 struct SaveOptions {
     bool allowInPlace = false;
     bool forceOverwrite = false;
+    QString vaultRoot;
 };
 
 struct SaveResult {
@@ -41,9 +42,12 @@ struct SaveResult {
     QString error;
 };
 
+constexpr qint64 MaxFileBytes = 64LL * 1024 * 1024;
+
 QByteArray sha256(const QByteArray &bytes);
 
-ReadResult readFile(const QString &path);
+ReadResult readFile(const QString &path, qint64 maxBytes = MaxFileBytes,
+                    const QString &vaultRoot = QString());
 
 // Checks whether the file is still the version described by snapshot. A
 // symlink retarget, deletion, or different content counts as an external

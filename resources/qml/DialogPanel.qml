@@ -49,6 +49,7 @@ Rectangle {
             spacing: 12
 
             Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: root.titleText
                 color: theme.brightForeground

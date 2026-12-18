@@ -182,6 +182,7 @@ Rectangle {
                 spacing: 8
 
                 Text {
+                    textFormat: Text.PlainText
                     text: translator.t("git.diff_title")
                     color: theme.brightForeground
                     font.pixelSize: Math.round(theme.textSize * 1.333)
@@ -198,6 +199,7 @@ Rectangle {
                     implicitHeight: Math.round(theme.textSize * 1.8)
 
                     Text {
+                        textFormat: Text.PlainText
                         id: branchText
                         anchors.centerIn: parent
                         text: controller.git.branch
@@ -299,6 +301,7 @@ Rectangle {
                     spacing: 8
 
                     Text {
+                        textFormat: Text.PlainText
                         Layout.fillWidth: true
                         text: controller.git.mergeInProgress
                               ? translator.t("git.merge_banner")
@@ -315,6 +318,7 @@ Rectangle {
                     }
 
                     Text {
+                        textFormat: Text.PlainText
                         visible: root.confirmingAbort
                         text: translator.t("git.abort_merge_confirm")
                         color: theme.foreground
@@ -408,6 +412,7 @@ Rectangle {
                             }
 
                             Text {
+                                textFormat: Text.PlainText
                                 visible: changeRow.showHeader
                                 x: 6
                                 y: 2
@@ -445,6 +450,7 @@ Rectangle {
                                     radius: Math.min(3, theme.radius)
 
                                     Text {
+                                        textFormat: Text.PlainText
                                         anchors.centerIn: parent
                                         text: changeRow.modelData.code
                                         color: changeRow.modelData.state === "conflict" ? theme.conflict
@@ -495,6 +501,7 @@ Rectangle {
                     }
 
                     Text {
+                        textFormat: Text.PlainText
                         visible: controller.git.changes.length === 0
                         anchors.centerIn: parent
                         width: parent.width - 16
@@ -519,6 +526,7 @@ Rectangle {
                     spacing: 6
 
                     Text {
+                        textFormat: Text.PlainText
                         Layout.fillWidth: true
                         visible: root.selectedLabel.length > 0
                         text: root.selectedLabel
@@ -582,6 +590,7 @@ Rectangle {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             anchors.centerIn: parent
                             width: parent.width - 16
                             visible: controller.git.diffLoading || controller.git.diffBinary

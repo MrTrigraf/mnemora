@@ -66,6 +66,7 @@ FocusScope {
     }
 
     Text {
+        textFormat: Text.PlainText
         anchors.fill: parent
         leftPadding: input.leftPadding
         verticalAlignment: Text.AlignVCenter
@@ -76,6 +77,7 @@ FocusScope {
     }
 
     Text {
+        textFormat: Text.PlainText
         id: hintLabel
         anchors.right: parent.right
         anchors.rightMargin: 10

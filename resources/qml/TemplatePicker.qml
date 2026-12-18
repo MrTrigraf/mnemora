@@ -61,6 +61,7 @@ Rectangle {
             spacing: 10
 
             Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: root.titleText
                 color: theme.brightForeground
@@ -70,6 +71,7 @@ Rectangle {
             }
 
             Text {
+                textFormat: Text.PlainText
                 visible: root.entries.length === 0
                 Layout.fillWidth: true
                 Layout.topMargin: 8
@@ -147,6 +149,7 @@ Rectangle {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             width: parent.width - 22
                             anchors.verticalCenter: parent.verticalCenter
                             text: modelData.name

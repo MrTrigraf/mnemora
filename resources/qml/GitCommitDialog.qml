@@ -99,6 +99,7 @@ Rectangle {
                         spacing: 8
 
                         Text {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             text: translator.t("git.commit.title")
                             color: theme.brightForeground
@@ -150,6 +151,7 @@ Rectangle {
                     }
 
                     Text {
+                        textFormat: Text.PlainText
                         text: translator.t("git.commit.message_label")
                         color: theme.secondaryForeground
                         font.pixelSize: Math.max(10, theme.textSize - 1)
@@ -213,6 +215,7 @@ Rectangle {
                 spacing: 8
 
                 Text {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: translator.t("git.commit.hint")
                     color: theme.secondaryForeground

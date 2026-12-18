@@ -88,6 +88,7 @@ Item {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     id: mode
                     height: footer.textRowHeight
                     verticalAlignment: Text.AlignVCenter

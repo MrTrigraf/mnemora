@@ -142,10 +142,11 @@ void TextDocument::resetFromDecoded(const QByteArray &originalBytes,
 }
 
 TextDocument::OpenOutcome TextDocument::openFile(const QString &path,
-                                                 std::optional<TextCodec::Encoding> forcedEncoding)
+                                                 std::optional<TextCodec::Encoding> forcedEncoding,
+                                                 const QString &vaultRoot)
 {
     OpenOutcome outcome;
-    const FileIO::ReadResult read = FileIO::readFile(path);
+    const FileIO::ReadResult read = FileIO::readFile(path, FileIO::MaxFileBytes, vaultRoot);
     if (read.status == FileIO::ReadStatus::NotFound) {
         outcome.status = OpenStatus::NotFound;
         outcome.error = read.error;
@@ -471,12 +472,12 @@ TextDocument::SaveOutcome TextDocument::save(const FileIO::SaveOptions &options,
     return outcome;
 }
 
-bool TextDocument::reloadFromDisk()
+bool TextDocument::reloadFromDisk(const QString &vaultRoot)
 {
     if (m_path.isEmpty())
         return false;
 
-    const FileIO::ReadResult read = FileIO::readFile(m_path);
+    const FileIO::ReadResult read = FileIO::readFile(m_path, FileIO::MaxFileBytes, vaultRoot);
     if (read.status != FileIO::ReadStatus::Ok) {
         if (read.status == FileIO::ReadStatus::NotFound)
             setExternalState(FileIO::ExternalState::Deleted);

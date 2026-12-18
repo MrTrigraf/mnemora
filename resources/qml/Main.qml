@@ -769,6 +769,7 @@ ApplicationWindow {
             }
 
             Text {
+                textFormat: Text.PlainText
                 Layout.alignment: Qt.AlignHCenter
                 Layout.topMargin: 14
                 text: "Mnemora"
@@ -778,6 +779,7 @@ ApplicationWindow {
             }
 
             Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 Layout.topMargin: 8
                 text: translator.t("welcome.tagline")
@@ -815,6 +817,7 @@ ApplicationWindow {
             }
 
             Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 Layout.topMargin: 10
                 text: translator.t("welcome.vault_hint")
@@ -826,6 +829,7 @@ ApplicationWindow {
             }
 
             Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 Layout.topMargin: 14
                 visible: controller.errorKey.length > 0
@@ -860,6 +864,7 @@ ApplicationWindow {
                         spacing: 8
 
                         Text {
+                            textFormat: Text.PlainText
                             text: translator.t("welcome.recent")
                             color: theme.brightForeground
                             font.pixelSize: theme.textSize
@@ -869,6 +874,7 @@ ApplicationWindow {
                     }
 
                     Text {
+                        textFormat: Text.PlainText
                         Layout.fillWidth: true
                         visible: controller.recentFolders.length === 0
                         text: translator.t("welcome.recent_empty")
@@ -916,6 +922,7 @@ ApplicationWindow {
                                     }
 
                                     Text {
+                                        textFormat: Text.PlainText
                                         text: window.folderName(modelData)
                                         color: theme.brightForeground
                                         font.pixelSize: theme.textSize
@@ -924,6 +931,7 @@ ApplicationWindow {
                                     }
 
                                     Text {
+                                        textFormat: Text.PlainText
                                         Layout.fillWidth: true
                                         text: window.displayPath(modelData)
                                         color: theme.secondaryForeground
@@ -951,6 +959,7 @@ ApplicationWindow {
                 spacing: 12
 
                 Text {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: theme.warning.length > 0 ? theme.warning : translator.t("welcome.footer")
                     color: theme.warning.length > 0 ? theme.yellow : theme.secondaryForeground
@@ -960,6 +969,7 @@ ApplicationWindow {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     text: appVersion
                     color: theme.secondaryForeground
                     opacity: 0.55
@@ -987,6 +997,7 @@ ApplicationWindow {
             spacing: 12
 
             Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: translator.t("placeholder.clone_title")
                 color: theme.brightForeground
@@ -997,6 +1008,7 @@ ApplicationWindow {
             }
 
             Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: translator.t("placeholder.stage_clone")
                 color: theme.foreground
@@ -1509,6 +1521,7 @@ ApplicationWindow {
                 spacing: 10
 
                 Text {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: translator.t("encoding.title")
                     color: theme.brightForeground
@@ -1518,6 +1531,7 @@ ApplicationWindow {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: translator.t("encoding.description")
                     color: theme.foreground

@@ -11,13 +11,15 @@ on:
         default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   package:
     name: Build the package
     runs-on: ubuntu-latest
     container: archlinux:latest
+    permissions:
+      contents: read
     defaults:
       run:
         shell: bash
@@ -25,7 +27,7 @@ jobs:
       - name: Install base tools
         run: pacman -Syu --noconfirm --needed git base-devel github-cli dbus
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install the package's dependencies
         run: |
@@ -61,21 +63,34 @@ jobs:
           mkdir -p artifacts
           cp packaging/mnemora-*.pkg.tar.zst packaging/SHA256SUMS artifacts/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mnemora-package
           path: artifacts/
 
+  publish:
+    name: Publish the release
+    needs: package
+    if: github.event_name == 'push' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mnemora-package
+          path: artifacts
+
       - name: Publish the release
-        if: github.event_name == 'push' || inputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          # chown для тестов меняет владельца каталога, а gh работает от root.
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          tag="${{ inputs.tag || github.ref_name }}"
-          pkg="artifacts/$(ls artifacts | grep pkg.tar.zst)"
+          set -euo pipefail
+          tag="$TAG"
+          pkg="$(find artifacts -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
+          test -n "$pkg"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "$pkg" artifacts/SHA256SUMS --clobber
           else

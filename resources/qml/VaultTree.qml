@@ -562,6 +562,7 @@ FocusScope {
             }
 
             Text {
+                textFormat: Text.PlainText
                 visible: root.mode === 0 && list.count === 0
                 anchors.centerIn: parent
                 text: translator.t("vault.empty")
@@ -576,6 +577,7 @@ FocusScope {
                 anchors.fill: parent
 
                 Text {
+                    textFormat: Text.PlainText
                     id: backlinksTitle
                     anchors.left: parent.left
                     anchors.right: parent.right
@@ -630,6 +632,7 @@ FocusScope {
                             spacing: 1
 
                             Text {
+                                textFormat: Text.PlainText
                                 width: parent.width
                                 text: modelData.name + " : " + modelData.line
                                 color: theme.foreground
@@ -638,6 +641,7 @@ FocusScope {
                             }
 
                             Text {
+                                textFormat: Text.PlainText
                                 width: parent.width
                                 text: modelData.path + "  " + modelData.snippet
                                 color: theme.secondaryForeground
@@ -650,6 +654,7 @@ FocusScope {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     visible: root.backlinksEntries.length === 0
                     anchors.centerIn: parent
                     width: Math.min(parent.width - 32, 240)
@@ -699,6 +704,7 @@ FocusScope {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             text: root.selectedTag
                             color: theme.foreground
                             font.pixelSize: theme.textSize
@@ -707,6 +713,7 @@ FocusScope {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     id: tagsTitle
                     visible: root.selectedTag.length === 0
                     anchors.left: parent.left
@@ -773,6 +780,7 @@ FocusScope {
                             anchors.rightMargin: 6
 
                             Text {
+                                textFormat: Text.PlainText
                                 width: parent.width - countLabel.width
                                 text: "#" + modelData.tag
                                 color: theme.foreground
@@ -781,6 +789,7 @@ FocusScope {
                             }
 
                             Text {
+                                textFormat: Text.PlainText
                                 id: countLabel
                                 text: String(modelData.count)
                                 color: theme.secondaryForeground
@@ -799,6 +808,7 @@ FocusScope {
                             spacing: 1
 
                             Text {
+                                textFormat: Text.PlainText
                                 width: parent.width
                                 text: modelData.name + " : " + modelData.line
                                 color: theme.foreground
@@ -807,6 +817,7 @@ FocusScope {
                             }
 
                             Text {
+                                textFormat: Text.PlainText
                                 width: parent.width
                                 text: modelData.path + "  " + modelData.snippet
                                 color: theme.secondaryForeground
@@ -819,6 +830,7 @@ FocusScope {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     visible: root.selectedTag.length === 0
                              ? root.tagsEntries.length === 0 : root.tagMatchesEntries.length === 0
                     anchors.centerIn: parent
@@ -989,6 +1001,7 @@ FocusScope {
 
         contentItem: RowLayout {
             Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: menuItem.text
                 color: menuItem.highlighted ? theme.brightForeground : theme.foreground
@@ -996,6 +1009,7 @@ FocusScope {
                 elide: Text.ElideRight
             }
             Text {
+                textFormat: Text.PlainText
                 text: menuItem.shortcut
                 color: theme.secondaryForeground
                 font.pixelSize: theme.textSize

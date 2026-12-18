@@ -62,13 +62,14 @@ public:
     explicit TextDocument(QObject *parent = nullptr);
 
     OpenOutcome openFile(const QString &path,
-                         std::optional<TextCodec::Encoding> forcedEncoding = std::nullopt);
+                         std::optional<TextCodec::Encoding> forcedEncoding = std::nullopt,
+                         const QString &vaultRoot = QString());
     bool loadSynthetic(const QString &text);
 
     SaveOutcome save(const FileIO::SaveOptions &options = {},
                      bool allowNormalizeMixed = false);
 
-    bool reloadFromDisk();
+    bool reloadFromDisk(const QString &vaultRoot = QString());
     void retargetFile(const QString &newPath);
 
     void edit(qint64 pos, qint64 removeLength, const QString &insertText);

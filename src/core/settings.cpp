@@ -1,8 +1,8 @@
 #include "settings.h"
+#include "fileio.h"
 #include "paths.h"
 
 #include <QDir>
-#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -18,11 +18,11 @@ Settings::Settings(const QString &filePath, QObject *parent)
 
 void Settings::load()
 {
-    QFile file(m_filePath);
-    if (!file.open(QIODevice::ReadOnly))
+    const FileIO::ReadResult read = FileIO::readFile(m_filePath, 1024 * 1024);
+    if (read.status != FileIO::ReadStatus::Ok)
         return;
 
-    const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    const QJsonDocument document = QJsonDocument::fromJson(read.bytes);
     if (!document.isObject())
         return;
 

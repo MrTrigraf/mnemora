@@ -75,6 +75,7 @@ Rectangle {
                 spacing: 8
 
                 Text {
+                    textFormat: Text.PlainText
                     id: title
                     Layout.fillWidth: true
                     text: translator.t("help.title")
@@ -144,6 +145,7 @@ Rectangle {
             }
 
             Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: translator.t("help.footer")
                 color: theme.secondaryForeground

@@ -1,7 +1,7 @@
 TEMPLATE = lib
 TARGET = mnemora_core
 CONFIG += staticlib
-QMAKE_CFLAGS += -w -std=c99
+QMAKE_CFLAGS += -std=c99
 
 include($$PWD/../../common.pri)
 

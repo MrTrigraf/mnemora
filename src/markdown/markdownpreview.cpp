@@ -368,6 +368,7 @@ void applyStyleAttribute(const QString &style, HtmlFrame *frame)
 // 0 = ordinary tag, 1 = <br>, 2 = <hr>.
 int applyHtmlTag(const QString &literal, HtmlState &state)
 {
+    constexpr int MaxHtmlNesting = 64;
     HtmlTag tag;
     if (!parseHtmlTag(literal, &tag))
         return 0;
@@ -376,7 +377,8 @@ int applyHtmlTag(const QString &literal, HtmlState &state)
         if (tag.closing) {
             if (tag.name == state.skipTags.constLast())
                 state.skipTags.removeLast();
-        } else if (isDangerousTag(tag.name) && !tag.selfClosing) {
+        } else if (isDangerousTag(tag.name) && !tag.selfClosing
+                   && state.skipTags.size() < MaxHtmlNesting) {
             state.skipTags.append(tag.name);
         }
         return 0;
@@ -388,7 +390,7 @@ int applyHtmlTag(const QString &literal, HtmlState &state)
         return 2;
 
     if (isDangerousTag(tag.name)) {
-        if (!tag.closing && !tag.selfClosing)
+        if (!tag.closing && !tag.selfClosing && state.skipTags.size() < MaxHtmlNesting)
             state.skipTags.append(tag.name);
         return 0;
     }
@@ -444,7 +446,7 @@ int applyHtmlTag(const QString &literal, HtmlState &state)
     if (!style.isEmpty())
         applyStyleAttribute(style, &frame);
 
-    if (!tag.selfClosing) {
+    if (!tag.selfClosing && state.frames.size() < MaxHtmlNesting) {
         state.frames.append(frame);
         state.recompute();
     }
@@ -714,6 +716,8 @@ void processList(ParseContext &ctx, cmark_node *list, int depth, int quoteDepth,
 void processQuoteChildren(ParseContext &ctx, cmark_node *node, int blockIndex,
                           int quoteDepth)
 {
+    if (quoteDepth > 64)
+        return;
     for (cmark_node *child = cmark_node_first_child(node); child; child = cmark_node_next(child)) {
         const cmark_node_type type = cmark_node_get_type(child);
         if (type == CMARK_NODE_PARAGRAPH || type == CMARK_NODE_HEADING) {
@@ -1161,6 +1165,8 @@ void processBlockQuote(ParseContext &ctx, cmark_node *node, int quoteDepth)
 void processList(ParseContext &ctx, cmark_node *list, int depth, int quoteDepth,
                  int forcedBlockIndex, bool orderedOverride)
 {
+    if (depth > 64 || quoteDepth > 64)
+        return;
     const bool ordered = orderedOverride
                          || cmark_node_get_list_type(list) == CMARK_ORDERED_LIST;
     static const QRegularExpression markerRe(

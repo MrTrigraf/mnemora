@@ -252,6 +252,7 @@ Rectangle {
             spacing: 8
 
             Text {
+                textFormat: Text.PlainText
                 text: translator.t("search.replacing")
                 color: theme.foreground
                 font.pixelSize: theme.textSize

@@ -62,6 +62,7 @@ Rectangle {
                     spacing: 8
 
                     Text {
+                        textFormat: Text.PlainText
                         Layout.fillWidth: true
                         text: translator.t("settings.title")
                         color: theme.brightForeground
@@ -79,6 +80,7 @@ Rectangle {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: translator.t("settings.interface")
                     color: theme.secondaryForeground
@@ -96,6 +98,7 @@ Rectangle {
                         spacing: 3
 
                         Text {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             text: translator.t("settings.text_size")
                             color: theme.foreground
@@ -103,6 +106,7 @@ Rectangle {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             text: translator.t("settings.text_size_hint")
                             color: theme.secondaryForeground
@@ -185,6 +189,7 @@ Rectangle {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: translator.t("settings.theme")
                     color: theme.secondaryForeground
@@ -246,6 +251,7 @@ Rectangle {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: translator.t("settings.vault")
                     color: theme.secondaryForeground
@@ -263,6 +269,7 @@ Rectangle {
                         spacing: 3
 
                         Text {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             text: translator.t("settings.recent_folders")
                             color: theme.foreground
@@ -270,6 +277,7 @@ Rectangle {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             text: translator.t("settings.recent_folders_count")
                                   .replace("%1", String(settings.recentFolders.length))
@@ -302,6 +310,7 @@ Rectangle {
                         spacing: 3
 
                         Text {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             text: "Mnemora"
                             color: theme.brightForeground
@@ -310,6 +319,7 @@ Rectangle {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             text: translator.t("settings.about_hint")
                             color: theme.secondaryForeground
@@ -320,6 +330,7 @@ Rectangle {
                     }
 
                     Text {
+                        textFormat: Text.PlainText
                         text: appVersion
                         color: theme.secondaryForeground
                         opacity: 0.65
@@ -338,6 +349,7 @@ Rectangle {
                     spacing: 8
 
                     Text {
+                        textFormat: Text.PlainText
                         Layout.fillWidth: true
                         text: translator.t("settings.footer_hint")
                         color: theme.secondaryForeground

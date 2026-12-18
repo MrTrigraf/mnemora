@@ -6,7 +6,7 @@
 # Mnemora
 
 [![Tests](https://github.com/MrTrigraf/mnemora/actions/workflows/test.yml/badge.svg)](https://github.com/MrTrigraf/mnemora/actions/workflows/test.yml)
-![Version](https://img.shields.io/badge/version-1.0.0-FFD60A?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.1.0-FFD60A?style=flat-square)
 ![Qt](https://img.shields.io/badge/Qt-6-41CD52?style=flat-square&logo=qt&logoColor=white)
 ![Wayland](https://img.shields.io/badge/Linux-Wayland-1793D1?style=flat-square&logo=linux&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
@@ -17,6 +17,7 @@ A local editor for Markdown notes, code, and configs. Plain files on disk, with 
 
 - [Features](#features)
 - [Screenshots](#screenshots)
+- [Performance and Obsidian comparison](#performance-and-obsidian-comparison)
 - [Installation](#installation)
 - [Usage](#usage)
 - [Keyboard shortcuts](#keyboard-shortcuts)
@@ -40,6 +41,35 @@ A local editor for Markdown notes, code, and configs. Plain files on disk, with 
 | Main menu | Quick open |
 | :---: | :---: |
 | ![Mnemora main menu](docs/screenshots/main-menu.png) | ![Quick open for vault files](docs/screenshots/quick-open.png) |
+
+## Performance and Obsidian comparison
+
+Measured on 2026-12-18: Mnemora 1.0.0 and Obsidian 1.15.1 on a real vault
+(155 MB, 498 files, 209 Markdown notes, 5 community plugins; largest note
+188,250 bytes). Configuration and cache profiles were isolated, results are
+the median of two runs, memory is the PSS/RSS sum across the process tree, and
+the OS page cache was not dropped.
+
+| Metric | Mnemora, note | Mnemora, vault | Obsidian, vault + note |
+|---|---:|---:|---:|
+| Cold start | 660 ms | 338 ms | 866 ms; window after 519 ms |
+| Warm start | 563 ms | 267 ms | 884 ms; window after 493 ms |
+| Peak PSS, cold / warm | 97 / 94 MiB | 96 / 93 MiB | 434 / 419 MiB |
+| Peak RSS, cold / warm | 175 / 171 MiB | 174 / 170 MiB | 797 / 776 MiB |
+| CPU over 8 s | 0.93 / 0.86 s | 0.46 / 0.37 s | 3.82 / 3.05 s |
+| Processes | 1 | 1 | 6 |
+
+| | Mnemora | Obsidian |
+|---|---:|---:|
+| Installed application size | 1.86 MiB | 23.81 MiB + Electron 337.98 MiB = 361.79 MiB |
+| Compressed packages | 0.92 MiB | 6.26 + 95.98 = 102.24 MiB |
+| User data | config 0.4 KiB, cache 0.90 MiB, no vault metadata | `~/.config/obsidian` 42.7 MiB; vault `.obsidian` 9.7 MiB, of which Excalidraw about 8 MiB |
+| Direct dependencies | 4 (+ 2 optional) | 5, including `electron43` |
+| Full Arch dependency tree | 144 packages / 832.50 MiB; 834.36 MiB including the app | 189 packages / 1136.66 MiB; 1160.47 MiB including the app |
+| Actually installed in the transaction on this system | 1 package, dependencies already present | 2 packages: `obsidian` and `electron43` |
+
+Note: Obsidian loaded 5 plugins during the test; Mnemora has no plugins. The
+full dependency tree includes Arch base libraries already installed.
 
 ## Installation
 

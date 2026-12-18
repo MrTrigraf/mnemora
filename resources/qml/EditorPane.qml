@@ -158,6 +158,7 @@ Item {
                 spacing: 8
 
                 Text {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: controller.externalState === 2
                           ? translator.t("editor.external_deleted")
@@ -198,6 +199,7 @@ Item {
                 spacing: 8
 
                 Text {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: translator.t("editor.mixed_eol").replace("%1", controller.lineEndingLabel)
                     color: theme.foreground
@@ -222,6 +224,7 @@ Item {
                 spacing: 8
 
                 Text {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: controller.git.mergeInProgress
                           ? translator.t("git.merge_banner")
@@ -329,6 +332,7 @@ Item {
             }
 
             Text {
+                textFormat: Text.PlainText
                 visible: controller.vaultOpen && !controller.editorOpen
                 anchors.centerIn: parent
                 text: translator.t("vault.no_file")
@@ -388,6 +392,7 @@ Item {
                             }
 
                             Text {
+                                textFormat: Text.PlainText
                                 width: parent.width - 22
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: modelData.label

@@ -102,6 +102,7 @@ Rectangle {
             }
 
             Text {
+                textFormat: Text.PlainText
                 visible: root.entries.length === 0
                 Layout.fillWidth: true
                 Layout.topMargin: 12
@@ -202,6 +203,7 @@ Rectangle {
                 spacing: 8
 
                 Text {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: translator.t("quick.hint")
                     color: theme.secondaryForeground
@@ -211,6 +213,7 @@ Rectangle {
                 }
 
                 Text {
+                    textFormat: Text.PlainText
                     visible: root.entries.length > 0 && root.currentIndex >= 0
                     text: (root.currentIndex + 1) + " / " + root.entries.length
                     color: theme.secondaryForeground

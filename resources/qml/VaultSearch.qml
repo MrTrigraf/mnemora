@@ -139,6 +139,7 @@ Rectangle {
             }
 
             Text {
+                textFormat: Text.PlainText
                 visible: field.text.length > 0 && !controller.notes.searchRunning
                          && root.entries.length === 0
                 Layout.fillWidth: true
@@ -151,6 +152,7 @@ Rectangle {
             }
 
             Text {
+                textFormat: Text.PlainText
                 visible: field.text.length === 0 && root.entries.length === 0
                 Layout.fillWidth: true
                 Layout.fillHeight: true
@@ -215,6 +217,7 @@ Rectangle {
                         spacing: 8
 
                         Text {
+                            textFormat: Text.PlainText
                             text: rowRoot.modelData.name
                             color: theme.brightForeground
                             font.pixelSize: theme.textSize
@@ -224,6 +227,7 @@ Rectangle {
                         }
 
                         Text {
+                            textFormat: Text.PlainText
                             Layout.fillWidth: true
                             visible: rowRoot.modelData.path !== "." && rowRoot.modelData.path.length > 0
                             text: rowRoot.modelData.path
@@ -247,6 +251,7 @@ Rectangle {
                             spacing: 0
 
                             Text {
+                                textFormat: Text.PlainText
                                 text: String(rowRoot.modelData.line) + ": "
                                 color: theme.secondaryForeground
                                 opacity: 0.55
@@ -287,6 +292,7 @@ Rectangle {
             }
 
             Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: translator.t("search.vault_hint")
                 color: theme.secondaryForeground

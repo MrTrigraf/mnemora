@@ -7,7 +7,6 @@ Button {
     id: control
 
     property bool primary: false
-    property string formattedText: ""
 
     leftPadding: 16
     rightPadding: 16
@@ -18,8 +17,8 @@ Button {
     Keys.onEnterPressed: clicked()
 
     contentItem: Text {
-        text: control.formattedText.length > 0 ? control.formattedText : control.text
-        textFormat: control.formattedText.length > 0 ? Text.StyledText : Text.PlainText
+        text: control.text
+        textFormat: Text.PlainText
         color: control.primary ? theme.accentForeground : theme.foreground
         font.pixelSize: theme.textSize
         horizontalAlignment: Text.AlignHCenter
