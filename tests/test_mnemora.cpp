@@ -4756,11 +4756,10 @@ void TestMnemora::imageFormatsLimitsAndSvg()
         QVERIFY(!gif.ok);
         QCOMPARE(gif.errorKey, QStringLiteral("image.error.invalid"));
     }
-    if (hasFormat("tga")) {
-        QVERIFY(ImageUtils::decodeImage(simpleTgaBytes(), QStringLiteral("tga"), false).ok);
-    } else {
-        QVERIFY(!ImageUtils::decodeImage(simpleTgaBytes(), QStringLiteral("tga"), false).ok);
-    }
+    const ImageUtils::DecodeResult tga = ImageUtils::decodeImage(
+        simpleTgaBytes(), QStringLiteral("tga"), false);
+    QVERIFY(tga.ok);
+    QCOMPARE(tga.image.size(), QSize(2, 2));
     const QByteArray ico = makeImageBytes("ICO", 16, 16);
     if (!ico.isEmpty() && hasFormat("ico"))
         QVERIFY(ImageUtils::decodeImage(ico, QStringLiteral("ico"), false).ok);
