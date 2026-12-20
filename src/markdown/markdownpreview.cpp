@@ -2,6 +2,7 @@
 #include "language.h"
 #include "lexer.h"
 #include "textdocument.h"
+#include "../images/imageutils.h"
 
 #include "cmark-gfm-core-extensions.h"
 #include "cmark-gfm-extension_api.h"
@@ -104,6 +105,85 @@ QString expandTabs(const QString &line)
             out.append(c);
     }
     return out;
+}
+
+quint64 fnv1aHash(QStringView text)
+{
+    quint64 hash = 1469598103934665603ULL;
+    for (const QChar c : text) {
+        hash ^= static_cast<quint64>(c.unicode());
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+bool parseWikiImageSize(const QString &suffix, int *width, int *height)
+{
+    *width = 0;
+    *height = 0;
+    const QString value = suffix.trimmed();
+    if (value.isEmpty())
+        return true;
+    const int x = value.indexOf(QLatin1Char('x'));
+    const QString wPart = x >= 0 ? value.left(x) : value;
+    const QString hPart = x >= 0 ? value.mid(x + 1) : QString();
+    if (wPart.isEmpty() || (x >= 0 && hPart.isEmpty()))
+        return false;
+    for (const QChar c : wPart) {
+        if (!c.isDigit())
+            return false;
+    }
+    for (const QChar c : hPart) {
+        if (!c.isDigit())
+            return false;
+    }
+    bool okW = false, okH = true;
+    const int w = wPart.toInt(&okW);
+    int h = 0;
+    if (x >= 0)
+        h = hPart.toInt(&okH);
+    if (!okW || !okH || !ImageUtils::validateDisplaySize(w, h))
+        return false;
+    *width = w;
+    *height = h;
+    return true;
+}
+
+void maskDataUriPayloads(QStringList *lines)
+{
+    if (!lines)
+        return;
+    for (QString &line : *lines) {
+        if (!line.contains(QStringLiteral("data:image/"), Qt::CaseInsensitive))
+            continue;
+        int pos = 0;
+        while (pos < line.size()) {
+            const int dataAt = line.indexOf(QStringLiteral("data:image/"), pos, Qt::CaseInsensitive);
+            if (dataAt < 0)
+                break;
+            const int comma = line.indexOf(QLatin1Char(','), dataAt);
+            if (comma < 0 || comma - dataAt > 256)
+                break;
+            const QString header = line.mid(dataAt, comma - dataAt).toLower();
+            if (!header.endsWith(QStringLiteral(";base64"))) {
+                pos = comma + 1;
+                continue;
+            }
+            int end = comma + 1;
+            while (end < line.size()) {
+                const QChar c = line.at(end);
+                if (!(c.isLetterOrNumber() || c == QLatin1Char('+') || c == QLatin1Char('/')
+                      || c == QLatin1Char('='))) {
+                    break;
+                }
+                line[end] = QLatin1Char('A');
+                ++end;
+            }
+            if (end == comma + 1)
+                break;
+            pos = end;
+        }
+    }
 }
 
 QString decodeEntities(const QString &text)
@@ -241,7 +321,7 @@ bool isAllowedHtmlTag(const QString &name)
         QStringLiteral("div"), QStringLiteral("p"), QStringLiteral("ul"),
         QStringLiteral("ol"), QStringLiteral("li"), QStringLiteral("blockquote"),
         QStringLiteral("pre"), QStringLiteral("hr"), QStringLiteral("details"),
-        QStringLiteral("summary")
+        QStringLiteral("summary"), QStringLiteral("center")
     };
     return allowed.contains(name);
 }
@@ -430,6 +510,8 @@ int applyHtmlTag(const QString &literal, HtmlState &state)
         frame.style |= MdStyleSup;
     else if (tag.name == QStringLiteral("summary"))
         frame.style |= MdStyleBold;
+    else if (tag.name == QStringLiteral("center"))
+        frame.align = 1;
     else if (tag.name == QStringLiteral("a")) {
         const QString href = tag.attrs.value(QStringLiteral("href")).trimmed();
         const QString lower = href.toLower();
@@ -441,6 +523,14 @@ int applyHtmlTag(const QString &literal, HtmlState &state)
             frame.url = href;
         }
     }
+
+    const QString alignAttr = tag.attrs.value(QStringLiteral("align")).trimmed().toLower();
+    if (alignAttr == QStringLiteral("center"))
+        frame.align = 1;
+    else if (alignAttr == QStringLiteral("right"))
+        frame.align = 2;
+    else if (alignAttr == QStringLiteral("left"))
+        frame.align = 0;
 
     const QString style = tag.attrs.value(QStringLiteral("style"));
     if (!style.isEmpty())
@@ -492,7 +582,7 @@ void appendStyledText(ParseContext &ctx, int line, const QString &text, int sour
     }
 
     static const QRegularExpression specialRe(
-        QStringLiteral("(!?\\[\\[[^\\]\\n]+\\]\\]|(?<![A-Za-z0-9_/])#[A-Za-z0-9_][A-Za-z0-9_/-]*)"));
+        QStringLiteral("(!?\\[\\[[^\\]\\n]+\\]\\]|!\\[[^\\]\\n]*\\]\\([^\\)\\n]*\\)|(?<![A-Za-z0-9_/])#[A-Za-z0-9_][A-Za-z0-9_/-]*)"));
     auto it = specialRe.globalMatch(text);
     while (it.hasNext()) {
         const auto match = it.next();
@@ -515,17 +605,104 @@ void appendStyledText(ParseContext &ctx, int line, const QString &text, int sour
             QString inner = token.mid(3, token.size() - 5);
             const int pipe = inner.indexOf(QLatin1Char('|'));
             const QString rawTarget = (pipe >= 0 ? inner.left(pipe) : inner).trimmed();
+            const QString suffix = pipe >= 0 ? inner.mid(pipe + 1).trimmed() : QString();
             QString display = pipe >= 0 ? inner.mid(pipe + 1) : inner;
             const int hash = display.indexOf(QLatin1Char('#'));
             if (hash > 0 && pipe < 0)
                 display = display.left(hash);
-            if (display.trimmed().isEmpty())
-                display = inner;
-            run.text = display.trimmed();
-            run.url = rawTarget;
-            run.style |= MdStyleEmbed | MdStyleMuted;
+            const bool wikiImage = !rawTarget.isEmpty()
+                                   && !rawTarget.contains(QLatin1Char('#'))
+                                   && ImageUtils::isImageName(rawTarget);
+            if (wikiImage) {
+                run.imageKind = MarkdownImageKind::Wiki;
+                run.imageTarget = rawTarget;
+                run.url = rawTarget;
+                int imageWidth = 0;
+                int imageHeight = 0;
+                const bool parsedSize = parseWikiImageSize(suffix, &imageWidth, &imageHeight);
+                if (suffix.isEmpty()) {
+                    run.imageWidth = 0;
+                    run.imageHeight = 0;
+                } else if (parsedSize) {
+                    run.imageWidth = imageWidth;
+                    run.imageHeight = imageHeight;
+                    run.imageTitle = suffix;
+                } else {
+                    const bool looksNumeric = suffix.contains(QRegularExpression(
+                        QStringLiteral("^[0-9]+(?:[xX][0-9]+)?$")));
+                    if (looksNumeric) {
+                        run.imageError = QStringLiteral("image.error.invalid_size");
+                    } else {
+                        run.imageTitle = suffix;
+                    }
+                }
+                const int slash = rawTarget.lastIndexOf(QLatin1Char('/'));
+                run.text = slash < 0 ? rawTarget : rawTarget.mid(slash + 1);
+                if (run.text.isEmpty())
+                    run.text = QStringLiteral("image");
+                run.style |= MdStyleImage;
+                run.color = MdColorSecondary;
+                run.customColor = QColor();
+            } else {
+                if (display.trimmed().isEmpty())
+                    display = inner;
+                run.text = display.trimmed();
+                run.url = rawTarget;
+                run.style |= MdStyleEmbed | MdStyleMuted;
+                run.color = MdColorSecondary;
+                run.customColor = QColor();
+            }
+        } else if (token.startsWith(QStringLiteral("!["))) {
+            const int closeBracket = token.indexOf(QStringLiteral("]("));
+            QString alt = closeBracket > 0 ? token.mid(2, closeBracket - 2).trimmed() : QString();
+            if (alt.isEmpty())
+                alt = QStringLiteral("image");
+            const QString inside = closeBracket > 0
+                ? token.mid(closeBracket + 2, token.size() - closeBracket - 3).trimmed()
+                : QString();
+            QString dest;
+            QString title;
+            QString rest = inside;
+            if (rest.startsWith(QLatin1Char('<'))) {
+                const int gt = rest.indexOf(QLatin1Char('>'));
+                if (gt > 1) {
+                    dest = rest.mid(1, gt - 1).trimmed();
+                    rest = rest.mid(gt + 1).trimmed();
+                }
+            } else {
+                int space = 0;
+                while (space < rest.size() && !rest.at(space).isSpace())
+                    ++space;
+                dest = rest.left(space).trimmed();
+                rest = rest.mid(space).trimmed();
+            }
+            if (rest.size() >= 2
+                && ((rest.startsWith(QLatin1Char('"')) && rest.endsWith(QLatin1Char('"')))
+                    || (rest.startsWith(QLatin1Char('\'')) && rest.endsWith(QLatin1Char('\''))))) {
+                title = rest.mid(1, rest.size() - 2);
+            }
+            run.text = alt;
+            run.style = style | MdStyleImage;
             run.color = MdColorSecondary;
+            run.background = background;
             run.customColor = QColor();
+            run.imageTitle = title;
+            int width = 0;
+            int height = 0;
+            bool sizeTitle = false;
+            if (ImageUtils::parseTitleDisplaySize(title, &width, &height, &sizeTitle)) {
+                run.imageWidth = width;
+                run.imageHeight = height;
+            }
+            run.imageKind = MarkdownImageKind::Markdown;
+            if (dest.isEmpty() || dest.contains(QChar(0)) || dest.size() > 4096
+                || dest.startsWith(QStringLiteral("data:"), Qt::CaseInsensitive)) {
+                run.imageTarget.clear();
+                run.imageError = QStringLiteral("image.error.invalid");
+            } else {
+                run.imageTarget = dest;
+                run.url = dest;
+            }
         } else if (token.startsWith(QStringLiteral("[["))) {
             QString inner = token.mid(2, token.size() - 4);
             const int pipe = inner.indexOf(QLatin1Char('|'));
@@ -592,6 +769,8 @@ void processInlineChildren(ParseContext &ctx, cmark_node *node, HtmlState &html,
         }
         const cmark_node_type type = cmark_node_get_type(child);
         const int line = nodeStartLine0(child);
+        if (!target && html.align != 0 && line >= 0 && line < ctx.lineCount)
+            ctx.lines[line].align = html.align;
         const int startColumn = cmark_node_get_start_column(child) - 1;
         const int endColumn = cmark_node_get_end_column(child);
         switch (type) {
@@ -628,11 +807,59 @@ void processInlineChildren(ParseContext &ctx, cmark_node *node, HtmlState &html,
                 alt = QStringLiteral("image");
             MarkdownRun run;
             run.text = alt;
-            run.style = style | html.style | MdStyleImage | MdStyleMuted;
+            run.style = style | html.style | MdStyleImage;
             run.color = MdColorSecondary;
             run.sourceStart = startColumn >= 0 ? startColumn : -1;
             run.sourceEnd = endColumn;
             run.background = html.background;
+            const char *urlPtr = cmark_node_get_url(child);
+            const char *titlePtr = cmark_node_get_title(child);
+            const QString title = titlePtr ? QString::fromUtf8(titlePtr) : QString();
+            run.imageTitle = title;
+            int width = 0;
+            int height = 0;
+            bool sizeTitle = false;
+            if (ImageUtils::parseTitleDisplaySize(title, &width, &height, &sizeTitle)) {
+                run.imageWidth = width;
+                run.imageHeight = height;
+            }
+            const bool isDataUri = urlPtr && qstrncmp(urlPtr, "data:", 5) == 0;
+            if (isDataUri) {
+                run.imageKind = MarkdownImageKind::DataUri;
+                const QString rawLine = ctx.rawLines.value(line);
+                const int searchFrom = qMax(0, startColumn);
+                const int dataAt = rawLine.indexOf(QStringLiteral("data:"), searchFrom,
+                                                   Qt::CaseInsensitive);
+                const int comma = dataAt >= 0 ? rawLine.indexOf(QLatin1Char(','), dataAt) : -1;
+                const int semi = dataAt >= 0 ? rawLine.indexOf(QLatin1Char(';'), dataAt) : -1;
+                if (dataAt >= 0 && comma > dataAt && semi > dataAt && semi < comma
+                    && rawLine.mid(semi, comma - semi).compare(QStringLiteral(";base64"),
+                                                              Qt::CaseInsensitive) == 0) {
+                    run.imageMime = rawLine.mid(dataAt + 5, semi - dataAt - 5).toLower();
+                    int payloadEnd = comma + 1;
+                    while (payloadEnd < rawLine.size()) {
+                        const QChar c = rawLine.at(payloadEnd);
+                        if (!(c.isLetterOrNumber() || c == QLatin1Char('+') || c == QLatin1Char('/')
+                              || c == QLatin1Char('=')))
+                            break;
+                        ++payloadEnd;
+                    }
+                    run.imageDataColumn = dataAt;
+                    run.imageDataLength = payloadEnd - dataAt;
+                    run.imageDataHash = fnv1aHash(QStringView(rawLine).mid(dataAt, payloadEnd - dataAt));
+                } else {
+                    run.imageError = QStringLiteral("image.error.invalid");
+                }
+            } else {
+                run.imageKind = MarkdownImageKind::Markdown;
+                run.imageTarget = urlPtr ? QString::fromUtf8(urlPtr) : QString();
+                if (run.imageTarget.size() > 4096) {
+                    run.imageTarget.clear();
+                    run.imageError = QStringLiteral("image.error.invalid");
+                } else {
+                    run.url = run.imageTarget;
+                }
+            }
             appendRun(ctx, line, run, target);
             break;
         }
@@ -1002,20 +1229,8 @@ void emitHtmlText(ParseContext &ctx, int line, const QString &text, int startCol
 {
     if (text.isEmpty() || state.skipping())
         return;
-    MarkdownRun run;
-    run.text = decodeEntities(text);
-    run.sourceStart = startColumn;
-    run.sourceEnd = startColumn + text.size();
-    run.style = state.style;
-    run.color = MdColorDefault;
-    if (state.color.isValid())
-        run.customColor = state.color;
-    else if (state.style & MdStyleLink)
-        run.color = MdColorBlue;
-    run.background = state.background;
-    if (!state.url.isEmpty() && (state.style & MdStyleLink))
-        run.url = state.url;
-    appendRun(ctx, line, run, nullptr);
+    appendStyledText(ctx, line, decodeEntities(text), startColumn, 0, MdColorDefault,
+                     QString(), state, nullptr);
 }
 
 void processHtmlBlock(ParseContext &ctx, cmark_node *node)
@@ -1530,6 +1745,7 @@ void parseDocument(ParseContext &ctx)
         }
     }
 
+    maskDataUriPayloads(&bodyLines);
     cmark_gfm_core_extensions_ensure_registered();
     cmark_parser *parser = cmark_parser_new(CMARK_OPT_DEFAULT);
     if (!parser)
@@ -1678,18 +1894,14 @@ void MarkdownPreview::setActive(bool active)
 
 bool MarkdownPreview::largeDocument() const
 {
-    return m_document && m_document->length() > 128 * 1024;
+    return m_document && m_document->length() > 32 * 1024;
 }
 
 void MarkdownPreview::markDirty()
 {
     ++m_generation;
     m_dirty = true;
-    if (largeDocument() && m_parsed) {
-        emit changed();
-        scheduleAsyncParse(120);
-    } else if (largeDocument()) {
-        emit changed();
+    if (largeDocument()) {
         scheduleAsyncParse(120);
     } else {
         m_parsed = false;

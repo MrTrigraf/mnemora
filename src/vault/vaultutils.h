@@ -46,6 +46,12 @@ bool listDirectoryInsideRoot(const QString &root, const QString &relDir,
                              QVector<DirEntry> *entries, QString *error = nullptr);
 bool writeNewFileNoFollow(const QString &dirAbs, const QString &name, const QByteArray &bytes,
                           QString *error = nullptr);
+bool writeNewFileAtomicNoFollow(const QString &dirAbs, const QString &name,
+                                const QByteArray &bytes, QString *error = nullptr);
+bool readAbsoluteNoFollow(const QString &path, qint64 maxBytes, QByteArray *out,
+                          QString *error = nullptr);
+bool lstatAbsoluteNoFollow(const QString &path, struct stat *out, bool *exists = nullptr,
+                           QString *error = nullptr);
 bool replaceFileNoFollow(const QString &dirAbs, const QString &name, const QByteArray &bytes,
                          QString *error = nullptr);
 bool mkdirNoFollow(const QString &dirAbs, const QString &name, QString *error = nullptr);

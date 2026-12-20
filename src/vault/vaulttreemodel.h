@@ -36,6 +36,7 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     void setRows(const QVector<VaultRow> &rows);
+    const QVector<VaultRow> &rows() const { return m_rows; }
     Q_INVOKABLE QString relPathAt(int row) const;
     Q_INVOKABLE QString nameAt(int row) const;
     Q_INVOKABLE int rowOfRelPath(const QString &relPath) const;

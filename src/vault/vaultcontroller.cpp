@@ -1,12 +1,19 @@
 #include "vaultcontroller.h"
 #include "vaultutils.h"
+#include "../images/imageutils.h"
 
+#include <QBuffer>
+#include <QClipboard>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QGuiApplication>
+#include <QImage>
+#include <QMimeData>
 #include <QUrl>
 #include <QVariantMap>
 #include <algorithm>
+#include <cerrno>
 #include <functional>
 
 VaultController::VaultController(QObject *parent)
@@ -21,6 +28,11 @@ VaultController::VaultController(QObject *parent)
         m_watchDebounce.start();
     });
     connect(&m_watchDebounce, &QTimer::timeout, this, &VaultController::refreshFromWatchers);
+    if (QClipboard *clipboard = QGuiApplication::clipboard()) {
+        connect(clipboard, &QClipboard::dataChanged, this, [this] {
+            emit clipboardChanged();
+        });
+    }
 }
 
 QString VaultController::rootName() const
@@ -203,7 +215,10 @@ bool VaultController::readChildren(const QString &relPath,
         }
         if (!entry.isDir && !entry.isRegular)
             continue;
-        if (!entry.isDir && VaultUtils::isBinaryName(entry.name))
+        if (!entry.isDir && VaultUtils::isBinaryName(entry.name)
+            && !ImageUtils::isImageName(entry.name))
+            continue;
+        if (entry.isSymlink && !entry.isDir && ImageUtils::isImageName(entry.name))
             continue;
         filtered.append(entry);
     }
@@ -395,10 +410,28 @@ void VaultController::refreshFromWatchers()
         setError(QStringLiteral("error.folder_not_found"), m_rootPath);
         return;
     }
+    const QVector<VaultRow> before = m_tree->rows();
     reloadRecursive(QString());
     rebuildRows();
     armWatchers();
-    emit refreshed();
+    const QVector<VaultRow> &after = m_tree->rows();
+    bool structureChanged = before.size() != after.size();
+    if (!structureChanged) {
+        for (int i = 0; i < before.size(); ++i) {
+            const VaultRow &a = before.at(i);
+            const VaultRow &b = after.at(i);
+            if (a.relPath != b.relPath || a.name != b.name || a.isDir != b.isDir
+                || a.depth != b.depth || a.expanded != b.expanded
+                || a.symlink != b.symlink) {
+                structureChanged = true;
+                break;
+            }
+        }
+    }
+    if (structureChanged)
+        emit refreshed();
+    else
+        emit contentRefreshed();
 }
 
 bool VaultController::open(const QString &path)
@@ -858,6 +891,15 @@ void VaultController::copyItem(const QString &relPath)
     m_clipboardRel = rel;
     m_clipboardCut = false;
     m_tree->setCutPath(rel, false);
+    const QString abs = absolutePath(rel);
+    if (!abs.isEmpty()) {
+        if (QClipboard *clipboard = QGuiApplication::clipboard()) {
+            QMimeData *mime = new QMimeData;
+            mime->setUrls({QUrl::fromLocalFile(abs)});
+            mime->setText(abs);
+            clipboard->setMimeData(mime);
+        }
+    }
     emit clipboardChanged();
 }
 
@@ -870,6 +912,15 @@ void VaultController::cutItem(const QString &relPath)
     m_clipboardRel = rel;
     m_clipboardCut = true;
     m_tree->setCutPath(rel, true);
+    const QString abs = absolutePath(rel);
+    if (!abs.isEmpty()) {
+        if (QClipboard *clipboard = QGuiApplication::clipboard()) {
+            QMimeData *mime = new QMimeData;
+            mime->setUrls({QUrl::fromLocalFile(abs)});
+            mime->setText(abs);
+            clipboard->setMimeData(mime);
+        }
+    }
     emit clipboardChanged();
 }
 
@@ -904,12 +955,209 @@ void VaultController::clearConflict()
     emit conflictChanged();
 }
 
+int VaultController::saveImageBytes(const QString &destDirRel,
+                                    const QString &suggestedName,
+                                    const QByteArray &bytes,
+                                    const QString &extension)
+{
+    return saveImageBytesToDir(destDirRel, suggestedName, bytes, extension, nullptr);
+}
+
+int VaultController::saveImageBytesToDir(const QString &destDirRel,
+                                         const QString &suggestedName,
+                                         const QByteArray &bytes,
+                                         const QString &extension,
+                                         QString *savedRel)
+{
+    if (savedRel)
+        savedRel->clear();
+    if (!isOpen())
+        return 2;
+    bool ok = false;
+    const QString dest = VaultUtils::cleanRelPath(destDirRel, &ok);
+    if (!ok) {
+        setError(QStringLiteral("error.vault.invalid_target"));
+        return 2;
+    }
+    const QString dirAbs = destDirAbs(dest, &ok);
+    if (!ok || dirAbs.isEmpty()) {
+        setError(QStringLiteral("error.vault.invalid_target"));
+        return 2;
+    }
+    QString ext = extension.trimmed().toLower();
+    if (ext.isEmpty())
+        ext = ImageUtils::canonicalExtensionForName(suggestedName);
+    if (!ImageUtils::isImageName(QStringLiteral("x.") + ext)) {
+        setError(QStringLiteral("image.error.unsupported"));
+        return 2;
+    }
+    const QString extCanonical = ImageUtils::canonicalExtensionForName(QStringLiteral("x.") + ext);
+    const QString cleanName = ImageUtils::sanitizeImageFileName(suggestedName, extCanonical);
+    const QString cleanExt = ImageUtils::canonicalExtensionForName(cleanName);
+    if (cleanExt.isEmpty()) {
+        setError(QStringLiteral("image.error.unsupported"));
+        return 2;
+    }
+    if (bytes.size() > ImageUtils::MaxImageFileBytes) {
+        setError(QStringLiteral("image.error.too_large_file"));
+        return 2;
+    }
+    QString probeKey;
+    QString probeDetail;
+    if (!ImageUtils::probeImage(bytes, cleanExt, false, &probeKey, &probeDetail)) {
+        setError(probeKey.isEmpty() ? QStringLiteral("image.error.invalid") : probeKey,
+                 probeDetail);
+        return 2;
+    }
+
+    QString base = cleanName;
+    const int dot = base.lastIndexOf(QLatin1Char('.'));
+    if (dot > 0)
+        base = base.left(dot);
+    QString savedName;
+    for (int suffix = 0; suffix < 10000; ++suffix) {
+        const QString candidate = ImageUtils::makeImageFileNameCandidate(base, suffix, cleanExt);
+        if (!VaultUtils::isValidName(candidate))
+            continue;
+        QString writeError;
+        errno = 0;
+        if (VaultUtils::writeNewFileAtomicNoFollow(dirAbs, candidate, bytes, &writeError)) {
+            savedName = candidate;
+            break;
+        }
+        const QString destPath = dirAbs + QLatin1Char('/') + candidate;
+        if (VaultUtils::entryExists(destPath) || errno == EEXIST)
+            continue;
+        setError(QStringLiteral("error.vault.create_failed"), writeError);
+        return 2;
+    }
+    if (savedName.isEmpty()) {
+        setError(QStringLiteral("error.vault.name_exists"), cleanName);
+        return 2;
+    }
+    const QString rel = dest.isEmpty() ? savedName : dest + QLatin1Char('/') + savedName;
+    if (savedRel)
+        *savedRel = rel;
+    reloadDirectory(dest);
+    rebuildRows();
+    armWatchers();
+    selectItem(rel);
+    emit imageSaved(rel, savedName);
+    emit refreshed();
+    return 0;
+}
+
+int VaultController::saveImageFromAbsolute(const QString &absPath,
+                                           const QString &destDirRel,
+                                           QString *savedRel)
+{
+    if (savedRel)
+        savedRel->clear();
+    if (!isOpen())
+        return 2;
+    const QString ext = ImageUtils::canonicalExtensionForName(absPath);
+    if (ext.isEmpty()) {
+        setError(QStringLiteral("image.error.unsupported"));
+        return 2;
+    }
+    QByteArray bytes;
+    QString error;
+    if (!VaultUtils::readAbsoluteNoFollow(absPath, ImageUtils::MaxImageFileBytes, &bytes, &error)) {
+        if (error.contains(QStringLiteral("Symlink"), Qt::CaseInsensitive))
+            setError(QStringLiteral("image.error.security"));
+        else if (error.contains(QStringLiteral("too large"), Qt::CaseInsensitive))
+            setError(QStringLiteral("image.error.too_large_file"));
+        else if (!QFileInfo::exists(absPath))
+            setError(QStringLiteral("image.error.not_found"));
+        else
+            setError(QStringLiteral("image.error.invalid"), error);
+        return 2;
+    }
+    const QString name = QFileInfo(absPath).fileName();
+    return saveImageBytesToDir(destDirRel, name, bytes, ext, savedRel);
+}
+
+bool VaultController::clipboardHasImage() const
+{
+    QClipboard *clipboard = QGuiApplication::clipboard();
+    if (!clipboard)
+        return false;
+    const QMimeData *mime = clipboard->mimeData();
+    if (mime && mime->hasUrls()) {
+        for (const QUrl &url : mime->urls()) {
+            if (url.isLocalFile() && ImageUtils::isImageName(url.toLocalFile()))
+                return true;
+        }
+    }
+    return mime && mime->hasImage();
+}
+
+int VaultController::pasteImageFromClipboard(const QString &destDirRel, QString *savedRel)
+{
+    if (savedRel)
+        savedRel->clear();
+    if (!isOpen())
+        return 2;
+    QClipboard *clipboard = QGuiApplication::clipboard();
+    if (!clipboard) {
+        setError(QStringLiteral("error.vault.clipboard_empty"));
+        return 2;
+    }
+    const QMimeData *mime = clipboard->mimeData();
+    if (mime && mime->hasUrls()) {
+        QString lastRel;
+        int savedCount = 0;
+        for (const QUrl &url : mime->urls()) {
+            if (!url.isLocalFile())
+                continue;
+            const QString path = QDir::cleanPath(QFileInfo(url.toLocalFile()).absoluteFilePath());
+            if (!ImageUtils::isImageName(path))
+                continue;
+            QString rel;
+            if (saveImageFromAbsolute(path, destDirRel, &rel) != 0)
+                return 2;
+            lastRel = rel;
+            ++savedCount;
+        }
+        if (savedCount > 0) {
+            if (savedRel)
+                *savedRel = lastRel;
+            return 0;
+        }
+    }
+    const QImage image = clipboard->image();
+    if (image.isNull()) {
+        setError(QStringLiteral("error.vault.clipboard_empty"));
+        return 2;
+    }
+    const qint64 pixels = static_cast<qint64>(image.width()) * image.height();
+    if (pixels <= 0 || pixels > ImageUtils::MaxDecodePixels) {
+        setError(QStringLiteral("image.error.too_large_pixels"));
+        return 2;
+    }
+    QByteArray png;
+    QBuffer buffer(&png);
+    if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
+        setError(QStringLiteral("image.error.invalid"));
+        return 2;
+    }
+    buffer.close();
+    if (png.size() > ImageUtils::MaxImageFileBytes) {
+        setError(QStringLiteral("image.error.too_large_file"));
+        return 2;
+    }
+    return saveImageBytesToDir(destDirRel, QStringLiteral("image.png"), png,
+                               QStringLiteral("png"), savedRel);
+}
+
 int VaultController::pasteInto(const QString &destDirRel)
 {
     if (!isOpen())
         return 2;
     if (m_clipboardRel.isEmpty()) {
-        setError(QStringLiteral("error.vault.clipboard_empty"));
+        QString saved;
+        if (pasteImageFromClipboard(destDirRel, &saved) == 0)
+            return 0;
         return 2;
     }
     QString sourceRel;
@@ -1025,6 +1273,7 @@ int VaultController::importUrls(const QVariantList &urls, const QString &destDir
     }
 
     QStringList paths;
+    int savedImages = 0;
     for (const QVariant &value : urls) {
         QUrl url = value.toUrl();
         if (!url.isValid() || !url.isLocalFile()) {
@@ -1037,15 +1286,21 @@ int VaultController::importUrls(const QVariantList &urls, const QString &destDir
         if (!url.isLocalFile())
             continue;
         const QString local = url.toLocalFile();
-        const QString absolute = QFileInfo(local).absoluteFilePath();
+        const QString absolute = QDir::cleanPath(QFileInfo(local).absoluteFilePath());
         struct stat st{};
         if (!VaultUtils::lstatPath(absolute, &st) || S_ISLNK(st.st_mode)
             || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)))
             continue;
-        paths.append(QDir::cleanPath(absolute));
+        if (S_ISREG(st.st_mode) && ImageUtils::isImageName(absolute)) {
+            if (saveImageFromAbsolute(absolute, dest) != 0)
+                return 2;
+            ++savedImages;
+            continue;
+        }
+        paths.append(absolute);
     }
     if (paths.isEmpty())
-        return 0;
+        return savedImages > 0 ? 0 : 0;
 
     PendingConflict pending;
     pending.kind = ConflictKind::Import;

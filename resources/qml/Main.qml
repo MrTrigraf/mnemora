@@ -49,6 +49,12 @@ ApplicationWindow {
     property string pendingTemplateRel: ""
     property string pendingGitAction: ""
     property string pushUpstreamBranch: ""
+    property string pickerPurpose: ""
+    property string imageSavedRel: ""
+    property string imageSavedName: ""
+    property bool imageSavedInserted: false
+    property var pendingImageFolders: []
+    property string imageDialogError: ""
 
     function overlayOpen() {
         return quickSwitcher.visible || vaultSearch.visible
@@ -139,6 +145,11 @@ ApplicationWindow {
     }
 
     function footerPath() {
+        if (controller.imageViewerOpen) {
+            if (controller.vaultOpen)
+                return controller.imageViewerSubtitle
+            return window.displayPath(controller.imageViewerSubtitle)
+        }
         if (controller.document && controller.document.filePath.length > 0) {
             if (controller.vaultOpen) {
                 const rel = controller.vault.relativePath(controller.document.filePath)
@@ -164,20 +175,100 @@ ApplicationWindow {
         picker.open("vault", translator.t("dialog.new_vault"), translator.t("dialog.open"), homePath)
     }
 
+    function currentNoteFolder() {
+        if (!controller.document || controller.document.filePath.length === 0)
+            return homePath
+        if (controller.vaultOpen) {
+            const rel = controller.vault.relativePath(controller.document.filePath)
+            const dir = controller.vault.parentRel(rel)
+            return dir.length > 0 ? controller.vault.absolutePath(dir) : controller.vault.rootPath
+        }
+        const path = String(controller.document.filePath)
+        const slash = path.lastIndexOf("/")
+        return slash > 0 ? path.substring(0, slash) : homePath
+    }
+
+    function openImageLinkPicker() {
+        if (!controller.editorOpen)
+            return
+        pickerPurpose = "imageLink"
+        picker.open("file", translator.t("dialog.insert_image_link"),
+                    translator.t("dialog.ok"), currentNoteFolder())
+    }
+
+    function openImageFindPicker() {
+        if (!controller.vaultOpen)
+            return
+        pickerPurpose = "imageFix"
+        picker.open("file", translator.t("dialog.find_image"),
+                    translator.t("dialog.ok"), currentNoteFolder())
+    }
+
+    function openImageFixDialog() {
+        if (!controller.vaultOpen || !editorPane.editor.contextImageCanFix())
+            return
+        imageDialogError = ""
+        imageFixDialog.text = editorPane.editor.contextImageTarget()
+        activeDialog = "imageFixTarget"
+    }
+
+    function submitImageFix(text) {
+        const value = String(text).trim()
+        if (value.length === 0) {
+            imageDialogError = translator.t("image.error.invalid")
+            return
+        }
+        editorPane.editor.replaceContextImageTarget(value)
+        activeDialog = ""
+        restoreFocus()
+    }
+
     function pickerAccepted(path) {
+        if (pickerPurpose === "imageLink") {
+            pickerPurpose = ""
+            controller.insertImageLinkFromPath(path)
+            restoreFocus()
+            return
+        }
+        if (pickerPurpose === "imageFix") {
+            pickerPurpose = ""
+            const target = controller.imageLinkTargetForPath(path, editorPane.editor.contextImageIsWiki())
+            if (target.length > 0)
+                editorPane.editor.replaceContextImageTarget(target)
+            restoreFocus()
+            return
+        }
         if (picker.mode === "file")
             controller.selectFile(path)
         else
             controller.selectFolder(path)
     }
 
+    function imageDroppedOnEditor(relPath, sceneX, sceneY) {
+        if (!controller.editorOpen || !controller.vaultOpen)
+            return
+        const p = editorPane.editor.mapFromItem(null, sceneX, sceneY)
+        if (p.x < 0 || p.y < 0 || p.x > editorPane.editor.width || p.y > editorPane.editor.height)
+            return
+        const link = controller.imageLinkForRel(relPath)
+        if (link.length > 0)
+            editorPane.editor.insertTextAtPosition(p.x, p.y, link)
+    }
+
     function footerMode() {
+        if (controller.imageViewerOpen)
+            return ""
         if (controller.editorOpen && controller.languageId === "markdown")
             return controller.markdownPreview ? translator.t("mode.live_preview") : translator.t("mode.source")
         return ""
     }
 
     function windowTitleText() {
+        if (controller.imageViewerOpen) {
+            if (controller.vaultOpen)
+                return controller.imageViewerTitle + " \u2014 " + controller.vault.rootName + " \u2014 Mnemora"
+            return controller.imageViewerTitle + " \u2014 Mnemora"
+        }
         var mark = controller.editorModified ? "\u25cf " : ""
         if (controller.vaultOpen) {
             if (controller.editorOpen && controller.document)
@@ -196,7 +287,8 @@ ApplicationWindow {
     }
 
     function refocusEditor() {
-        if (controller.editorOpen && activeDialog.length === 0 && !controller.encodingChoiceVisible
+        if (!controller.imageViewerOpen && controller.editorOpen
+                && activeDialog.length === 0 && !controller.encodingChoiceVisible
                 && !helpVisible && !controller.search.active && !controller.search.replaceAllRunning
                 && !controller.search.replaceAllConfirmVisible && !overlayOpen()
                 && !controller.git.askpassVisible)
@@ -204,10 +296,14 @@ ApplicationWindow {
     }
 
     function restoreFocus() {
-        if (controller.vaultOpen && !controller.editorOpen)
+        if (controller.imageViewerOpen) {
+            if (controller.vaultOpen)
+                vaultTree.takeFocus()
+        } else if (controller.vaultOpen && !controller.editorOpen) {
             vaultTree.takeFocus()
-        else if (controller.editorOpen)
+        } else if (controller.editorOpen) {
             editorPane.focusEditor()
+        }
     }
 
     function openSearch(replaceMode) {
@@ -543,7 +639,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+S"
         context: Qt.ApplicationShortcut
-        enabled: controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
+        enabled: !controller.imageViewerOpen && controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
         onActivated: window.trySave(0)
@@ -552,7 +648,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+F"
         context: Qt.ApplicationShortcut
-        enabled: controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
+        enabled: !controller.imageViewerOpen && controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
         onActivated: window.toggleSearch(false)
@@ -561,7 +657,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+H"
         context: Qt.ApplicationShortcut
-        enabled: controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
+        enabled: !controller.imageViewerOpen && controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
                  && !(controller.vaultOpen && vaultTree.treeFocused)
@@ -571,10 +667,17 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+W"
         context: Qt.ApplicationShortcut
-        enabled: controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
+        enabled: (controller.imageViewerOpen || controller.editorOpen) && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
-        onActivated: window.requestCloseFile()
+        onActivated: {
+            if (controller.imageViewerOpen) {
+                controller.closeImageViewer()
+                window.restoreFocus()
+            } else {
+                window.requestCloseFile()
+            }
+        }
     }
 
     Shortcut {
@@ -606,7 +709,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+E"
         context: Qt.ApplicationShortcut
-        enabled: controller.markdownPreviewAvailable && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
+        enabled: !controller.imageViewerOpen && controller.markdownPreviewAvailable && window.activeDialog.length === 0 && !controller.git.askpassVisible && !window.helpVisible && !window.overlayOpen()
                  && !controller.encodingChoiceVisible && !controller.search.replaceAllRunning
                  && !controller.search.replaceAllConfirmVisible
         onActivated: controller.toggleMarkdownPreview()
@@ -662,10 +765,19 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Shift+M"
         context: Qt.ApplicationShortcut
-        enabled: controller.vaultOpen && controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible
+        enabled: !controller.imageViewerOpen && controller.vaultOpen && controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible
                  && !window.helpVisible && !window.overlayOpen() && !controller.encodingChoiceVisible
                  && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
         onActivated: window.openTemplatePicker("insert", "")
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Shift+I"
+        context: Qt.ApplicationShortcut
+        enabled: !controller.imageViewerOpen && controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible
+                 && !window.helpVisible && !window.overlayOpen() && !controller.encodingChoiceVisible
+                 && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
+        onActivated: window.openImageLinkPicker()
     }
 
     Shortcut {
@@ -703,6 +815,11 @@ ApplicationWindow {
         enabled: window.helpVisible || window.settingsVisible
                  || (controller.editorOpen && controller.search.active && window.activeDialog.length === 0 && !controller.git.askpassVisible
                      && !controller.encodingChoiceVisible && !controller.search.replaceAllConfirmVisible)
+                 || (controller.imageViewerOpen && window.activeDialog.length === 0
+                     && !controller.git.askpassVisible && !controller.encodingChoiceVisible
+                     && !window.overlayOpen() && !window.helpVisible && !window.settingsVisible
+                     && !controller.search.active && !controller.search.replaceAllRunning
+                     && !controller.search.replaceAllConfirmVisible)
                  || (controller.vaultOpen && controller.editorOpen && window.activeDialog.length === 0
                      && !controller.git.askpassVisible && !controller.encodingChoiceVisible
                      && !window.overlayOpen() && !controller.search.replaceAllRunning
@@ -715,6 +832,9 @@ ApplicationWindow {
                 window.toggleHelp()
             } else if (controller.editorOpen && controller.search.active && !controller.search.replaceAllConfirmVisible) {
                 window.closeSearch()
+            } else if (controller.imageViewerOpen) {
+                controller.closeImageViewer()
+                window.restoreFocus()
             } else if (controller.vaultOpen && controller.editorOpen) {
                 if (!window.sidebarVisible)
                     window.sidebarVisible = true
@@ -727,7 +847,11 @@ ApplicationWindow {
         id: picker
         objectName: "pathPicker"
         onAccepted: function(path) { window.pickerAccepted(path) }
-        onCancelled: if (window.activeDialog.length === 0 && !controller.git.askpassVisible) window.restoreFocus()
+        onCancelled: {
+            window.pickerPurpose = ""
+            if (window.activeDialog.length === 0 && !controller.git.askpassVisible)
+                window.restoreFocus()
+        }
     }
 
     Flickable {
@@ -1053,6 +1177,9 @@ ApplicationWindow {
                     iconPicker.open(relPath, isDir,
                                     controller.notes.iconNameForPath(relPath, isDir))
                 }
+                onImageDroppedOutside: function(relPath, sceneX, sceneY) {
+                    window.imageDroppedOnEditor(relPath, sceneX, sceneY)
+                }
                 onHideRequested: window.hideSidebar()
                 onDone: window.refocusEditor()
             }
@@ -1064,9 +1191,72 @@ ApplicationWindow {
 
                 EditorPane {
                     id: editorPane
+                    objectName: "editorPane"
+                    visible: !controller.imageViewerOpen
                     blocked: window.editorBlocked()
                     onSaveRequested: function(flags) { window.trySave(flags) }
                     onGitDiffRequested: window.requestGitAction("diff")
+                    onBrokenImageFindRequested: window.openImageFindPicker()
+                    onBrokenImageFixRequested: window.openImageFixDialog()
+                }
+
+                Item {
+                    id: imageViewerPane
+                    objectName: "imageViewerPane"
+                    visible: controller.imageViewerOpen
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+
+                    ImageViewer {
+                        id: imageViewerItem
+                        anchors.fill: parent
+                        imageCacheObject: controller.images
+                        cacheKey: controller.imageViewerCacheKey
+                        cacheRevision: controller.imageViewerRevision
+                    }
+
+                    Text {
+                        textFormat: Text.PlainText
+                        anchors.centerIn: parent
+                        visible: controller.imageViewerLoading
+                                 && controller.imageViewerErrorKey.length === 0
+                        text: translator.t("image.viewer.loading")
+                        color: theme.secondaryForeground
+                        font.pixelSize: theme.textSize
+                    }
+
+                    Text {
+                        textFormat: Text.PlainText
+                        anchors.centerIn: parent
+                        visible: controller.imageViewerErrorKey.length > 0
+                        width: Math.min(parent.width - 48, 520)
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        text: translator.t(controller.imageViewerErrorKey)
+                              + (controller.imageViewerErrorDetail.length > 0
+                                 ? "\n" + controller.imageViewerErrorDetail : "")
+                        color: theme.red
+                        font.pixelSize: theme.textSize
+                    }
+
+                    Text {
+                        textFormat: Text.PlainText
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.bottom: parent.bottom
+                        anchors.bottomMargin: 10
+                        width: Math.max(0, parent.width - 24)
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        maximumLineCount: 2
+                        elide: Text.ElideRight
+                        visible: !controller.imageViewerLoading
+                                 && controller.imageViewerErrorKey.length === 0
+                        text: translator.t("image.viewer.hint")
+                        color: theme.secondaryForeground
+                        opacity: 0.55
+                        font.pixelSize: Math.max(9, theme.textSize - 1)
+                    }
                 }
 
                 Footer {
@@ -1077,13 +1267,13 @@ ApplicationWindow {
                     showHomeButton: true
                     showSidebarButton: controller.vaultOpen
                     sidebarVisible: window.sidebarVisible
-                    showSaveButton: controller.editorOpen
+                    showSaveButton: controller.editorOpen && !controller.imageViewerOpen
                     showGitButtons: controller.vaultOpen
                     gitAvailable: controller.git.repository
                     gitBusy: controller.git.busy
                     gitDirty: controller.git.dirty
                     gitConflict: controller.git.conflictedCount > 0 || controller.git.mergeInProgress
-                    modified: controller.editorModified
+                    modified: !controller.imageViewerOpen && controller.editorModified
                     onHomeRequested: window.requestBack()
                     onSidebarRequested: window.toggleSidebar()
                     onSaveRequested: if (controller.editorOpen) window.trySave(0)
@@ -1096,6 +1286,42 @@ ApplicationWindow {
                     onGitPushRequested: window.requestGitAction("push")
                     onGitRefreshRequested: window.requestGitAction("refresh")
                 }
+            }
+        }
+    }
+
+    Rectangle {
+        id: vaultDragProxy
+        visible: vaultTree.dragging && vaultTree.mode === 0 && controller.vaultOpen
+        x: Math.max(0, Math.min(window.width - width, vaultTree.dragSceneX + 12))
+        y: Math.max(0, Math.min(window.height - height, vaultTree.dragSceneY + 12))
+        width: dragProxyRow.implicitWidth + 20
+        height: Math.round(theme.textSize * 2)
+        radius: Math.min(3, theme.radius)
+        color: theme.tint(theme.accent, 0.32)
+        border.width: 1
+        border.color: theme.tint(theme.accent, 0.55)
+        z: 300
+
+        Row {
+            id: dragProxyRow
+            anchors.centerIn: parent
+            spacing: 7
+
+            LineIcon {
+                anchors.verticalCenter: parent.verticalCenter
+                width: 15
+                height: 15
+                name: vaultTree.dragFolder ? "folder" : "file"
+                color: theme.accent
+            }
+
+            Text {
+                textFormat: Text.PlainText
+                anchors.verticalCenter: parent.verticalCenter
+                text: vaultTree.dragName
+                color: theme.brightForeground
+                font.pixelSize: theme.textSize
             }
         }
     }
@@ -1374,6 +1600,116 @@ ApplicationWindow {
         onCancelled: window.cancelMoveDialog()
     }
 
+    TextInputDialog {
+        id: imageFixDialog
+        visible: window.activeDialog === "imageFixTarget"
+        titleText: translator.t("image.fix_title")
+        messageText: translator.t("image.fix_message")
+        placeholderText: "images/schema.png"
+        errorText: window.imageDialogError
+        selectBaseName: false
+        confirmText: translator.t("dialog.ok")
+        onAccepted: function(text) { window.submitImageFix(text) }
+        onCancelled: {
+            window.activeDialog = ""
+            window.restoreFocus()
+        }
+    }
+
+    FolderPicker {
+        id: imageSaveFolderDialog
+        visible: window.activeDialog === "imageSaveFolder"
+        titleText: translator.t("image.pending_save_title")
+        confirmText: translator.t("image.pending_save_confirm")
+        folders: window.pendingImageFolders
+        initialRelPath: ""
+        onAccepted: function(relPath) {
+            window.activeDialog = ""
+            controller.savePendingImageToFolder(relPath)
+            window.restoreFocus()
+        }
+        onCancelled: {
+            controller.cancelPendingImageSave()
+            window.activeDialog = ""
+            window.restoreFocus()
+        }
+    }
+
+    Timer {
+        id: imageSavedTimer
+        interval: 8000
+        repeat: false
+        onTriggered: {
+            window.imageSavedRel = ""
+            window.imageSavedInserted = false
+        }
+    }
+
+    Rectangle {
+        id: imageSavedToast
+        visible: window.imageSavedRel.length > 0
+        z: 600
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: 16
+        width: Math.min(parent.width - 32, 460)
+        height: toastColumn.implicitHeight + 24
+        color: theme.darkBackground
+        border.width: 1
+        border.color: theme.tint(theme.accent, 0.45)
+        radius: Math.min(6, theme.radius)
+
+        ColumnLayout {
+            id: toastColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: 12
+            spacing: 8
+
+            Text {
+                Layout.fillWidth: true
+                textFormat: Text.PlainText
+                text: translator.t("image.saved").replace("%1", window.imageSavedRel)
+                color: theme.brightForeground
+                font.pixelSize: theme.textSize
+                elide: Text.ElideMiddle
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                DialogButton {
+                    text: translator.t("image.insert_link")
+                    visible: !window.imageSavedInserted
+                    enabled: controller.editorOpen && controller.languageId === "markdown"
+                    onClicked: {
+                        controller.insertImageLinkForRel(window.imageSavedRel)
+                        window.imageSavedRel = ""
+                        window.imageSavedInserted = false
+                        window.refocusEditor()
+                    }
+                }
+
+                DialogButton {
+                    text: translator.t("image.copy_link")
+                    onClicked: controller.copyImageLinkForRel(window.imageSavedRel)
+                }
+
+                Item { Layout.fillWidth: true }
+
+                BarButton {
+                    text: "\u2715"
+                    onClicked: {
+                        window.imageSavedRel = ""
+                        window.imageSavedInserted = false
+                    }
+                }
+            }
+        }
+    }
+
     HelpOverlay {
         id: helpOverlay
         anchors.fill: parent
@@ -1604,7 +1940,30 @@ ApplicationWindow {
     }
 
     Connections {
+        target: controller
+        function onInsertTextRequested(text) {
+            if (window.imageSavedRel.length > 0 && !window.imageSavedInserted) {
+                const savedLink = controller.imageLinkForRel(window.imageSavedRel)
+                if (savedLink.length > 0 && text === savedLink)
+                    window.imageSavedInserted = true
+            }
+            editorPane.insertTextAtCursor(text)
+            window.refocusEditor()
+        }
+        function onPendingImageSaveRequested() {
+            window.pendingImageFolders = controller.vault.folderChoices("")
+            window.activeDialog = "imageSaveFolder"
+        }
+    }
+
+    Connections {
         target: controller.vault
+        function onImageSaved(relPath, fileName) {
+            window.imageSavedRel = relPath
+            window.imageSavedName = fileName
+            window.imageSavedInserted = false
+            imageSavedTimer.restart()
+        }
         function onConflictActiveChanged() {
             if (controller.vault.conflictActive) {
                 if (window.activeDialog.length === 0 && !controller.git.askpassVisible)

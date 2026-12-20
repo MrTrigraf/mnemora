@@ -28,6 +28,7 @@ class VaultController : public QObject {
     Q_PROPERTY(bool showHidden READ showHidden NOTIFY showHiddenChanged)
     Q_PROPERTY(bool hasClipboard READ hasClipboard NOTIFY clipboardChanged)
     Q_PROPERTY(bool clipboardIsCut READ clipboardIsCut NOTIFY clipboardChanged)
+    Q_PROPERTY(bool clipboardHasImage READ clipboardHasImage NOTIFY clipboardChanged)
     Q_PROPERTY(bool conflictActive READ conflictActive NOTIFY conflictChanged)
     Q_PROPERTY(QString conflictName READ conflictName NOTIFY conflictChanged)
     Q_PROPERTY(QString conflictSuggestedName READ conflictSuggestedName NOTIFY conflictChanged)
@@ -78,9 +79,18 @@ public:
     Q_INVOKABLE int duplicateItem(const QString &relPath);
     Q_INVOKABLE void copyItem(const QString &relPath);
     Q_INVOKABLE void cutItem(const QString &relPath);
+    bool clipboardHasImage() const;
     Q_INVOKABLE int pasteInto(const QString &destDirRel);
     Q_INVOKABLE int moveItem(const QString &relPath, const QString &destDirRel);
     Q_INVOKABLE int importUrls(const QVariantList &urls, const QString &destDirRel);
+    Q_INVOKABLE int saveImageBytes(const QString &destDirRel, const QString &suggestedName,
+                                   const QByteArray &bytes, const QString &extension);
+    int saveImageBytesToDir(const QString &destDirRel, const QString &suggestedName,
+                            const QByteArray &bytes, const QString &extension,
+                            QString *savedRel = nullptr);
+    int saveImageFromAbsolute(const QString &absPath, const QString &destDirRel,
+                              QString *savedRel = nullptr);
+    int pasteImageFromClipboard(const QString &destDirRel, QString *savedRel = nullptr);
     Q_INVOKABLE int removeItem(const QString &relPath);
     Q_INVOKABLE int confirmPermanentDelete();
     Q_INVOKABLE void cancelDelete();
@@ -95,7 +105,9 @@ signals:
     void pendingDeleteChanged();
     void pathMoved(const QString &oldAbsPath, const QString &newAbsPath);
     void pathRemoved(const QString &absPath);
+    void imageSaved(const QString &relPath, const QString &fileName);
     void refreshed();
+    void contentRefreshed();
     void errorOccurred(const QString &key, const QString &detail = QString());
 
 private:

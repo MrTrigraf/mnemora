@@ -4,6 +4,9 @@
 #include "fileio.h"
 #include "gitservice.h"
 #include "highlighter.h"
+#include "imagecache.h"
+#include "imageutils.h"
+#include "imagevieweritem.h"
 #include "language.h"
 #include "lexer.h"
 #include "literalsearch.h"
@@ -19,16 +22,22 @@
 #include "vaulttreemodel.h"
 #include "vaultutils.h"
 
+#include <QBuffer>
+#include <QClipboard>
 #include <QDir>
+#include <QDropEvent>
+#include <QGuiApplication>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QImage>
+#include <QImageReader>
 #include <QInputMethodEvent>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMimeData>
 #include <QPainter>
 #include <QKeyEvent>
 #include <QLocalServer>
@@ -83,6 +92,64 @@ QByteArray externalThemeJson(const QString &accent, const QString &name = QStrin
                "}\n")
         .arg(name, accent)
         .toUtf8();
+}
+
+QByteArray makeImageBytes(const QByteArray &format, int width = 16, int height = 12,
+                          const QColor &color = QColor(Qt::red))
+{
+    QImage image(width, height, QImage::Format_ARGB32);
+    image.fill(color);
+    QByteArray out;
+    QBuffer buffer(&out);
+    if (!buffer.open(QIODevice::WriteOnly))
+        return {};
+    if (!image.save(&buffer, format.constData()))
+        return {};
+    return out;
+}
+
+QByteArray tinyGifBytes()
+{
+    return QByteArray("GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff"
+                      "!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00"
+                      "\x00\x02\x02D\x01\x00;", 43);
+}
+
+QByteArray simpleTgaBytes()
+{
+    QByteArray bytes(18 + 2 * 2 * 3 + 26, '\0');
+    bytes[2] = 2; // uncompressed true-color
+    bytes[12] = 2;
+    bytes[13] = 0;
+    bytes[14] = 2;
+    bytes[15] = 0;
+    bytes[16] = 24;
+    bytes[17] = 0x20; // top-left origin
+    for (int i = 0; i < 2 * 2; ++i) {
+        bytes[18 + i * 3 + 0] = static_cast<char>(0x20);
+        bytes[18 + i * 3 + 1] = static_cast<char>(0x40);
+        bytes[18 + i * 3 + 2] = static_cast<char>(0x80);
+    }
+    const QByteArray footer("TRUEVISION-XFILE");
+    bytes.replace(18 + 12 + 8, footer.size(), footer);
+    return bytes;
+}
+
+QByteArray hugeJpegHeader()
+{
+    QByteArray bytes = makeImageBytes("JPG", 16, 16);
+    for (int i = 0; i + 10 < bytes.size(); ++i) {
+        const unsigned char a = static_cast<unsigned char>(bytes[i]);
+        const unsigned char b = static_cast<unsigned char>(bytes[i + 1]);
+        if (a == 0xFF && (b == 0xC0 || b == 0xC2)) {
+            bytes[i + 5] = static_cast<char>(20000 >> 8);
+            bytes[i + 6] = static_cast<char>(20000 & 255);
+            bytes[i + 7] = static_cast<char>(20000 >> 8);
+            bytes[i + 8] = static_cast<char>(20000 & 255);
+            break;
+        }
+    }
+    return bytes;
 }
 
 QByteArray readBytes(const QString &path)
@@ -368,6 +435,7 @@ private slots:
     void searchControllerAsyncScanAndCancel();
     void appControllerDocumentFacts();
     void editorItemRevealSelectionAndCharacters();
+    void editorWrappedCursorRowAtHalfWidth();
     void settingsGeometryPersist();
     void vaultTreeFilteringAndExpanding();
     void vaultOperationsAndConflicts();
@@ -401,6 +469,15 @@ private slots:
     void markdownHtmlNestingLimit();
     void qmlPlainTextAndNoNetwork();
     void gitQmlOverlaysSmoke();
+    void imageFormatsLimitsAndSvg();
+    void imageDataUriAndParser();
+    void imageIndexResolutionAndLinks();
+    void imageVaultSaveAndSymlinks();
+    void imageLinkRewrites();
+    void imageCacheAsyncAndLru();
+    void imageSingleFileAndMigration();
+    void imageEditorPaintResizeAndBroken();
+    void imageDisplayAndInputRegression();
 };
 
 void TestMnemora::defaultThemeLoads()
@@ -2123,6 +2200,70 @@ void TestMnemora::editorItemRevealSelectionAndCharacters()
     QCOMPARE(editor.search(), &search);
 }
 
+void TestMnemora::editorWrappedCursorRowAtHalfWidth()
+{
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(QStringLiteral(
+        "Секция с текстом для проверки перехода по заголовку и embed-фрагмента.\n")));
+    EditorItem editor;
+    editor.setDocument(&document);
+    editor.setSize(QSizeF(300, 300));
+    editor.setFontPixelSize(12);
+    editor.setLanguageId(QStringLiteral("markdown"));
+    editor.setPreviewEnabled(true);
+    editor.setLineNumbersVisible(false);
+
+    QFont fixedFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    fixedFont.setStyleHint(QFont::Monospace);
+    fixedFont.setPixelSize(12);
+    const QFontMetricsF fixedMetrics(fixedFont);
+    const qreal lineHeight = std::ceil(fixedMetrics.height() * 1.25);
+    const qreal leftPadding = qMax<qreal>(20.0, 12.0 * 1.75);
+    const QPointF secondRowStart(leftPadding + 1.0,
+                                 16.0 + lineHeight + lineHeight / 2.0);
+    QMouseEvent press(QEvent::MouseButtonPress, secondRowStart, secondRowStart,
+                      secondRowStart, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, secondRowStart, secondRowStart,
+                        secondRowStart, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &release);
+
+    QCOMPARE(editor.cursorLine(), 1);
+    QVERIFY(editor.cursorColumn() > 1);
+    const QRectF caretRect =
+        static_cast<QQuickItem &>(editor).inputMethodQuery(Qt::ImCursorRectangle)
+            .toRectF();
+    const qreal caretTop = caretRect.top();
+    QVERIFY2(caretTop >= 16.0 + lineHeight - 0.5,
+             qPrintable(QStringLiteral("caret row top: %1").arg(caretTop)));
+    QVERIFY2(caretTop <= 16.0 + lineHeight + 0.5,
+             qPrintable(QStringLiteral("caret row top: %1").arg(caretTop)));
+    QVERIFY2(std::abs(caretRect.height() - lineHeight) <= 0.5,
+             qPrintable(QStringLiteral("caret height: %1").arg(caretRect.height())));
+
+    QVERIFY(document.loadSynthetic(QStringLiteral(
+        "intro\n\nСекция с текстом для проверки перехода по заголовку и embed-фрагмента.\n")));
+    editor.setPreviewEnabled(true);
+    editor.setScrollY(0.0);
+    const QPointF renderedSecondRow(leftPadding - 1.0,
+                                    16.0 + 3.0 * lineHeight + lineHeight / 2.0);
+    QMouseEvent renderedPress(QEvent::MouseButtonPress, renderedSecondRow, renderedSecondRow,
+                              renderedSecondRow, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &renderedPress);
+    QMouseEvent renderedRelease(QEvent::MouseButtonRelease, renderedSecondRow, renderedSecondRow,
+                                renderedSecondRow, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &renderedRelease);
+    QCOMPARE(editor.cursorLine(), 3);
+    QVERIFY(editor.cursorColumn() > 1);
+    QVERIFY(editor.cursorColumn() < document.lineText(2).size());
+    const QRectF renderedCaretRect =
+        static_cast<QQuickItem &>(editor).inputMethodQuery(Qt::ImCursorRectangle).toRectF();
+    QVERIFY2(std::abs(renderedCaretRect.top() - (16.0 + 3.0 * lineHeight)) <= 0.5,
+             qPrintable(QStringLiteral("rendered caret top: %1").arg(renderedCaretRect.top())));
+    QVERIFY2(renderedCaretRect.left() <= leftPadding + 1.0,
+             qPrintable(QStringLiteral("rendered caret left: %1").arg(renderedCaretRect.left())));
+}
+
 void TestMnemora::settingsGeometryPersist()
 {
     QTemporaryDir dir;
@@ -2203,17 +2344,18 @@ void TestMnemora::vaultTreeFilteringAndExpanding()
     QCOMPARE(vault.rootName(), QStringLiteral("vault"));
     VaultTreeModel *model = vault.tree();
 
-    QCOMPARE(model->rowCount(), 4);
+    QCOMPARE(model->rowCount(), 5);
     QCOMPARE(model->index(0).data(VaultTreeModel::NameRole).toString(), QStringLiteral("sub"));
     QVERIFY(model->index(0).data(VaultTreeModel::IsDirRole).toBool());
     QCOMPARE(model->index(1).data(VaultTreeModel::NameRole).toString(), QStringLiteral("a.cpp"));
     QCOMPARE(model->index(2).data(VaultTreeModel::NameRole).toString(), QStringLiteral("b.md"));
     QCOMPARE(model->index(3).data(VaultTreeModel::NameRole).toString(), QStringLiteral("link-in.txt"));
     QVERIFY(model->index(3).data(VaultTreeModel::SymlinkRole).toBool());
+    QCOMPARE(model->index(4).data(VaultTreeModel::NameRole).toString(), QStringLiteral("pic.png"));
     QCOMPARE(model->index(0).data(VaultTreeModel::DepthRole).toInt(), 0);
 
     vault.toggleDir(QStringLiteral("sub"));
-    QCOMPARE(model->rowCount(), 5);
+    QCOMPARE(model->rowCount(), 6);
     QCOMPARE(model->index(1).data(VaultTreeModel::NameRole).toString(), QStringLiteral("z.txt"));
     QCOMPARE(model->index(1).data(VaultTreeModel::DepthRole).toInt(), 1);
     QVERIFY(model->index(0).data(VaultTreeModel::ExpandedRole).toBool());
@@ -2221,20 +2363,23 @@ void TestMnemora::vaultTreeFilteringAndExpanding()
     vault.toggleHidden();
     QVERIFY(vault.showHidden());
     bool foundHidden = false;
+    bool foundImage = false;
     for (int row = 0; row < model->rowCount(); ++row) {
         const QString name = model->index(row).data(VaultTreeModel::NameRole).toString();
         if (name == QStringLiteral(".hidden"))
             foundHidden = true;
+        if (name == QStringLiteral("pic.png"))
+            foundImage = true;
         QVERIFY(name != QStringLiteral(".git"));
         QVERIFY(name != QStringLiteral(".obsidian"));
         QVERIFY(name != QStringLiteral(".mnemora"));
-        QVERIFY(name != QStringLiteral("pic.png"));
         QVERIFY(name != QStringLiteral("link-out.txt"));
     }
     QVERIFY(foundHidden);
+    QVERIFY(foundImage);
 
     vault.toggleDir(QStringLiteral("sub"));
-    QCOMPARE(model->rowCount(), 5);
+    QCOMPARE(model->rowCount(), 6);
     QVERIFY(!model->index(0).data(VaultTreeModel::ExpandedRole).toBool());
 }
 
@@ -4442,6 +4587,7 @@ void TestMnemora::gitQmlOverlaysSmoke()
     QVERIFY(writeTextFile(repo + QStringLiteral("/new.txt"), "fresh\n"));
 
     qmlRegisterType<EditorItem>("Mnemora", 1, 0, "Editor");
+    qmlRegisterType<ImageViewerItem>("Mnemora", 1, 0, "ImageViewer");
     qmlRegisterUncreatableType<TextDocument>(
         "Mnemora", 1, 0, "TextDocument",
         QStringLiteral("TextDocument is owned by AppController"));
@@ -4481,6 +4627,13 @@ void TestMnemora::gitQmlOverlaysSmoke()
     engine.load(QUrl(QStringLiteral("qrc:/qml/Main.qml")));
     QVERIFY(!engine.rootObjects().isEmpty());
     QObject *root = engine.rootObjects().first();
+
+    QQuickItem *editorPane = root->findChild<QQuickItem *>(QStringLiteral("editorPane"));
+    QVERIFY(editorPane != nullptr);
+    QVERIFY(editorPane->isVisible());
+    QQuickItem *imageViewerPane = root->findChild<QQuickItem *>(QStringLiteral("imageViewerPane"));
+    QVERIFY(imageViewerPane != nullptr);
+    QVERIFY(!imageViewerPane->isVisible());
 
     QQuickItem *diffOverlay = root->findChild<QQuickItem *>(QStringLiteral("gitDiffOverlay"));
     QVERIFY(diffOverlay != nullptr);
@@ -4540,6 +4693,1099 @@ void TestMnemora::gitQmlOverlaysSmoke()
     QCOMPARE(pushButton->property("iconColor").value<QColor>(), theme.green());
     QVERIFY(QMetaObject::invokeMethod(diffOverlay, "close"));
     QTRY_VERIFY_WITH_TIMEOUT(!diffOverlay->property("visible").toBool(), 5000);
+
+    QVERIFY(writeBytes(repo + QStringLiteral("/pic.png"), makeImageBytes("PNG", 16, 12)));
+    QCOMPARE(controller.openVaultFile(QStringLiteral("pic.png")), 0);
+    QTRY_VERIFY_WITH_TIMEOUT(imageViewerPane->isVisible(), 5000);
+    QVERIFY(!editorPane->isVisible());
+    controller.closeImageViewer();
+    QTRY_VERIFY_WITH_TIMEOUT(!imageViewerPane->isVisible(), 5000);
+    QVERIFY(editorPane->isVisible());
+}
+
+void TestMnemora::imageFormatsLimitsAndSvg()
+{
+    QVERIFY(ImageUtils::isImageName(QStringLiteral("a.png")));
+    QVERIFY(ImageUtils::isImageName(QStringLiteral("a.jpeg")));
+    QVERIFY(ImageUtils::isImageName(QStringLiteral("a.svg")));
+    QVERIFY(ImageUtils::isImageName(QStringLiteral("a.tiff")));
+    QVERIFY(ImageUtils::isImageName(QStringLiteral("a.tga")));
+    QVERIFY(ImageUtils::isImageName(QStringLiteral("a.ico")));
+    for (const QString &bad : {QStringLiteral("a.pdf"), QStringLiteral("a.avif"),
+                               QStringLiteral("a.heic"), QStringLiteral("a.jxl"),
+                               QStringLiteral("a.icns"), QStringLiteral("a.wbmp"),
+                               QStringLiteral("a.pnm"), QStringLiteral("a.xbm"),
+                               QStringLiteral("a.xpm")}) {
+        QVERIFY2(!ImageUtils::isImageName(bad), qPrintable(bad));
+    }
+
+    const QByteArray png = makeImageBytes("PNG", 20, 10);
+    const QByteArray jpeg = makeImageBytes("JPG", 20, 10);
+    const QList<QByteArray> availableFormats = QImageReader::supportedImageFormats();
+    const auto hasFormat = [&availableFormats](const QByteArray &format) {
+        return availableFormats.contains(format);
+    };
+    QVERIFY(!ImageUtils::decodeImage(png, QStringLiteral("png"), false).image.isNull());
+    QVERIFY(!ImageUtils::decodeImage(jpeg, QStringLiteral("jpeg"), false).image.isNull());
+    QVERIFY(!ImageUtils::decodeImage(makeImageBytes("BMP", 20, 10), QStringLiteral("bmp"), false).image.isNull());
+    if (hasFormat("webp")) {
+        QVERIFY(!ImageUtils::decodeImage(makeImageBytes("WEBP", 20, 10),
+                                         QStringLiteral("webp"), false).image.isNull());
+    } else {
+        const ImageUtils::DecodeResult webp = ImageUtils::decodeImage(
+            makeImageBytes("PNG", 4, 4), QStringLiteral("webp"), false);
+        QVERIFY(!webp.ok);
+        QCOMPARE(webp.errorKey, QStringLiteral("image.error.invalid"));
+    }
+    if (hasFormat("tiff")) {
+        const ImageUtils::DecodeResult tiff = ImageUtils::decodeImage(
+            makeImageBytes("TIFF", 20, 10), QStringLiteral("tiff"), false);
+        QVERIFY(tiff.ok);
+    } else {
+        const ImageUtils::DecodeResult tiff = ImageUtils::decodeImage(
+            makeImageBytes("PNG", 4, 4), QStringLiteral("tiff"), false);
+        QVERIFY(!tiff.ok);
+        QCOMPARE(tiff.errorKey, QStringLiteral("image.error.invalid"));
+    }
+    const ImageUtils::DecodeResult gif = ImageUtils::decodeImage(
+        tinyGifBytes(), QStringLiteral("gif"), false);
+    if (hasFormat("gif")) {
+        QVERIFY(gif.ok);
+        QCOMPARE(gif.image.size(), QSize(1, 1));
+    } else {
+        QVERIFY(!gif.ok);
+        QCOMPARE(gif.errorKey, QStringLiteral("image.error.invalid"));
+    }
+    if (hasFormat("tga")) {
+        QVERIFY(ImageUtils::decodeImage(simpleTgaBytes(), QStringLiteral("tga"), false).ok);
+    } else {
+        QVERIFY(!ImageUtils::decodeImage(simpleTgaBytes(), QStringLiteral("tga"), false).ok);
+    }
+    const QByteArray ico = makeImageBytes("ICO", 16, 16);
+    if (!ico.isEmpty() && hasFormat("ico"))
+        QVERIFY(ImageUtils::decodeImage(ico, QStringLiteral("ico"), false).ok);
+    const QByteArray pdf = QByteArray("%PDF-1.4\n1 0 obj\n");
+    const ImageUtils::DecodeResult pdfResult = ImageUtils::decodeImage(pdf, QStringLiteral("pdf"), false);
+    QVERIFY(!pdfResult.ok);
+    QCOMPARE(pdfResult.errorKey, QStringLiteral("image.error.unsupported"));
+
+    const ImageUtils::DecodeResult hugeJpeg = ImageUtils::decodeImage(
+        hugeJpegHeader(), QStringLiteral("jpeg"), false);
+    QVERIFY(!hugeJpeg.ok);
+    QCOMPARE(hugeJpeg.errorKey, QStringLiteral("image.error.too_large_pixels"));
+
+    const QByteArray svg = QByteArray(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\">"
+        "<rect width=\"40\" height=\"20\" fill=\"red\"/></svg>");
+    const ImageUtils::DecodeResult svgResult = ImageUtils::decodeImage(
+        svg, QStringLiteral("svg"), false);
+    QVERIFY(svgResult.ok);
+    QCOMPARE(svgResult.image.size(), QSize(40, 20));
+
+    const QByteArray hugeSvg = QByteArray(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100000\" height=\"100000\">"
+        "<rect width=\"1\" height=\"1\"/></svg>");
+    const ImageUtils::DecodeResult hugeSvgResult = ImageUtils::decodeImage(
+        hugeSvg, QStringLiteral("svg"), false);
+    QVERIFY(!hugeSvgResult.ok);
+    QCOMPARE(hugeSvgResult.errorKey, QStringLiteral("image.error.too_large_pixels"));
+
+    const QList<QByteArray> badSvgs{
+        QByteArray("<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"),
+        QByteArray("<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"bad()\"/>"),
+        QByteArray("<svg xmlns=\"http://www.w3.org/2000/svg\"><foreignObject/></svg>"),
+        QByteArray("<svg xmlns=\"http://www.w3.org/2000/svg\"><image href=\"file:///etc/passwd\"/></svg>"),
+        QByteArray("<svg xmlns=\"http://www.w3.org/2000/svg\"><use href=\"http://evil/x\"/></svg>"),
+        QByteArray("<svg xmlns=\"http://www.w3.org/2000/svg\"><rect style=\"fill:url(http://evil/x)\"/></svg>"),
+        QByteArray("<svg xmlns=\"http://www.w3.org/2000/svg\"><animate attributeName=\"x\"/></svg>"),
+        QByteArray("<!DOCTYPE svg [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]>"
+                   "<svg xmlns=\"http://www.w3.org/2000/svg\">&xxe;</svg>")
+    };
+    for (const QByteArray &bad : badSvgs) {
+        QByteArray sanitized;
+        QVERIFY2(!ImageUtils::sanitizeSvg(bad, &sanitized), bad.constData());
+    }
+
+    int w = 0, h = 0;
+    bool isSize = false;
+    QVERIFY(ImageUtils::parseTitleDisplaySize(QStringLiteral("=300"), &w, &h, &isSize));
+    QVERIFY(isSize);
+    QCOMPARE(w, 300);
+    QCOMPARE(h, 0);
+    QVERIFY(ImageUtils::parseTitleDisplaySize(QStringLiteral("=300x200"), &w, &h, &isSize));
+    QCOMPARE(w, 300);
+    QCOMPARE(h, 200);
+    QVERIFY(!ImageUtils::parseTitleDisplaySize(QStringLiteral("=0"), &w, &h, &isSize));
+    QVERIFY(!ImageUtils::parseTitleDisplaySize(QStringLiteral("=4000"), &w, &h, &isSize));
+    QCOMPARE(ImageUtils::fittedDisplaySize(QSize(4000, 2000), 0, 0), QSize(3200, 1600));
+    QCOMPARE(ImageUtils::fittedDisplaySize(QSize(400, 200), 300, 200), QSize(300, 200));
+}
+
+void TestMnemora::imageDataUriAndParser()
+{
+    const QByteArray png = makeImageBytes("PNG", 12, 8);
+    const QString uri = ImageUtils::makeDataUri(png, QStringLiteral("image/png"));
+    QString mime, format, extension;
+    qint64 encodedLength = 0;
+    QVERIFY(ImageUtils::parseDataUri(uri, &mime, &format, &extension, &encodedLength));
+    QCOMPARE(mime, QStringLiteral("image/png"));
+    QCOMPARE(extension, QStringLiteral("png"));
+    QVERIFY(encodedLength > 0);
+    QByteArray decoded;
+    QVERIFY(ImageUtils::decodeDataUri(uri, &decoded));
+    QCOMPARE(decoded, png);
+    QVERIFY(!ImageUtils::decodeDataUri(QStringLiteral("data:image/png;base64,!!!!"), &decoded));
+    QVERIFY(!ImageUtils::decodeDataUri(QStringLiteral("data:text/html;base64,AAAA"), &decoded));
+    QVERIFY(!ImageUtils::parseDataUri(QStringLiteral("data:image/svg+xml;base64,")
+                                          + QString(ImageUtils::MaxDataUriBase64Bytes + 4, QLatin1Char('A')),
+                                      &mime, &format, &extension, &encodedLength));
+    const QString badSvgUri = ImageUtils::makeDataUri(
+        QByteArray("<svg xmlns=\"http://www.w3.org/2000/svg\"><script>x</script></svg>"),
+        QStringLiteral("image/svg+xml"));
+    QVERIFY(ImageUtils::decodeDataUri(badSvgUri, &decoded));
+    QVERIFY(!ImageUtils::decodeImage(decoded, QStringLiteral("svg"), true).ok);
+
+    const QString text = QStringLiteral(
+        "![[images/schema.png|300x200]]\n"
+        "![[unique.png]]\n"
+        "![Alt](../images/schema.png \"=120\")\n"
+        "![Data](%1 \"=50\")\n"
+        "text ![mid](images/mid.png) after\n").arg(uri);
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(text));
+    MarkdownPreview preview;
+    preview.setDocument(&document);
+    preview.setActive(true);
+    QVERIFY(preview.hasData());
+
+    const auto findImage = [](const QVector<MarkdownRun> &runs, const QString &target) -> const MarkdownRun * {
+        for (const MarkdownRun &run : runs) {
+            if (run.imageKind != MarkdownImageKind::None && run.imageTarget == target)
+                return &run;
+        }
+        return nullptr;
+    };
+    const MarkdownRun *wiki = findImage(preview.line(0).runs, QStringLiteral("images/schema.png"));
+    QVERIFY(wiki);
+    QCOMPARE(wiki->imageKind, MarkdownImageKind::Wiki);
+    QCOMPARE(wiki->imageWidth, 300);
+    QCOMPARE(wiki->imageHeight, 200);
+    const MarkdownRun *unique = findImage(preview.line(1).runs, QStringLiteral("unique.png"));
+    QVERIFY(unique);
+    const MarkdownRun *md = findImage(preview.line(2).runs, QStringLiteral("../images/schema.png"));
+    QVERIFY(md);
+    QCOMPARE(md->text, QStringLiteral("Alt"));
+    QCOMPARE(md->imageWidth, 120);
+    QVERIFY(preview.line(3).runs.size() >= 1);
+    const MarkdownRun &dataRun = preview.line(3).runs.first();
+    QCOMPARE(dataRun.imageKind, MarkdownImageKind::DataUri);
+    QCOMPARE(dataRun.imageMime, QStringLiteral("image/png"));
+    QCOMPARE(dataRun.imageWidth, 50);
+    QVERIFY(dataRun.imageDataLength > 0);
+    QVERIFY(dataRun.imageDataHash != 0);
+    QVERIFY(!dataRun.text.contains(QStringLiteral("base64")));
+    QVERIFY(dataRun.url.isEmpty());
+    const MarkdownRun *mid = findImage(preview.line(4).runs, QStringLiteral("images/mid.png"));
+    QVERIFY(mid);
+    bool beforeText = false, afterText = false;
+    for (const MarkdownRun &run : preview.line(4).runs) {
+        if (run.imageKind == MarkdownImageKind::None && run.text.contains(QStringLiteral("text")))
+            beforeText = true;
+        if (run.imageKind == MarkdownImageKind::None && run.text.contains(QStringLiteral("after")))
+            afterText = true;
+    }
+    QVERIFY(beforeText);
+    QVERIFY(afterText);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root));
+    const QString base64 = uri.mid(uri.indexOf(QLatin1Char(',')) + 1);
+    QVERIFY(writeTextFile(root + QStringLiteral("/note.md"),
+                          QByteArray("visibleword\n") + QByteArray("![D](") + uri.toUtf8()
+                              + QByteArray(")\n")));
+    NoteIndex index;
+    index.setVaultRoot(root);
+    index.startSearch(base64.left(16), false);
+    QTRY_VERIFY_WITH_TIMEOUT(!index.searchRunning(), 4000);
+    QVERIFY(index.searchResults().isEmpty());
+    index.startSearch(QStringLiteral("visibleword"), false);
+    QTRY_VERIFY_WITH_TIMEOUT(!index.searchRunning() && !index.searchResults().isEmpty(), 4000);
+    QCOMPARE(index.searchResults().size(), 1);
+
+    const QByteArray rawBig(ImageUtils::MaxEmbeddedBytes, 'A');
+    const QByteArray bigBase64 = rawBig.toBase64();
+    const QByteArray bigNote = QByteArray("![big](data:image/png;base64,") + bigBase64
+                              + QByteArray(")\nvisibleword\n");
+    QVERIFY(bigNote.size() > TextDocument::LargeFileThresholdBytes);
+    const QString bigNotePath = dir.filePath(QStringLiteral("big.md"));
+    QVERIFY(writeBytes(bigNotePath, bigNote));
+    TextDocument bigDoc;
+    QVERIFY(bigDoc.openFile(bigNotePath).status == TextDocument::OpenStatus::Ok);
+    QVERIFY(bigDoc.isLargeFileMode());
+    QVERIFY(bigDoc.effectiveLengthWithoutDataUris() <= TextDocument::LargeFileThresholdBytes);
+    Settings settings(dir.filePath(QStringLiteral("big-settings.json")));
+    AppController controller(&settings);
+    controller.selectFile(bigNotePath);
+    QVERIFY(controller.editorOpen());
+    QVERIFY(controller.markdownPreviewAvailable());
+    controller.selectFolder(dir.path());
+    index.startSearch(QStringLiteral("visibleword"), false);
+    QTRY_VERIFY_WITH_TIMEOUT(!index.searchRunning(), 4000);
+}
+
+void TestMnemora::imageIndexResolutionAndLinks()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/images")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/folder")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/notes")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/dup")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/dup2")));
+    const QByteArray png = makeImageBytes("PNG", 8, 8);
+    QVERIFY(writeBytes(root + QStringLiteral("/images/schema.png"), png));
+    QVERIFY(writeBytes(root + QStringLiteral("/unique.png"), png));
+    QVERIFY(writeBytes(root + QStringLiteral("/folder/pic.png"), png));
+    QVERIFY(writeBytes(root + QStringLiteral("/dup/a.png"), png));
+    QVERIFY(writeBytes(root + QStringLiteral("/dup2/a.png"), png));
+    QVERIFY(writeBytes(root + QStringLiteral("/notes/note.md"), QByteArray("note\n")));
+    QVERIFY(writeBytes(root + QStringLiteral("/code.cpp"), QByteArray("int x;\n")));
+    QVERIFY(writeBytes(dir.filePath(QStringLiteral("outside.png")), png));
+    QVERIFY(QFile::link(dir.filePath(QStringLiteral("outside.png")),
+                        root + QStringLiteral("/link-out.png")));
+
+    NoteIndex index;
+    index.setVaultRoot(root);
+    QVERIFY(index.resolveImageLink(MarkdownImageKind::Wiki, QStringLiteral("images/schema.png"),
+                                   QStringLiteral("notes/note.md")).relPath
+            == QStringLiteral("images/schema.png"));
+    QVERIFY(index.resolveImageLink(MarkdownImageKind::Wiki, QStringLiteral("unique.png"),
+                                   QStringLiteral("notes/note.md")).relPath
+            == QStringLiteral("unique.png"));
+    QCOMPARE(index.resolveImageLink(MarkdownImageKind::Wiki, QStringLiteral("a.png"),
+                                    QStringLiteral("notes/note.md")).status,
+             NoteIndex::ImageResolutionStatus::Ambiguous);
+    QCOMPARE(index.resolveImageLink(MarkdownImageKind::Wiki, QStringLiteral("missing.png"),
+                                    QStringLiteral("notes/note.md")).status,
+             NoteIndex::ImageResolutionStatus::NotFound);
+    QCOMPARE(index.resolveImageLink(MarkdownImageKind::Wiki, QStringLiteral("../outside.png"),
+                                    QStringLiteral("notes/note.md")).status,
+             NoteIndex::ImageResolutionStatus::Invalid);
+    QCOMPARE(index.resolveImageLink(MarkdownImageKind::Wiki, QStringLiteral("http://x/a.png"),
+                                    QStringLiteral("notes/note.md")).status,
+             NoteIndex::ImageResolutionStatus::Invalid);
+    QCOMPARE(index.resolveImageLink(MarkdownImageKind::Wiki, QStringLiteral("link-out.png"),
+                                    QStringLiteral("notes/note.md")).status,
+             NoteIndex::ImageResolutionStatus::NotFound);
+
+    QVERIFY(index.resolveImageLink(MarkdownImageKind::Markdown, QStringLiteral("../folder/pic.png"),
+                                   QStringLiteral("notes/note.md")).relPath
+            == QStringLiteral("folder/pic.png"));
+    QCOMPARE(index.resolveImageLink(MarkdownImageKind::Markdown, QStringLiteral("../../outside.png"),
+                                    QStringLiteral("notes/note.md")).status,
+             NoteIndex::ImageResolutionStatus::Invalid);
+    QCOMPARE(index.resolveImageLink(MarkdownImageKind::Markdown, QStringLiteral("/etc/x.png"),
+                                    QStringLiteral("notes/note.md")).status,
+             NoteIndex::ImageResolutionStatus::Invalid);
+    QCOMPARE(index.resolveImageLink(MarkdownImageKind::Markdown, QStringLiteral("https://x/a.png"),
+                                    QStringLiteral("notes/note.md")).status,
+             NoteIndex::ImageResolutionStatus::Invalid);
+    QCOMPARE(index.resolveImageLink(MarkdownImageKind::Markdown, QStringLiteral("missing.png"),
+                                    QStringLiteral("notes/note.md")).status,
+             NoteIndex::ImageResolutionStatus::NotFound);
+
+    QCOMPARE(index.quickSwitchFiles(QStringLiteral("code")).size(), 0);
+    QVERIFY(!index.quickSwitchFiles(QStringLiteral("note")).isEmpty());
+    QCOMPARE(index.imageLinkForRel(QStringLiteral("images/schema.png"),
+                                   QStringLiteral("notes/note.md"), 300, 200),
+             QStringLiteral("![[images/schema.png|300x200]]"));
+    QCOMPARE(index.imageLinkForRel(QStringLiteral("unique.png"), QStringLiteral("notes/note.md")),
+             QStringLiteral("![[unique.png]]"));
+
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/.obsidian")));
+    const QByteArray appJson = QByteArray("{\"useMarkdownLinks\": true}\n");
+    QVERIFY(writeBytes(root + QStringLiteral("/.obsidian/app.json"), appJson));
+    index.notifyVaultChanged();
+    QVERIFY(index.preferMarkdownLinks());
+    QCOMPARE(index.imageLinkForRel(QStringLiteral("images/schema.png"),
+                                   QStringLiteral("notes/note.md"), 300, 0),
+             QStringLiteral("![schema.png](../images/schema.png \"=300\")"));
+    QCOMPARE(index.imageLinkForRel(QStringLiteral("images/schema.png"),
+                                   QStringLiteral("notes/note.md"), 0, 0, QStringLiteral("Альт")),
+             QStringLiteral("![Альт](../images/schema.png)"));
+    QCOMPARE(readBytes(root + QStringLiteral("/.obsidian/app.json")), appJson);
+}
+
+void TestMnemora::imageVaultSaveAndSymlinks()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    const QString outside = dir.filePath(QStringLiteral("outside"));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/sub")));
+    QVERIFY(QDir().mkpath(outside));
+    const QByteArray png = makeImageBytes("PNG", 10, 10);
+    VaultController vault;
+    QVERIFY(vault.open(root));
+    QSignalSpy savedSpy(&vault, &VaultController::imageSaved);
+
+    QCOMPARE(vault.saveImageBytes(QStringLiteral("sub"), QStringLiteral("../../evil.png"),
+                                  png, QStringLiteral("png")), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/sub/evil.png")));
+    QVERIFY(!QFileInfo::exists(outside + QStringLiteral("/evil.png")));
+    QCOMPARE(readBytes(root + QStringLiteral("/sub/evil.png")), png);
+    QCOMPARE(savedSpy.count(), 1);
+    QCOMPARE(savedSpy.last().at(0).toString(), QStringLiteral("sub/evil.png"));
+
+    QCOMPARE(vault.saveImageBytes(QStringLiteral("sub"), QStringLiteral("evil.png"),
+                                  png, QStringLiteral("png")), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/sub/evil 1.png")));
+    QCOMPARE(vault.saveImageBytes(QStringLiteral("sub"), QStringLiteral("evil.png"),
+                                  png, QStringLiteral("png")), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/sub/evil 2.png")));
+    QCOMPARE(readBytes(root + QStringLiteral("/sub/evil 1.png")), png);
+
+    QCOMPARE(vault.saveImageBytes(QStringLiteral("sub"), QStringLiteral("bad|name?.png"),
+                                  png, QStringLiteral("png")), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/sub/bad_name_.png")));
+
+    const int before = QDir(root + QStringLiteral("/sub")).entryList(QDir::Files).size();
+    QVERIFY(vault.saveImageBytes(QStringLiteral("sub"), QStringLiteral("broken.png"),
+                                 QByteArray("not an image"), QStringLiteral("png")) != 0);
+    QCOMPARE(QDir(root + QStringLiteral("/sub")).entryList(QDir::Files).size(), before);
+    QVERIFY(vault.saveImageBytes(QStringLiteral("sub"), QStringLiteral("huge.jpg"),
+                                 hugeJpegHeader(), QStringLiteral("jpeg")) != 0);
+    QCOMPARE(QDir(root + QStringLiteral("/sub")).entryList(QDir::Files).size(), before);
+    const QStringList leftovers = QDir(root + QStringLiteral("/sub")).entryList(
+        QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot);
+    for (const QString &entry : leftovers)
+        QVERIFY2(!entry.startsWith(QStringLiteral(".mnemora-tmp-")), qPrintable(entry));
+
+    const QString source = dir.filePath(QStringLiteral("source.png"));
+    QVERIFY(writeBytes(source, png));
+    QCOMPARE(vault.saveImageFromAbsolute(source, QStringLiteral("sub")), 0);
+    QVERIFY(QFileInfo::exists(root + QStringLiteral("/sub/source.png")));
+    QCOMPARE(readBytes(root + QStringLiteral("/sub/source.png")), png);
+
+    QVERIFY(QFile::link(source, dir.filePath(QStringLiteral("source-link.png"))));
+    QVERIFY(vault.saveImageFromAbsolute(dir.filePath(QStringLiteral("source-link.png")),
+                                        QStringLiteral("sub")) != 0);
+    if (QClipboard *clipboard = QGuiApplication::clipboard()) {
+        QImage clipboardImage(4, 4, QImage::Format_ARGB32);
+        clipboardImage.fill(QColor(Qt::blue));
+        clipboard->setImage(clipboardImage);
+        QVERIFY(vault.clipboardHasImage());
+        QCOMPARE(vault.pasteInto(QStringLiteral("sub")), 0);
+        QVERIFY(QFileInfo::exists(root + QStringLiteral("/sub/image.png")));
+        const QByteArray pasted = readBytes(root + QStringLiteral("/sub/image.png"));
+        QVERIFY(pasted.startsWith("\x89PNG\r\n\x1a\n"));
+        clipboard->clear();
+    }
+    QVERIFY(QFile::link(outside, root + QStringLiteral("/out-alias")));
+    QVERIFY(vault.saveImageBytes(QStringLiteral("out-alias"), QStringLiteral("x.png"),
+                                 png, QStringLiteral("png")) != 0);
+    QVERIFY(!QFileInfo::exists(outside + QStringLiteral("/x.png")));
+    QVERIFY(QFile::link(root + QStringLiteral("/sub/evil.png"),
+                        root + QStringLiteral("/image-link.png")));
+    vault.refresh();
+    QStringList names;
+    for (int r = 0; r < vault.tree()->rowCount(); ++r)
+        names.append(vault.tree()->index(r).data(VaultTreeModel::NameRole).toString());
+    QVERIFY(!names.contains(QStringLiteral("image-link.png")));
+    QVERIFY(names.contains(QStringLiteral("sub")));
+}
+
+void TestMnemora::imageLinkRewrites()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/notes")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/images")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/media")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/archive/deep")));
+    const QByteArray png = makeImageBytes("PNG", 8, 8);
+    const QString pic = root + QStringLiteral("/images/pic.png");
+    QVERIFY(writeBytes(pic, png));
+    QVERIFY(writeBytes(root + QStringLiteral("/Note.md"), QByteArray("# Note\n")));
+    const QString note = root + QStringLiteral("/notes/note.md");
+    QVERIFY(writeBytes(note, QByteArray(
+        "![[images/pic.png|300x200]]\n"
+        "![Alt](../images/pic.png \"=120\")\n"
+        "![[Note]] [[Note|alias]]\n")));
+    NoteIndex index;
+    index.setVaultRoot(root);
+
+    const QString movedPic = root + QStringLiteral("/media/pic.png");
+    QVERIFY(QFile::rename(pic, movedPic));
+    QString error;
+    QVERIFY(index.rewriteLinksAfterMove(pic, movedPic, note, false, QString(), nullptr, nullptr));
+    QString content = QString::fromUtf8(readBytes(note));
+    QVERIFY(content.contains(QStringLiteral("![[media/pic.png|300x200]]")));
+    QVERIFY(content.contains(QStringLiteral("![Alt](../media/pic.png \"=120\")")));
+
+    const QString renamedPic = root + QStringLiteral("/media/pic2.png");
+    QVERIFY(QFile::rename(movedPic, renamedPic));
+    QVERIFY(index.rewriteLinksAfterMove(movedPic, renamedPic, note, false, QString(), nullptr, nullptr));
+    content = QString::fromUtf8(readBytes(note));
+    QVERIFY(content.contains(QStringLiteral("![[media/pic2.png|300x200]]")));
+    QVERIFY(content.contains(QStringLiteral("![Alt](../media/pic2.png \"=120\")")));
+
+    const QString movedNote = root + QStringLiteral("/archive/deep/note.md");
+    QVERIFY(QFile::rename(note, movedNote));
+    QVERIFY(index.rewriteLinksAfterMove(note, movedNote, movedNote, false, QString(), nullptr, nullptr));
+    content = QString::fromUtf8(readBytes(movedNote));
+    QVERIFY(content.contains(QStringLiteral("![[media/pic2.png|300x200]]")));
+    QVERIFY(content.contains(QStringLiteral("![Alt](../../media/pic2.png \"=120\")")));
+    QVERIFY(content.contains(QStringLiteral("![[Note]]")));
+}
+
+void TestMnemora::imageCacheAsyncAndLru()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root));
+    const QByteArray redPng = makeImageBytes("PNG", 24, 16, QColor(Qt::red));
+    const QByteArray greenPng = makeImageBytes("PNG", 24, 16, QColor(Qt::green));
+    QVERIFY(writeBytes(root + QStringLiteral("/pic.png"), redPng));
+    ImageUtils::ImageCache cache;
+    cache.setVaultRoot(root);
+    QSignalSpy changedSpy(&cache, &ImageUtils::ImageCache::changed);
+    ImageUtils::ImageRequest request;
+    request.kind = ImageUtils::ImageRequest::Kind::VaultFile;
+    request.relPath = QStringLiteral("pic.png");
+    request.key = ImageUtils::ImageRequest::vaultKey(request.relPath);
+    ImageUtils::ImageResult result = cache.request(request);
+    QCOMPARE(result.state, ImageUtils::ImageResult::State::Loading);
+    QTRY_VERIFY_WITH_TIMEOUT(cache.cachedResult(request.key).state
+                                 == ImageUtils::ImageResult::State::Ready,
+                             4000);
+    result = cache.cachedResult(request.key);
+    QVERIFY(!result.image.isNull());
+    QCOMPARE(result.naturalSize, QSize(24, 16));
+    QVERIFY(changedSpy.count() > 0);
+
+    const QString dataKey = ImageUtils::ImageRequest::dataKey(
+        QStringLiteral("/tmp/note.md"), 10, 100, 12345);
+    ImageUtils::ImageRequest dataRequest;
+    dataRequest.kind = ImageUtils::ImageRequest::Kind::DataUri;
+    dataRequest.key = dataKey;
+    dataRequest.extension = QStringLiteral("png");
+    dataRequest.dataUri = ImageUtils::makeDataUri(greenPng, QStringLiteral("image/png"));
+    cache.request(dataRequest);
+    QTRY_VERIFY_WITH_TIMEOUT(cache.cachedResult(dataKey).state
+                                 == ImageUtils::ImageResult::State::Ready,
+                             4000);
+    QVERIFY(cache.cachedResult(dataKey).image.pixelColor(0, 0).green()
+            > cache.cachedResult(dataKey).image.pixelColor(0, 0).red());
+
+    cache.invalidatePath(QStringLiteral("pic.png"));
+    QVERIFY(!cache.hasKey(request.key));
+    QVERIFY(writeBytes(root + QStringLiteral("/pic.png"), greenPng));
+    QTest::qWait(150);
+    for (int attempt = 0; attempt < 20
+                        && cache.cachedResult(request.key).state != ImageUtils::ImageResult::State::Ready;
+         ++attempt) {
+        if (!cache.hasKey(request.key))
+            cache.request(request);
+        QTest::qWait(100);
+    }
+    QCOMPARE(cache.cachedResult(request.key).state, ImageUtils::ImageResult::State::Ready);
+    QVERIFY(cache.cachedResult(request.key).image.pixelColor(5, 5).green()
+            > cache.cachedResult(request.key).image.pixelColor(5, 5).red());
+
+    cache.invalidateAll();
+    QTest::qWait(100);
+    cache.request(request);
+    QTRY_VERIFY_WITH_TIMEOUT(cache.cachedResult(request.key).state
+                                 == ImageUtils::ImageResult::State::Ready,
+                             4000);
+    QVERIFY(writeBytes(root + QStringLiteral("/pic.png"), redPng));
+    QTRY_VERIFY_WITH_TIMEOUT(!cache.hasKey(request.key), 3000);
+
+    const QString outside = dir.filePath(QStringLiteral("outside.png"));
+    QVERIFY(writeBytes(outside, redPng));
+    QVERIFY(QFile::link(outside, root + QStringLiteral("/link.png")));
+    QTest::qWait(150);
+    ImageUtils::ImageRequest linkRequest;
+    linkRequest.kind = ImageUtils::ImageRequest::Kind::SingleFile;
+    linkRequest.absPath = root + QStringLiteral("/link.png");
+    linkRequest.key = ImageUtils::ImageRequest::fileKey(linkRequest.absPath);
+    linkRequest.extension = QStringLiteral("png");
+    cache.request(linkRequest);
+    QTRY_VERIFY_WITH_TIMEOUT(cache.cachedResult(linkRequest.key).state
+                                 == ImageUtils::ImageResult::State::Error,
+                             4000);
+    QCOMPARE(cache.cachedResult(linkRequest.key).errorKey, QStringLiteral("image.error.security"));
+
+    QVERIFY(ImageUtils::MaxCacheBytes == 64LL * 1024 * 1024);
+    const QByteArray big1 = makeImageBytes("PNG", 3000, 3000, QColor(Qt::blue));
+    const QByteArray big2 = makeImageBytes("PNG", 3000, 3000, QColor(Qt::yellow));
+    QVERIFY(writeBytes(root + QStringLiteral("/big1.png"), big1));
+    QVERIFY(writeBytes(root + QStringLiteral("/big2.png"), big2));
+    QTest::qWait(200);
+    ImageUtils::ImageRequest bigReq1;
+    bigReq1.kind = ImageUtils::ImageRequest::Kind::VaultFile;
+    bigReq1.relPath = QStringLiteral("big1.png");
+    bigReq1.key = ImageUtils::ImageRequest::vaultKey(bigReq1.relPath);
+    ImageUtils::ImageRequest bigReq2 = bigReq1;
+    bigReq2.relPath = QStringLiteral("big2.png");
+    bigReq2.key = ImageUtils::ImageRequest::vaultKey(bigReq2.relPath);
+    cache.request(bigReq1);
+    QTRY_VERIFY_WITH_TIMEOUT(cache.cachedResult(bigReq1.key).state
+                                 == ImageUtils::ImageResult::State::Ready,
+                             8000);
+    cache.request(bigReq2);
+    QTRY_VERIFY_WITH_TIMEOUT(cache.cachedResult(bigReq2.key).state
+                                 == ImageUtils::ImageResult::State::Ready,
+                             8000);
+    QVERIFY(cache.cacheBytes() <= ImageUtils::MaxCacheBytes);
+    QVERIFY(!cache.hasKey(bigReq1.key) || !cache.hasKey(bigReq2.key));
+
+    cache.invalidateAll();
+    QVERIFY(cache.cacheBytes() == 0);
+    QVERIFY(!cache.hasKey(bigReq1.key));
+}
+
+void TestMnemora::imageSingleFileAndMigration()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString work = dir.filePath(QStringLiteral("work"));
+    QVERIFY(QDir().mkpath(work + QStringLiteral("/assets")));
+    const QByteArray png = makeImageBytes("PNG", 10, 10);
+    QVERIFY(writeBytes(work + QStringLiteral("/assets/pic.png"), png));
+    const QString outside = dir.filePath(QStringLiteral("outside.png"));
+    QVERIFY(writeBytes(outside, png));
+    const QString notePath = work + QStringLiteral("/note.md");
+    QVERIFY(writeBytes(notePath, QByteArray("# Single\n\n")));
+    const QString configFile = dir.filePath(QStringLiteral("settings.json"));
+    Settings settings(configFile);
+    AppController controller(&settings);
+    QSignalSpy insertSpy(&controller, &AppController::insertTextRequested);
+    controller.selectFile(notePath);
+    QVERIFY(controller.editorOpen());
+    QVERIFY(controller.insertImageLinkFromPath(work + QStringLiteral("/assets/pic.png")));
+    QCOMPARE(insertSpy.last().at(0).toString(), QStringLiteral("![pic](assets/pic.png)"));
+    QVERIFY(controller.insertImageLinkFromPath(outside));
+    QCOMPARE(insertSpy.last().at(0).toString(), QStringLiteral("![outside](../outside.png)"));
+    QVERIFY(!controller.insertImageLinkFromPath(QStringLiteral("https://example.com/a.png")));
+    QVERIFY(!controller.insertImageLinkFromPath(work + QStringLiteral("/assets/missing.png")));
+    const QString linkPath = work + QStringLiteral("/assets/link.png");
+    QVERIFY(QFile::link(outside, linkPath));
+    QVERIFY(!controller.insertImageLinkFromPath(linkPath));
+
+    QVERIFY(ImageUtils::resolveSingleImagePath(notePath, QStringLiteral("assets/pic.png"), false).ok);
+    QVERIFY(ImageUtils::resolveSingleImagePath(notePath, QStringLiteral("../outside.png"), false).ok);
+    QCOMPARE(ImageUtils::resolveSingleImagePath(notePath, QStringLiteral("/etc/x.png"), false).errorKey,
+             QStringLiteral("image.error.invalid"));
+    QCOMPARE(ImageUtils::resolveSingleImagePath(notePath, QStringLiteral("https://x/a.png"), false).errorKey,
+             QStringLiteral("image.error.invalid"));
+    QCOMPARE(ImageUtils::resolveSingleImagePath(notePath, QStringLiteral("assets/link.png"), false).errorKey,
+             QStringLiteral("image.error.security"));
+    QCOMPARE(ImageUtils::resolveSingleImagePath(notePath, QStringLiteral("assets/missing.png"), false).errorKey,
+             QStringLiteral("image.error.not_found"));
+    QCOMPARE(ImageUtils::resolveSingleImagePath(notePath, QStringLiteral("assets/pic.txt"), false).errorKey,
+             QStringLiteral("image.error.unsupported"));
+
+    QSignalSpy pendingSpy(&controller, &AppController::pendingImageSaveRequested);
+    controller.handleImageData(QByteArray(ImageUtils::MaxEmbeddedBytes + 1, 'x'),
+                               QStringLiteral("big.png"), QStringLiteral("png"));
+    QCOMPARE(controller.errorKey(), QStringLiteral("image.error.too_large_single"));
+    QCOMPARE(pendingSpy.count(), 0);
+
+    controller.handleImageData(png, QStringLiteral("clip.png"), QStringLiteral("png"));
+    QCOMPARE(insertSpy.last().at(0).toString(),
+             QStringLiteral("![clip](%1)").arg(ImageUtils::makeDataUri(png, QStringLiteral("image/png"))));
+    if (QClipboard *clipboard = QGuiApplication::clipboard()) {
+        QImage clipImage(5, 5, QImage::Format_ARGB32);
+        clipImage.fill(QColor(Qt::green));
+        clipboard->setImage(clipImage);
+        controller.handleClipboardImage();
+        QVERIFY(insertSpy.last().at(0).toString().startsWith(
+            QStringLiteral("![image](data:image/png;base64,")));
+        clipboard->clear();
+    }
+
+    const QString vaultRoot = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(vaultRoot + QStringLiteral("/notes")));
+    QVERIFY(QDir().mkpath(vaultRoot + QStringLiteral("/images")));
+    QVERIFY(writeBytes(vaultRoot + QStringLiteral("/images/schema.png"), png));
+    QVERIFY(writeBytes(vaultRoot + QStringLiteral("/notes/note.md"), QByteArray("# Vault\n")));
+    controller.selectFolder(vaultRoot);
+    QCOMPARE(controller.openVaultFile(QStringLiteral("notes/note.md")), 0);
+    QVERIFY(controller.insertImageLinkFromPath(vaultRoot + QStringLiteral("/images/schema.png")));
+    QCOMPARE(insertSpy.last().at(0).toString(), QStringLiteral("![[images/schema.png]]"));
+    QVERIFY(QDir().mkpath(vaultRoot + QStringLiteral("/.obsidian")));
+    QVERIFY(writeBytes(vaultRoot + QStringLiteral("/.obsidian/app.json"),
+                       QByteArray("{\"useMarkdownLinks\": true}\n")));
+    controller.notes()->notifyVaultChanged();
+    QVERIFY(controller.insertImageLinkFromPath(vaultRoot + QStringLiteral("/images/schema.png")));
+    QCOMPARE(insertSpy.last().at(0).toString(), QStringLiteral("![schema.png](../images/schema.png)"));
+}
+
+void TestMnemora::imageEditorPaintResizeAndBroken()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root));
+    const QByteArray png = makeImageBytes("PNG", 16, 12, QColor(Qt::red));
+    QVERIFY(writeBytes(root + QStringLiteral("/pic.png"), png));
+    const QString notePath = root + QStringLiteral("/note.md");
+    QVERIFY(writeBytes(notePath, QByteArray("![[pic.png|120]]\n\n")));
+
+    TextDocument document;
+    QVERIFY(document.openFile(notePath, std::nullopt, root).status
+            == TextDocument::OpenStatus::Ok);
+    NoteIndex index;
+    index.setVaultRoot(root);
+    ImageUtils::ImageCache cache;
+    cache.setVaultRoot(root);
+
+    EditorItem editor;
+    editor.setDocument(&document);
+    editor.setNotes(&index);
+    editor.setImageCache(&cache);
+    editor.setLanguage(LanguageId::Markdown);
+    editor.setPreviewEnabled(true);
+    editor.setLineNumbersVisible(false);
+    editor.setSize(QSizeF(600, 300));
+    QKeyEvent down(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &down);
+
+    const auto paintEditor = [&editor]() {
+        QImage canvas(600, 300, QImage::Format_ARGB32_Premultiplied);
+        canvas.fill(Qt::white);
+        QPainter painter(&canvas);
+        editor.paint(&painter);
+        painter.end();
+        return canvas;
+    };
+
+    paintEditor();
+    const QString key = ImageUtils::ImageRequest::vaultKey(QStringLiteral("pic.png"));
+    QTRY_VERIFY_WITH_TIMEOUT(cache.hasKey(key)
+                                 && cache.cachedResult(key).state
+                                        == ImageUtils::ImageResult::State::Ready,
+                             4000);
+    const QImage painted = paintEditor();
+    bool foundRed = false;
+    int redMaxX = 0;
+    int redMaxY = 0;
+    for (int y = 0; y < painted.height(); ++y) {
+        for (int x = 0; x < painted.width(); ++x) {
+            const QColor c = painted.pixelColor(x, y);
+            if (c.red() > 180 && c.green() < 90) {
+                foundRed = true;
+                redMaxX = qMax(redMaxX, x);
+                redMaxY = qMax(redMaxY, y);
+            }
+        }
+    }
+    QVERIFY(foundRed);
+
+    const QPointF handle(redMaxX - 5.0, redMaxY - 5.0);
+    const QPointF target(handle.x() + 30.0, handle.y());
+    QMouseEvent press(QEvent::MouseButtonPress, handle, handle, handle, Qt::LeftButton,
+                      Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &press);
+    QMouseEvent move(QEvent::MouseMove, target, target, target, Qt::NoButton,
+                     Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &move);
+    QMouseEvent release(QEvent::MouseButtonRelease, target, target, target, Qt::LeftButton,
+                        Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &release);
+    QVERIFY(document.text().contains(QStringLiteral("![[pic.png|150]]")));
+
+    paintEditor();
+    const QPointF imageCenter(redMaxX - 20.0, redMaxY - 20.0);
+    QMouseEvent leftPress(QEvent::MouseButtonPress, imageCenter, imageCenter, imageCenter,
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &leftPress);
+    QMouseEvent leftRelease(QEvent::MouseButtonRelease, imageCenter, imageCenter, imageCenter,
+                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &leftRelease);
+    QVERIFY(editor.contextImageWidth() >= 120);
+    editor.applyContextImageSize(80, 60);
+    QVERIFY(document.text().contains(QStringLiteral("![[pic.png|80x60]]")));
+
+    const QString dataNotePath = root + QStringLiteral("/data.md");
+    const QByteArray dataUri = ImageUtils::makeDataUri(png, QStringLiteral("image/png")).toUtf8();
+    QVERIFY(writeBytes(dataNotePath, QByteArray("![Alt](") + dataUri + QByteArray(")\n\n")));
+    TextDocument dataDoc;
+    QVERIFY(dataDoc.openFile(dataNotePath, std::nullopt, root).status
+            == TextDocument::OpenStatus::Ok);
+    EditorItem dataEditor;
+    dataEditor.setDocument(&dataDoc);
+    dataEditor.setNotes(&index);
+    dataEditor.setImageCache(&cache);
+    dataEditor.setLanguage(LanguageId::Markdown);
+    dataEditor.setPreviewEnabled(true);
+    dataEditor.setLineNumbersVisible(false);
+    dataEditor.setSize(QSizeF(600, 300));
+    QKeyEvent dataDown(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+    QCoreApplication::sendEvent(&dataEditor, &dataDown);
+    int dataRedX = 0, dataRedY = 0;
+    for (int attempt = 0; attempt < 30 && dataRedX == 0; ++attempt) {
+        QImage canvas(600, 300, QImage::Format_ARGB32_Premultiplied);
+        canvas.fill(Qt::white);
+        QPainter painter(&canvas);
+        dataEditor.paint(&painter);
+        painter.end();
+        for (int y = 0; y < canvas.height() && dataRedX == 0; ++y) {
+            for (int x = 0; x < canvas.width(); ++x) {
+                const QColor c = canvas.pixelColor(x, y);
+                if (c.red() > 180 && c.green() < 90) {
+                    dataRedX = x;
+                    dataRedY = y;
+                    break;
+                }
+            }
+        }
+        if (dataRedX == 0)
+            QTest::qWait(50);
+    }
+    QVERIFY(dataRedX > 0);
+    QPointF dataPoint(dataRedX + 2.0, dataRedY + 2.0);
+    QMouseEvent dataLeft(QEvent::MouseButtonPress, dataPoint, dataPoint, dataPoint,
+                         Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&dataEditor, &dataLeft);
+    dataEditor.applyContextImageSize(80, 40);
+    QVERIFY(dataDoc.text().contains(QStringLiteral("\"=80x40\")")));
+    QVERIFY(dataDoc.text().startsWith(QStringLiteral("![Alt](data:image/png;base64,")));
+
+    const QString offscreenPath = root + QStringLiteral("/offscreen.md");
+    QVERIFY(writeBytes(root + QStringLiteral("/pic2.png"), png));
+    QByteArray offscreenText("![[pic.png]]\n\n");
+    for (int i = 0; i < 80; ++i)
+        offscreenText += "\n";
+    offscreenText += "![[pic2.png]]\n";
+    QVERIFY(writeBytes(offscreenPath, offscreenText));
+    TextDocument offscreenDoc;
+    QVERIFY(offscreenDoc.openFile(offscreenPath, std::nullopt, root).status
+            == TextDocument::OpenStatus::Ok);
+    ImageUtils::ImageCache offscreenCache;
+    offscreenCache.setVaultRoot(root);
+    EditorItem offscreenEditor;
+    offscreenEditor.setDocument(&offscreenDoc);
+    offscreenEditor.setNotes(&index);
+    offscreenEditor.setImageCache(&offscreenCache);
+    offscreenEditor.setLanguage(LanguageId::Markdown);
+    offscreenEditor.setPreviewEnabled(true);
+    offscreenEditor.setLineNumbersVisible(false);
+    offscreenEditor.setSize(QSizeF(600, 200));
+    QKeyEvent offscreenDown(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+    QCoreApplication::sendEvent(&offscreenEditor, &offscreenDown);
+    {
+        QImage canvas(600, 200, QImage::Format_ARGB32_Premultiplied);
+        canvas.fill(Qt::white);
+        QPainter painter(&canvas);
+        offscreenEditor.paint(&painter);
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(offscreenCache.hasKey(key), 4000);
+    QTest::qWait(150);
+    QVERIFY(!offscreenCache.hasKey(
+        ImageUtils::ImageRequest::vaultKey(QStringLiteral("pic2.png"))));
+
+    const QString missingPath = root + QStringLiteral("/missing.md");
+    QVERIFY(writeBytes(missingPath, QByteArray("![[missing.png]]\n\n")));
+    TextDocument missingDoc;
+    QVERIFY(missingDoc.openFile(missingPath, std::nullopt, root).status
+            == TextDocument::OpenStatus::Ok);
+    EditorItem missingEditor;
+    missingEditor.setDocument(&missingDoc);
+    missingEditor.setNotes(&index);
+    missingEditor.setImageCache(&cache);
+    missingEditor.setLanguage(LanguageId::Markdown);
+    missingEditor.setPreviewEnabled(true);
+    missingEditor.setLineNumbersVisible(false);
+    missingEditor.setSize(QSizeF(600, 300));
+    QKeyEvent missingDown(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+    QCoreApplication::sendEvent(&missingEditor, &missingDown);
+    QSignalSpy findSpy(&missingEditor, &EditorItem::brokenImageFindRequested);
+    QImage missingCanvas(600, 300, QImage::Format_ARGB32_Premultiplied);
+    missingCanvas.fill(Qt::white);
+    {
+        QPainter painter(&missingCanvas);
+        missingEditor.paint(&painter);
+    }
+    const QPointF findButton(80.0, 80.0);
+    QMouseEvent findPress(QEvent::MouseButtonPress, findButton, findButton, findButton,
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&missingEditor, &findPress);
+    QMouseEvent findRelease(QEvent::MouseButtonRelease, findButton, findButton, findButton,
+                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&missingEditor, &findRelease);
+    QCOMPARE(findSpy.count(), 1);
+}
+
+void TestMnemora::imageDisplayAndInputRegression()
+{
+    const QByteArray legacyTga = simpleTgaBytes().left(18 + 2 * 2 * 3);
+    const ImageUtils::DecodeResult legacyResult =
+        ImageUtils::decodeImage(legacyTga, QStringLiteral("tga"), false);
+    QVERIFY(legacyResult.ok);
+    QCOMPARE(legacyResult.image.size(), QSize(2, 2));
+    QCOMPARE(legacyResult.naturalSize, QSize(2, 2));
+    QCOMPARE(legacyResult.image.pixelColor(0, 0), QColor(0x80, 0x40, 0x20));
+    QVERIFY(ImageUtils::probeImage(legacyTga, QStringLiteral("tga"), false));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("vault"));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/images")));
+    QVERIFY(QDir().mkpath(root + QStringLiteral("/notes")));
+    const QByteArray bigRaw(2 * 1024 * 1024, 'A');
+    const QString bigUri = QStringLiteral("![Big](data:image/png;base64,")
+                           + QString::fromLatin1(bigRaw.toBase64()) + QStringLiteral(")");
+    const QString bigPath = root + QStringLiteral("/notes/big.md");
+    QVERIFY(writeTextFile(bigPath, (QStringLiteral("# Big\n\n") + bigUri
+                                    + QStringLiteral("\n\nvisibleword\n")).toUtf8()));
+    TextDocument bigDoc;
+    QVERIFY(bigDoc.openFile(bigPath, std::nullopt, root).status
+            == TextDocument::OpenStatus::Ok);
+    EditorItem bigEditor;
+    bigEditor.setDocument(&bigDoc);
+    bigEditor.setLanguage(LanguageId::Markdown);
+    bigEditor.setPreviewEnabled(true);
+    bigEditor.setLineNumbersVisible(false);
+    bigEditor.setSize(QSizeF(600, 300));
+    QKeyEvent downOnce(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+    QCoreApplication::sendEvent(&bigEditor, &downOnce);
+    QCoreApplication::sendEvent(&bigEditor, &downOnce);
+    QElapsedTimer displayTimer;
+    displayTimer.start();
+    QImage canvas(600, 300, QImage::Format_ARGB32_Premultiplied);
+    canvas.fill(Qt::white);
+    QPainter painter(&canvas);
+    bigEditor.paint(&painter);
+    painter.end();
+    QVERIFY2(displayTimer.elapsed() < 5000, "large data URI display should not stall");
+    QVERIFY(bigEditor.contentHeight() < 5000.0);
+
+    const QByteArray png = makeImageBytes("PNG", 16, 12);
+    const QString picPath = root + QStringLiteral("/images/pic.png");
+    QVERIFY(writeBytes(picPath, png));
+    const QString notePath = root + QStringLiteral("/notes/note.md");
+    QVERIFY(writeTextFile(notePath, QByteArray("# Note\n\n")));
+
+    TextDocument clipDoc;
+    QVERIFY(clipDoc.loadSynthetic(QStringLiteral("# Clip\n\n")));
+    EditorItem clipEditor;
+    clipEditor.setDocument(&clipDoc);
+    clipEditor.setLanguage(LanguageId::Markdown);
+    clipEditor.setPreviewEnabled(false);
+    clipEditor.setSize(QSizeF(600, 300));
+    if (QClipboard *clipboard = QGuiApplication::clipboard()) {
+        QMimeData *mime = new QMimeData;
+        QImage clipImage(5, 5, QImage::Format_ARGB32);
+        clipImage.fill(Qt::green);
+        mime->setImageData(clipImage);
+        mime->setText(QStringLiteral("https://example.com/a.png"));
+        clipboard->setMimeData(mime);
+        QSignalSpy imageSpy(&clipEditor, &EditorItem::clipboardImagePasteRequested);
+        QKeyEvent paste(QEvent::KeyPress, Qt::Key_V, Qt::ControlModifier);
+        QCoreApplication::sendEvent(&clipEditor, &paste);
+        QCOMPARE(imageSpy.count(), 1);
+        QCOMPARE(clipDoc.text(), QStringLiteral("# Clip\n\n"));
+        clipboard->clear();
+    }
+
+    QMimeData fileMime;
+    fileMime.setUrls({QUrl::fromLocalFile(picPath)});
+    fileMime.setText(picPath);
+    QSignalSpy dropSpy(&clipEditor, &EditorItem::imageFilesDropped);
+    QDropEvent drop(QPointF(10.0, 10.0), Qt::CopyAction, &fileMime, Qt::LeftButton,
+                    Qt::NoModifier);
+    QCoreApplication::sendEvent(&clipEditor, &drop);
+    QCOMPARE(dropSpy.count(), 1);
+    QCOMPARE(dropSpy.last().at(0).toStringList(), QStringList{picPath});
+
+    QMimeData imageMime;
+    QImage droppedImage(4, 4, QImage::Format_ARGB32);
+    droppedImage.fill(Qt::blue);
+    imageMime.setImageData(droppedImage);
+    QSignalSpy bytesSpy(&clipEditor, &EditorItem::imageBytesDropped);
+    QDropEvent imageDrop(QPointF(10.0, 10.0), Qt::CopyAction, &imageMime, Qt::LeftButton,
+                         Qt::NoModifier);
+    QCoreApplication::sendEvent(&clipEditor, &imageDrop);
+    QCOMPARE(bytesSpy.count(), 1);
+    QVERIFY(!bytesSpy.last().at(0).toString().isEmpty());
+
+    Settings settings(dir.filePath(QStringLiteral("settings.json")));
+    AppController controller(&settings);
+    QSignalSpy insertSpy(&controller, &AppController::insertTextRequested);
+    controller.selectFolder(root);
+    QCOMPARE(controller.openVaultFile(QStringLiteral("notes/note.md")), 0);
+    controller.handleImageFilePaths({picPath});
+    QCOMPARE(insertSpy.last().at(0).toString(), QStringLiteral("![[images/pic.png]]"));
+    const QString outsidePath = dir.filePath(QStringLiteral("outside.png"));
+    QVERIFY(writeBytes(outsidePath, png));
+    controller.handleImageFilePaths({outsidePath});
+    QVERIFY(insertSpy.last().at(0).toString().startsWith(
+        QStringLiteral("![outside](data:image/png;base64,")));
+    const QString symlinkPath = root + QStringLiteral("/images/link.png");
+    QVERIFY(QFile::link(picPath, symlinkPath));
+    QVERIFY(!controller.insertImageLinkFromPath(symlinkPath));
+    QCOMPARE(controller.errorKey(), QStringLiteral("image.error.security"));
+    controller.handleImageBase64(QString::fromLatin1(png.toBase64()),
+                                 QStringLiteral("drop.png"), QStringLiteral("png"));
+    QVERIFY(insertSpy.last().at(0).toString().startsWith(
+        QStringLiteral("![drop](data:image/png;base64,")));
+
+    TextDocument htmlDoc;
+    QVERIFY(htmlDoc.loadSynthetic(QStringLiteral(
+        "<div align=\"center\">![[screenshots/rofi.png]]</div>\n\n"
+        "<p align=\"right\">![Alt](screenshots/pic.png \"=120\")</p>\n\n"
+        "<div style=\"text-align: left\">![[screenshots/rofi.png|100]]</div>\n\n"
+        "<p align=\"center\"><img src=\"screenshots/rofi.png\"></p>\n")));
+    MarkdownPreview htmlPreview;
+    htmlPreview.setDocument(&htmlDoc);
+    htmlPreview.setActive(true);
+    auto imageRun = [](const MarkdownLine &line) -> const MarkdownRun * {
+        for (const MarkdownRun &run : line.runs) {
+            if (run.imageKind != MarkdownImageKind::None)
+                return &run;
+        }
+        return nullptr;
+    };
+    QCOMPARE(htmlPreview.line(0).align, 1);
+    const MarkdownRun *centerWiki = imageRun(htmlPreview.line(0));
+    QVERIFY(centerWiki);
+    QCOMPARE(centerWiki->imageKind, MarkdownImageKind::Wiki);
+    QCOMPARE(centerWiki->imageTarget, QStringLiteral("screenshots/rofi.png"));
+    QCOMPARE(htmlPreview.line(2).align, 2);
+    const MarkdownRun *rightMd = imageRun(htmlPreview.line(2));
+    QVERIFY(rightMd);
+    QCOMPARE(rightMd->imageKind, MarkdownImageKind::Markdown);
+    QCOMPARE(rightMd->imageTarget, QStringLiteral("screenshots/pic.png"));
+    QCOMPARE(rightMd->imageWidth, 120);
+    QCOMPARE(htmlPreview.line(4).align, 0);
+    const MarkdownRun *leftWiki = imageRun(htmlPreview.line(4));
+    QVERIFY(leftWiki);
+    QCOMPARE(leftWiki->imageWidth, 100);
+    QVERIFY(imageRun(htmlPreview.line(6)) == nullptr);
+
+    TextDocument inlineDoc;
+    QVERIFY(inlineDoc.loadSynthetic(QStringLiteral(
+        "Text ![[images/pic.png|180]] ![[images/pic.png|60]]\n\n")));
+    NoteIndex inlineIndex;
+    inlineIndex.setVaultRoot(root);
+    ImageUtils::ImageCache inlineCache;
+    inlineCache.setVaultRoot(root);
+    EditorItem inlineEditor;
+    inlineEditor.setDocument(&inlineDoc);
+    inlineEditor.setNotes(&inlineIndex);
+    inlineEditor.setImageCache(&inlineCache);
+    inlineEditor.setLanguage(LanguageId::Markdown);
+    inlineEditor.setPreviewEnabled(true);
+    inlineEditor.setLineNumbersVisible(false);
+    inlineEditor.setFontPixelSize(12);
+    inlineEditor.setSize(QSizeF(260, 600));
+    QKeyEvent inlineDown(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+    QCoreApplication::sendEvent(&inlineEditor, &inlineDown);
+    const QString inlineKey = ImageUtils::ImageRequest::vaultKey(QStringLiteral("images/pic.png"));
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        QImage inlineCanvas(260, 600, QImage::Format_ARGB32_Premultiplied);
+        inlineCanvas.fill(Qt::white);
+        QPainter inlinePainter(&inlineCanvas);
+        inlineEditor.paint(&inlinePainter);
+        inlinePainter.end();
+        if (inlineCache.hasKey(inlineKey)
+            && inlineCache.cachedResult(inlineKey).state == ImageUtils::ImageResult::State::Ready)
+            break;
+        QTest::qWait(50);
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(inlineCache.hasKey(inlineKey), 4000);
+    QVERIFY(inlineEditor.contentHeight() < 300.0);
+    const auto redPixels = [](const QImage &image) {
+        int count = 0;
+        for (int y = 0; y < image.height(); ++y) {
+            for (int x = 0; x < image.width(); ++x) {
+                const QColor c = image.pixelColor(x, y);
+                if (c.red() > 180 && c.green() < 90)
+                    ++count;
+            }
+        }
+        return count;
+    };
+    const auto paintInline = [&](const QSizeF &size) {
+        inlineEditor.setSize(size);
+        QImage img(qMax(1, qRound(size.width())), qMax(1, qRound(size.height())),
+                   QImage::Format_ARGB32_Premultiplied);
+        img.fill(Qt::white);
+        QPainter p(&img);
+        inlineEditor.paint(&p);
+        p.end();
+        return img;
+    };
+    QVERIFY(redPixels(paintInline(QSizeF(260, 600))) > 0);
+    QVERIFY(redPixels(paintInline(QSizeF(160, 400))) > 0);
+    QVERIFY(redPixels(paintInline(QSizeF(420, 500))) > 0);
+
+    ImageViewerItem viewerItem;
+    viewerItem.setImageCacheObject(&inlineCache);
+    viewerItem.setCacheKey(inlineKey);
+    viewerItem.setSize(QSizeF(300, 300));
+    const auto paintViewer = [&](const QSizeF &size) {
+        viewerItem.setSize(size);
+        QImage img(qMax(1, qRound(size.width())), qMax(1, qRound(size.height())),
+                   QImage::Format_ARGB32_Premultiplied);
+        img.fill(Qt::white);
+        QPainter p(&img);
+        viewerItem.paint(&p);
+        p.end();
+        return img;
+    };
+    QVERIFY(redPixels(paintViewer(QSizeF(300, 300))) > 0);
+    QVERIFY(redPixels(paintViewer(QSizeF(120, 200))) > 0);
+    QVERIFY(redPixels(paintViewer(QSizeF(500, 280))) > 0);
+
+    const QString targetPath = root + QStringLiteral("/notes/target.md");
+    QVERIFY(writeTextFile(targetPath, QByteArray("# Target\n")));
+    controller.notes()->notifyVaultChanged();
+    controller.vault()->toggleDir(QStringLiteral("images"));
+    controller.vault()->toggleDir(QStringLiteral("notes"));
+    controller.vault()->copyItem(QStringLiteral("images/pic.png"));
+    if (QClipboard *clipboard = QGuiApplication::clipboard()) {
+        const QMimeData *mime = clipboard->mimeData();
+        QVERIFY(mime && mime->hasUrls());
+        QCOMPARE(mime->urls().first().toLocalFile(), picPath);
+    }
+    TextDocument pasteDoc;
+    QVERIFY(pasteDoc.openFile(notePath, std::nullopt, root).status
+            == TextDocument::OpenStatus::Ok);
+    EditorItem pasteEditor;
+    pasteEditor.setDocument(&pasteDoc);
+    pasteEditor.setNotes(controller.notes());
+    pasteEditor.setImageCache(controller.images());
+    pasteEditor.setLanguage(LanguageId::Markdown);
+    pasteEditor.setPreviewEnabled(false);
+    pasteEditor.setSize(QSizeF(600, 300));
+    QSignalSpy pastedImageSpy(&pasteEditor, &EditorItem::imageFilesPasted);
+    QKeyEvent pasteImage(QEvent::KeyPress, Qt::Key_V, Qt::ControlModifier);
+    QCoreApplication::sendEvent(&pasteEditor, &pasteImage);
+    QCOMPARE(pastedImageSpy.count(), 1);
+    QCOMPARE(pastedImageSpy.last().at(0).toStringList(), QStringList{picPath});
+    controller.vault()->copyItem(QStringLiteral("notes/target.md"));
+    QCoreApplication::sendEvent(&pasteEditor, &pasteImage);
+    QVERIFY(pasteDoc.text().contains(QStringLiteral("[[notes/target]]")));
+
+    QCOMPARE(controller.openVaultFile(QStringLiteral("images/pic.png")), 0);
+    QVERIFY(controller.imageViewerOpen());
+    QCOMPARE(controller.imageViewerTitle(), QStringLiteral("pic.png"));
+    QVERIFY(!controller.imageViewerCacheKey().isEmpty());
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.imageViewerLoading(), 4000);
+    QVERIFY(controller.imageViewerErrorKey().isEmpty());
+    controller.closeImageViewer();
+    QVERIFY(!controller.imageViewerOpen());
+    if (QClipboard *clipboard = QGuiApplication::clipboard())
+        clipboard->clear();
 }
 
 QTEST_MAIN(TestMnemora)

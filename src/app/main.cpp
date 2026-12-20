@@ -1,5 +1,6 @@
 #include "appcontroller.h"
 #include "editoritem.h"
+#include "imagevieweritem.h"
 #include "gitservice.h"
 #include "searchcontroller.h"
 #include "noteindex.h"
@@ -219,6 +220,7 @@ int main(int argc, char **argv)
     QQuickStyle::setStyle(QStringLiteral("Material"));
 
     qmlRegisterType<EditorItem>("Mnemora", 1, 0, "Editor");
+    qmlRegisterType<ImageViewerItem>("Mnemora", 1, 0, "ImageViewer");
     qmlRegisterUncreatableType<TextDocument>("Mnemora", 1, 0, "TextDocument",
                                              QStringLiteral("TextDocument is owned by AppController"));
     qmlRegisterUncreatableType<SearchController>(

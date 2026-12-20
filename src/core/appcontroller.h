@@ -6,6 +6,7 @@
 #include "searchcontroller.h"
 #include "textdocument.h"
 #include "vaultcontroller.h"
+#include "../images/imagecache.h"
 
 #include <QObject>
 #include <QString>
@@ -28,6 +29,7 @@ class AppController : public QObject {
     Q_PROPERTY(NoteIndex *notes READ notes CONSTANT)
     Q_PROPERTY(GitService *git READ git CONSTANT)
     Q_PROPERTY(FileBrowser *picker READ picker CONSTANT)
+    Q_PROPERTY(ImageUtils::ImageCache *images READ images CONSTANT)
     Q_PROPERTY(bool vaultOpen READ vaultOpen NOTIFY selectionChanged)
     Q_PROPERTY(bool pendingVaultOpen READ pendingVaultOpen NOTIFY pendingVaultOpenChanged)
     Q_PROPERTY(bool editorOpen READ editorOpen NOTIFY editorChanged)
@@ -43,6 +45,14 @@ class AppController : public QObject {
     Q_PROPERTY(bool largeFileHighlighting READ largeFileHighlighting NOTIFY documentFactsChanged)
     Q_PROPERTY(bool markdownPreviewAvailable READ markdownPreviewAvailable NOTIFY documentFactsChanged)
     Q_PROPERTY(bool markdownPreview READ markdownPreview NOTIFY previewModeChanged)
+    Q_PROPERTY(bool imageViewerOpen READ imageViewerOpen NOTIFY imageViewerChanged)
+    Q_PROPERTY(QString imageViewerTitle READ imageViewerTitle NOTIFY imageViewerChanged)
+    Q_PROPERTY(QString imageViewerSubtitle READ imageViewerSubtitle NOTIFY imageViewerChanged)
+    Q_PROPERTY(QString imageViewerCacheKey READ imageViewerCacheKey NOTIFY imageViewerChanged)
+    Q_PROPERTY(int imageViewerRevision READ imageViewerRevision NOTIFY imageViewerChanged)
+    Q_PROPERTY(QString imageViewerErrorKey READ imageViewerErrorKey NOTIFY imageViewerChanged)
+    Q_PROPERTY(QString imageViewerErrorDetail READ imageViewerErrorDetail NOTIFY imageViewerChanged)
+    Q_PROPERTY(bool imageViewerLoading READ imageViewerLoading NOTIFY imageViewerChanged)
     Q_PROPERTY(qint64 fileSizeBytes READ fileSizeBytes NOTIFY documentFactsChanged)
     Q_PROPERTY(SearchController *search READ search CONSTANT)
     Q_PROPERTY(bool encodingChoiceVisible READ encodingChoiceVisible NOTIFY encodingChoiceChanged)
@@ -70,6 +80,7 @@ public:
     NoteIndex *notes() const { return m_notes; }
     GitService *git() const { return m_git; }
     FileBrowser *picker() const { return m_picker; }
+    ImageUtils::ImageCache *images() const { return m_images; }
     bool vaultOpen() const { return m_selectedKind == QStringLiteral("folder") && m_vault && m_vault->isOpen(); }
     bool pendingVaultOpen() const { return !m_pendingOpenPath.isEmpty(); }
     bool editorOpen() const
@@ -91,9 +102,19 @@ public:
     {
         return m_document && !m_document->filePath().isEmpty()
                && m_languageId == QStringLiteral("markdown")
-               && !m_document->isLargeFileMode();
+               && (!m_document->isLargeFileMode()
+                   || m_document->effectiveLengthWithoutDataUris()
+                          <= TextDocument::LargeFileThresholdBytes);
     }
     bool markdownPreview() const { return m_markdownPreview && markdownPreviewAvailable(); }
+    bool imageViewerOpen() const { return m_imageViewerOpen; }
+    QString imageViewerTitle() const { return m_imageViewerTitle; }
+    QString imageViewerSubtitle() const { return m_imageViewerSubtitle; }
+    QString imageViewerCacheKey() const { return m_imageViewerKey; }
+    int imageViewerRevision() const { return m_imageViewerRevision; }
+    QString imageViewerErrorKey() const { return m_imageViewerErrorKey; }
+    QString imageViewerErrorDetail() const { return m_imageViewerErrorDetail; }
+    bool imageViewerLoading() const { return m_imageViewerLoading; }
     qint64 fileSizeBytes() const { return m_fileSizeBytes; }
     SearchController *search() const { return m_search; }
     bool encodingChoiceVisible() const { return !m_pendingEncodingPath.isEmpty(); }
@@ -113,12 +134,26 @@ public:
     Q_INVOKABLE int discardPendingVaultFile();
     Q_INVOKABLE void cancelPendingVaultOpen();
     Q_INVOKABLE void closeVaultFile();
+    Q_INVOKABLE void closeImageViewer();
     Q_INVOKABLE void toggleMarkdownPreview();
     Q_INVOKABLE void toggleLargeFileHighlighting();
     Q_INVOKABLE int setNoteIcon(const QString &relPath, const QString &iconName, bool isDir);
     Q_INVOKABLE int createFileFromTemplate(const QString &parentRel, const QString &name,
                                            const QString &templateRel);
     Q_INVOKABLE void reportError(const QString &key, const QString &detail = QString());
+    Q_INVOKABLE QString imageLinkForRel(const QString &relPath) const;
+    Q_INVOKABLE bool insertImageLinkForRel(const QString &relPath);
+    Q_INVOKABLE bool copyImageLinkForRel(const QString &relPath);
+    Q_INVOKABLE bool insertImageLinkFromPath(const QString &path);
+    Q_INVOKABLE QString imageLinkTargetForPath(const QString &path, bool wikilink) const;
+    Q_INVOKABLE void handleImageData(const QByteArray &bytes, const QString &fileName,
+                                     const QString &extension);
+    Q_INVOKABLE void handleClipboardImage();
+    Q_INVOKABLE void handleImageFilePaths(const QStringList &paths);
+    Q_INVOKABLE void handleImageBase64(const QString &base64, const QString &fileName,
+                                       const QString &extension);
+    Q_INVOKABLE bool savePendingImageToFolder(const QString &destDirRel);
+    Q_INVOKABLE void cancelPendingImageSave();
 
     Q_INVOKABLE void confirmEncoding(const QString &encodingId);
     Q_INVOKABLE void cancelEncodingChoice();
@@ -139,7 +174,10 @@ signals:
     void encodingChoiceChanged();
     void pendingVaultOpenChanged();
     void previewModeChanged();
+    void imageViewerChanged();
     void revealLineRequested(int line);
+    void insertTextRequested(const QString &text);
+    void pendingImageSaveRequested();
 
 private:
     static QString localPath(const QString &pathOrUrl);
@@ -155,8 +193,16 @@ private:
     void closeDocumentInternal();
     void buildEncodingChoices();
     void refreshDocumentFacts();
+    bool activeMarkdownNote(QString *noteRelOut = nullptr) const;
+    void offerPendingImage(const QByteArray &bytes, const QString &fileName,
+                           const QString &extension, const QString &sourcePath);
+    void openImageViewer(const QString &absPath, const QString &relPath, bool vaultMode);
+    void requestImageViewerImage();
+    void applyImageViewerResult(const ImageUtils::ImageResult &result);
+    void refreshImageViewerState();
 
     Settings *m_settings = nullptr;
+    ImageUtils::ImageCache *m_images = nullptr;
     TextDocument *m_document = nullptr;
     SearchController *m_search = nullptr;
     VaultController *m_vault = nullptr;
@@ -179,4 +225,22 @@ private:
     QString m_pendingEncodingPath;
     TextCodec::Encoding m_suggestedEncoding = TextCodec::Encoding::Utf8;
     QVariantList m_encodingChoices;
+
+    bool m_pendingImageSave = false;
+    QByteArray m_pendingImageBytes;
+    QString m_pendingImageName;
+    QString m_pendingImageExtension;
+    QString m_pendingImageSourcePath;
+
+    bool m_imageViewerOpen = false;
+    bool m_imageViewerLoading = false;
+    bool m_imageViewerVault = false;
+    QString m_imageViewerTitle;
+    QString m_imageViewerSubtitle;
+    QString m_imageViewerKey;
+    QString m_imageViewerAbsPath;
+    QString m_imageViewerRelPath;
+    QString m_imageViewerErrorKey;
+    QString m_imageViewerErrorDetail;
+    int m_imageViewerRevision = 0;
 };

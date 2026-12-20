@@ -5,6 +5,7 @@
 #include "noteindex.h"
 #include "searchcontroller.h"
 #include "textdocument.h"
+#include "../images/imagecache.h"
 
 #include <QColor>
 #include <QFont>
@@ -35,6 +36,8 @@ class EditorItem : public QQuickPaintedItem {
     Q_PROPERTY(QVariantMap syntaxColors READ syntaxColors WRITE setSyntaxColors NOTIFY syntaxColorsChanged)
     Q_PROPERTY(QVariantMap paletteColors READ paletteColors WRITE setPaletteColors NOTIFY colorsChanged)
     Q_PROPERTY(NoteIndex *notes READ notes WRITE setNotes NOTIFY notesChanged)
+    Q_PROPERTY(QObject *imageCacheObject READ imageCacheObject WRITE setImageCacheObject NOTIFY imageCacheChanged)
+    Q_PROPERTY(QVariantMap imageLabels READ imageLabels WRITE setImageLabels NOTIFY imageLabelsChanged)
     Q_PROPERTY(bool completionActive READ completionActive NOTIFY completionChanged)
     Q_PROPERTY(SearchController *search READ search WRITE setSearch NOTIFY searchChanged)
     Q_PROPERTY(QString fontFamily READ fontFamily WRITE setFontFamily NOTIFY fontChanged)
@@ -46,6 +49,8 @@ class EditorItem : public QQuickPaintedItem {
     Q_PROPERTY(int cursorColumn READ cursorColumn NOTIFY cursorChanged)
     Q_PROPERTY(int selectionLength READ selectionLength NOTIFY cursorChanged)
     Q_PROPERTY(int selectionCharacters READ selectionCharacters NOTIFY cursorChanged)
+    Q_PROPERTY(QRectF caretRect READ caretRect NOTIFY caretRectChanged)
+    Q_PROPERTY(bool caretVisible READ caretVisible NOTIFY caretVisibleChanged)
 
 public:
     explicit EditorItem(QQuickItem *parent = nullptr);
@@ -87,6 +92,12 @@ public:
     void setPaletteColors(const QVariantMap &colors);
     NoteIndex *notes() const { return m_notes; }
     void setNotes(NoteIndex *notes);
+    ImageUtils::ImageCache *imageCache() const { return m_imageCache; }
+    void setImageCache(ImageUtils::ImageCache *cache);
+    QObject *imageCacheObject() const { return m_imageCache; }
+    void setImageCacheObject(QObject *cache);
+    QVariantMap imageLabels() const { return m_imageLabels; }
+    void setImageLabels(const QVariantMap &labels);
     bool completionActive() const { return m_completionActive; }
 
     SearchController *search() const { return m_search; }
@@ -106,6 +117,8 @@ public:
     int cursorColumn() const;
     int selectionLength() const;
     int selectionCharacters() const;
+    QRectF caretRect() const;
+    bool caretVisible() const;
 
     Q_INVOKABLE void focusEditor();
     Q_INVOKABLE void ensureCursorVisible();
@@ -113,8 +126,22 @@ public:
     Q_INVOKABLE QString selectedText() const;
     Q_INVOKABLE void goToLine(int line);
     Q_INVOKABLE void insertTextAtCursor(const QString &text);
+    Q_INVOKABLE void insertTextAtPosition(qreal x, qreal y, const QString &text);
     Q_INVOKABLE void applyWikiCompletion(const QString &text);
     Q_INVOKABLE void cancelCompletion();
+    Q_INVOKABLE int contextImageWidth() const;
+    Q_INVOKABLE int contextImageHeight() const;
+    Q_INVOKABLE QString contextImageTarget() const;
+    Q_INVOKABLE bool contextImageIsWiki() const;
+    Q_INVOKABLE bool contextImageHasError() const;
+    Q_INVOKABLE bool contextImageCanFix() const;
+    Q_INVOKABLE int contextImageLine() const;
+    Q_INVOKABLE int contextImageColumn() const;
+    Q_INVOKABLE int contextImageLength() const;
+    Q_INVOKABLE QString contextImageLinkText() const;
+    Q_INVOKABLE QString contextImageAlt() const;
+    Q_INVOKABLE void replaceContextImageTarget(const QString &newTarget);
+    Q_INVOKABLE void applyContextImageSize(int width, int height);
 
     void paint(QPainter *painter) override;
 
@@ -130,7 +157,16 @@ signals:
     void previewEnabledChanged();
     void lineNumbersVisibleChanged();
     void notesChanged();
+    void imageCacheChanged();
+    void imageLabelsChanged();
     void completionChanged();
+    void clipboardImagePasteRequested();
+    void imageFilesPasted(const QStringList &paths);
+    void imageFilesDropped(const QStringList &paths);
+    void imageBytesDropped(const QString &base64, const QString &fileName,
+                           const QString &extension);
+    void brokenImageFindRequested();
+    void brokenImageFixRequested();
     void noteLinkActivated(const QString &target);
     void completionRequested(const QString &notePart, const QString &headingPart,
                              bool headingMode, const QRectF &cursorRect);
@@ -140,6 +176,8 @@ signals:
     void scrollChanged();
     void layoutChanged();
     void cursorChanged();
+    void caretRectChanged();
+    void caretVisibleChanged();
     void saveRequested();
 
 protected:
@@ -156,6 +194,9 @@ protected:
     void focusOutEvent(QFocusEvent *event) override;
     void inputMethodEvent(QInputMethodEvent *event) override;
     QVariant inputMethodQuery(Qt::InputMethodQuery query) const override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dragMoveEvent(QDragMoveEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
 
 private:
     qreal lineHeight() const { return m_lineHeight; }
@@ -203,13 +244,16 @@ private:
     bool markdownUsable() const;
     void updateMarkdownPreviewState();
     bool lineRenderedNow(int line, const QSet<int> &activeBlocks) const;
-    QSet<int> activeMarkdownBlocks() const;
+    const QSet<int> &activeMarkdownBlocks() const;
     QFont markdownFont(const MarkdownRun &run, int headingLevel, bool forceBold = false) const;
     QColor markdownColor(const MarkdownRun &run, int headingLevel) const;
     QColor paletteRole(const QString &key, const QColor &fallback) const;
     QColor previewRoleColor(int role) const;
     qreal markdownCharWidth() const;
     void invalidateLineLayout() const;
+    void invalidateLineLayoutHeightsOnly() const;
+    void invalidateLineLayoutFromLine(int firstLine) const;
+    void invalidateLineLayoutIfActiveChanged() const;
     void ensureLineLayout() const;
     qreal lineTopOffset(int lineIndex) const;
     qreal lineHeightAt(int lineIndex) const;
@@ -237,16 +281,76 @@ private:
         QString embedExcerpt;
         qreal embedTargetWidth = 0.0;
         qreal embedExcerptWidth = 0.0;
+        bool image = false;
+        QImage imageData;
+        QSize naturalSize;
+        QString imageErrorKey;
+        QString imageErrorDetail;
+        QString imageTarget;
+        bool imageWiki = false;
+        bool imageBroken = false;
+        bool imageCanFind = false;
+        bool imageCanFix = false;
+        bool imageLoading = false;
+        bool imageInvalid = false;
+        qreal imageWidth = 0.0;
+        qreal imageHeight = 0.0;
+        int requestedWidth = 0;
+        int requestedHeight = 0;
     };
     struct MarkdownRowLayout {
         QVector<MarkdownRunLayout> layouts;
         qreal width = 0.0;
+        qreal height = 0.0;
     };
-    QVector<MarkdownRunLayout> layoutMarkdownRuns(const MarkdownLine &line,
-                                                  qreal startX, bool forceBold = false) const;
-    QVector<MarkdownRowLayout> layoutMarkdownRows(const MarkdownLine &line, qreal startX,
-                                                  qreal availableWidth,
-                                                  bool forceBold = false) const;
+    struct CachedPaintRows {
+        qreal viewWidth = -1.0;
+        qreal startX = -1.0;
+        bool requestImages = false;
+        qreal totalHeight = 0.0;
+        QVector<MarkdownRowLayout> rows;
+        QVector<qreal> heights;
+    };
+    struct CachedRawRows {
+        qreal available = -1.0;
+        QVector<QPair<int, int>> rows;
+    };
+    struct ContextImage {
+        bool valid = false;
+        int line = -1;
+        int sourceStart = -1;
+        int sourceLength = 0;
+        MarkdownImageKind kind = MarkdownImageKind::None;
+        QString target;
+        QString linkText;
+        QString alt;
+        int width = 0;
+        int height = 0;
+        bool error = false;
+        bool canResize = false;
+        bool canFix = false;
+        bool wiki = false;
+    };
+    struct ResizeState {
+        bool active = false;
+        int line = -1;
+        int sourceStart = -1;
+        int sourceLength = 0;
+        MarkdownImageKind kind = MarkdownImageKind::None;
+        QString linkText;
+        qreal startMouseX = 0.0;
+        qreal startWidth = 0.0;
+        qreal startHeight = 0.0;
+        int width = 0;
+        int height = 0;
+    };
+    QVector<MarkdownRunLayout> layoutMarkdownRuns(const MarkdownLine &line, int lineIndex,
+                                                  qreal startX, bool forceBold = false,
+                                                  bool requestImages = false) const;
+    QVector<MarkdownRowLayout> layoutMarkdownRows(const MarkdownLine &line, int lineIndex,
+                                                  qreal startX, qreal availableWidth,
+                                                  bool forceBold = false,
+                                                  bool requestImages = false) const;
     void paintMarkdownRuns(QPainter *painter, int lineIndex, const MarkdownLine &line,
                            const QVector<MarkdownRun> &runs,
                            const QVector<MarkdownRunLayout> &layouts,
@@ -264,16 +368,49 @@ private:
     bool tryOpenRawNoteLink(int lineIndex, const QPointF &point);
     bool tryToggleMarkdownTask(int lineIndex, const QPointF &point);
     void updateCompletion();
+    MarkdownRunLayout layoutImageRun(const MarkdownRun &run, int lineIndex, qreal maxWidth,
+                                     bool requestImages) const;
+    bool imageHitAt(const QPointF &point, ContextImage *context, bool *onHandle,
+                    QString *action) const;
+    void drawImageLayout(QPainter *painter, const MarkdownRunLayout &layout,
+                         qreal x, qreal y, qreal rowHeight, int lineIndex) const;
+    QVector<qreal> markdownRowHeights(int lineIndex,
+                                      const QVector<MarkdownRowLayout> &rows) const;
+    int markdownRowIndexAt(int lineIndex, const QVector<MarkdownRowLayout> &rows,
+                           qreal localY, qreal *rowTop = nullptr,
+                           qreal *rowHeight = nullptr) const;
+    void clearHoveredImage();
+    void finishImageResize();
+    QString resizedImageLink(const QString &link, MarkdownImageKind kind,
+                             int width, int height) const;
+    QString rebuiltImageLink(const ContextImage &context, const QString &newTarget) const;
+    void replaceDocumentRange(int line, int column, int length, const QString &text);
 
     mutable bool m_lineLayoutDirty = true;
     mutable int m_lineLayoutCount = -1;
     mutable QVector<qreal> m_lineTops;
     mutable QVector<qreal> m_lineHeights;
+    mutable QHash<int, CachedPaintRows> m_paintRowCache;
+    mutable QHash<int, CachedRawRows> m_rawRowCache;
+    mutable bool m_activeBlocksValid = false;
+    mutable qint64 m_activeBlocksCursor = -1;
+    mutable qint64 m_activeBlocksAnchor = -1;
+    mutable QSet<int> m_activeBlocksCache;
+    mutable QSet<int> m_lineLayoutActiveBlocks;
+    mutable bool m_lineLayoutHadPreview = false;
+    mutable int m_lineLayoutDirtyFrom = 0;
+    qint64 m_pendingInvalidatedOffset = -1;
     QPointer<TextDocument> m_document;
     QPointer<SearchController> m_search;
     Highlighter *m_highlighter = nullptr;
     MarkdownPreview *m_markdownPreview = nullptr;
     NoteIndex *m_notes = nullptr;
+    ImageUtils::ImageCache *m_imageCache = nullptr;
+    QVariantMap m_imageLabels;
+    mutable ContextImage m_contextImage;
+    ResizeState m_resize;
+    int m_hoverImageLine = -1;
+    int m_hoverImageSourceStart = -1;
     QHash<QString, QColor> m_paletteColors;
     QVariantMap m_paletteColorsMap;
     bool m_completionActive = false;
@@ -305,6 +442,8 @@ private:
     int m_fontPixelSize = 15;
     qreal m_lineHeight = 24.0;
     qreal m_ascent = 15.0;
+    qreal m_markdownCharWidth = 8.0;
+    qreal m_headingHeights[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
 
     qint64 m_cursor = 0;
     qint64 m_anchor = 0;

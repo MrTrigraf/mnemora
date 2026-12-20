@@ -13,6 +13,8 @@ FocusScope {
     property bool dragFolder: false
     property real dragX: 0
     property real dragY: 0
+    property real dragSceneX: 0
+    property real dragSceneY: 0
     property bool dragging: false
     property string dropTargetRel: ""
     property string dragExpandPending: ""
@@ -29,16 +31,23 @@ FocusScope {
     readonly property var vault: controller.vault
     readonly property int rowInset: 6
     readonly property bool treeFocused: mode === 0 && list.activeFocus
-    readonly property string openRelPath: controller.document && controller.document.filePath.length > 0
-                                      ? vault.relativePath(controller.document.filePath) : ""
+    readonly property string openRelPath: controller.imageViewerOpen && controller.vaultOpen
+                                      ? controller.imageViewerSubtitle
+                                      : (controller.document && controller.document.filePath.length > 0
+                                         ? vault.relativePath(controller.document.filePath) : "")
 
     signal backRequested()
     signal nameDialogRequested(string mode, string targetRel, string initialText)
     signal moveDialogRequested(string targetRel)
     signal templateDialogRequested(string parentRel)
     signal iconDialogRequested(string relPath, bool isDir)
+    signal imageDroppedOutside(string relPath, real sceneX, real sceneY)
     signal hideRequested()
     signal done()
+
+    function isImagePath(relPath) {
+        return /\.(png|jpe?g|webp|gif|bmp|svg|tiff?|tga|ico)$/i.test(String(relPath))
+    }
 
     function takeFocus() {
         if (mode === 0) {
@@ -258,7 +267,7 @@ FocusScope {
 
     Shortcut {
         sequence: "Ctrl+V"
-        enabled: root.treeFocused && !root.blocked && vault.hasClipboard
+        enabled: root.treeFocused && !root.blocked && (vault.hasClipboard || vault.clipboardHasImage)
         onActivated: root.pasteSelectedTarget()
     }
 
@@ -376,6 +385,14 @@ FocusScope {
                     } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                         if (row >= 0)
                             root.activateRow(row)
+                    } else if (event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
+                        if (list.count > 0) {
+                            const next = event.key === Qt.Key_Up
+                                    ? Math.max(0, row - 1)
+                                    : Math.min(list.count - 1, row + 1)
+                            list.currentIndex = next
+                            list.positionViewAtIndex(next, ListView.Contain)
+                        }
                     } else if (event.key === Qt.Key_Home) {
                         if (list.count > 0)
                             list.currentIndex = 0
@@ -535,8 +552,11 @@ FocusScope {
                             }
                             if (moved) {
                                 var p = mapToItem(listArea, mouse.x, mouse.y)
+                                var scene = mapToItem(null, mouse.x, mouse.y)
                                 root.dragX = p.x
                                 root.dragY = p.y
+                                root.dragSceneX = scene.x
+                                root.dragSceneY = scene.y
                                 root.updateDragTarget(root.targetDirAtListPoint(p.x, p.y))
                             }
                         }
@@ -547,6 +567,12 @@ FocusScope {
                             pressedLeft = false
                             if (moved) {
                                 var p = mapToItem(listArea, mouse.x, mouse.y)
+                                var inside = p.x >= 0 && p.y >= 0
+                                        && p.x <= listArea.width && p.y <= listArea.height
+                                if (!inside && root.isImagePath(rowDelegate.relPath)) {
+                                    var scene = mapToItem(null, mouse.x, mouse.y)
+                                    root.imageDroppedOutside(rowDelegate.relPath, scene.x, scene.y)
+                                }
                                 root.finishDrag(p.x, p.y)
                             } else if (mouse.button === Qt.LeftButton) {
                                 root.activateRow(rowDelegate.index)
@@ -869,8 +895,11 @@ FocusScope {
                 acceptedButtons: Qt.LeftButton
 
                 onPositionChanged: function(mouse) {
+                    var scene = mapToItem(null, mouse.x, mouse.y)
                     root.dragX = mouse.x
                     root.dragY = mouse.y
+                    root.dragSceneX = scene.x
+                    root.dragSceneY = scene.y
                     root.updateDragTarget(root.targetDirAtListPoint(mouse.x, mouse.y))
                 }
 
@@ -917,40 +946,6 @@ FocusScope {
                 }
             }
 
-        }
-    }
-
-    Rectangle {
-        id: dragProxy
-        visible: root.dragging
-        x: Math.max(0, Math.min(root.width - width, root.dragX + 12))
-        y: Math.max(0, Math.min(root.height - height, root.dragY + 12))
-        width: proxyRow.implicitWidth + 20
-        height: Math.round(theme.textSize * 2)
-        radius: Math.min(3, theme.radius)
-        color: theme.tint(theme.accent, 0.3)
-        z: 50
-
-        Row {
-            id: proxyRow
-            anchors.centerIn: parent
-            spacing: 7
-
-            LineIcon {
-                anchors.verticalCenter: parent.verticalCenter
-                width: 15
-                height: 15
-                name: root.dragFolder ? "folder" : "file"
-                color: theme.accent
-            }
-
-            Text {
-                anchors.verticalCenter: parent.verticalCenter
-                text: root.dragName
-                textFormat: Text.PlainText
-                color: theme.brightForeground
-                font.pixelSize: theme.textSize
-            }
         }
     }
 

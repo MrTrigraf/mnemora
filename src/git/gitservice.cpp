@@ -135,7 +135,7 @@ void GitService::setVaultRoot(const QString &rootPath)
     resetForVault();
     m_vaultRoot = clean;
     if (!m_vaultRoot.isEmpty())
-        scheduleStatusRefresh(0);
+        scheduleStatusRefresh(150);
 }
 
 void GitService::resetForVault()

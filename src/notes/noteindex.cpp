@@ -2,6 +2,7 @@
 #include "encoding.h"
 #include "fileio.h"
 #include "vaultutils.h"
+#include "../images/imageutils.h"
 
 #include <QCollator>
 #include <QDateTime>
@@ -10,14 +11,29 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QMetaObject>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
 #include <QThreadPool>
+#include <QUrl>
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <sys/stat.h>
+
+struct NoteSearchCacheEntry {
+    qint64 mtimeNs = -1;
+    qint64 size = -1;
+    QStringList lines;
+};
+
+struct NoteSearchCache {
+    QMutex mutex;
+    QHash<QString, NoteSearchCacheEntry> entries;
+};
 
 namespace {
 
@@ -84,12 +100,55 @@ QString cleanTarget(const QString &target)
     return text;
 }
 
+QString maskDataUris(const QString &text)
+{
+    if (!text.contains(QStringLiteral("data:"), Qt::CaseInsensitive))
+        return text;
+    QString out = text;
+    int pos = 0;
+    while (pos < out.size()) {
+        const int dataAt = out.indexOf(QStringLiteral("data:"), pos, Qt::CaseInsensitive);
+        if (dataAt < 0)
+            break;
+        const int comma = out.indexOf(QLatin1Char(','), dataAt);
+        if (comma < 0)
+            break;
+        if (!out.mid(dataAt, comma - dataAt).contains(QStringLiteral(";base64"),
+                                                      Qt::CaseInsensitive)) {
+            pos = comma + 1;
+            continue;
+        }
+        int end = comma + 1;
+        while (end < out.size()) {
+            const QChar c = out.at(end);
+            if (!(c.isLetterOrNumber() || c == QLatin1Char('+') || c == QLatin1Char('/')
+                  || c == QLatin1Char('='))) {
+                break;
+            }
+            out[end] = QChar(0xFFFC);
+            ++end;
+        }
+        pos = end > comma + 1 ? end : comma + 1;
+    }
+    return out;
+}
+
+QString displayWithoutDataUris(const QString &text)
+{
+    QString out = maskDataUris(text);
+    out.replace(QChar(0xFFFC), QLatin1Char(' '));
+    out = out.simplified();
+    if (out.size() > 240)
+        out = out.left(239) + QStringLiteral("\u2026");
+    return out;
+}
+
 QString maskUrls(const QString &text)
 {
     static const QRegularExpression urlRe(QStringLiteral("[A-Za-z][A-Za-z0-9+.-]*://\\S+"));
-    QString out = text;
+    QString out = maskDataUris(text);
     QVector<QPair<int, int>> spans;
-    auto it = urlRe.globalMatch(text);
+    auto it = urlRe.globalMatch(out);
     while (it.hasNext()) {
         const auto match = it.next();
         spans.append({match.capturedStart(0), match.capturedLength(0)});
@@ -500,7 +559,7 @@ bool rewriteFrontmatterIcon(QString *text, const QString &iconName, QString *err
 } // namespace
 
 NoteIndex::NoteIndex(QObject *parent)
-    : QObject(parent)
+    : QObject(parent), m_searchCache(std::make_shared<NoteSearchCache>())
 {
     m_searchTimer.setSingleShot(true);
     m_searchTimer.setInterval(150);
@@ -531,9 +590,18 @@ void NoteIndex::setVaultRoot(const QString &rootAbs)
     m_root = clean;
     m_noteRelsCached = false;
     m_filesCached = false;
+    m_imageRelsCached = false;
+    m_imageRels.clear();
+    m_imageSet.clear();
+    m_imagesByName.clear();
+    m_preferMarkdownCached = false;
     m_folderIconsCached = false;
     m_folderIconsMtime = -1;
     m_noteIcons.clear();
+    if (m_searchCache) {
+        QMutexLocker locker(&m_searchCache->mutex);
+        m_searchCache->entries.clear();
+    }
     clearSearchState();
     emitChanged();
 }
@@ -550,9 +618,19 @@ void NoteIndex::notifyVaultChanged()
 {
     m_noteRelsCached = false;
     m_filesCached = false;
+    m_imageRelsCached = false;
+    m_imageRels.clear();
+    m_imageSet.clear();
+    m_imagesByName.clear();
+    m_preferMarkdownCached = false;
     m_folderIconsCached = false;
     m_folderIconsMtime = -1;
     m_noteIcons.clear();
+    emitChanged();
+}
+
+void NoteIndex::notifyContentChanged()
+{
     emitChanged();
 }
 
@@ -681,6 +759,249 @@ QVector<QString> NoteIndex::allTextFiles() const
     return m_files;
 }
 
+void NoteIndex::collectImageFiles(const QString &relDir, QVector<QString> *out) const
+{
+    if (m_root.isEmpty() || !out)
+        return;
+    constexpr int MaxDepth = 64;
+    constexpr int MaxEntries = 100000;
+    bool ok = false;
+    const QString startRel = VaultUtils::cleanRelPath(relDir, &ok);
+    if (!ok)
+        return;
+    std::function<void(const QString &, int)> scan = [&](const QString &rel, int depth) {
+        if (depth > MaxDepth || out->size() >= MaxEntries)
+            return;
+        QVector<VaultUtils::DirEntry> entries;
+        if (!VaultUtils::listDirectoryInsideRoot(m_root, rel, &entries))
+            return;
+        std::sort(entries.begin(), entries.end(),
+                  [](const VaultUtils::DirEntry &a, const VaultUtils::DirEntry &b) {
+                      return QString::compare(a.name, b.name, Qt::CaseInsensitive) < 0;
+                  });
+        for (const VaultUtils::DirEntry &entry : entries) {
+            if (out->size() >= MaxEntries)
+                return;
+            if (VaultUtils::isAlwaysHiddenName(entry.name))
+                continue;
+            if (entry.name.startsWith(QLatin1Char('.')) && !m_showHidden)
+                continue;
+            if (entry.isSymlink)
+                continue;
+            const QString childRel = rel.isEmpty() ? entry.name
+                                                   : rel + QLatin1Char('/') + entry.name;
+            if (entry.isDir) {
+                scan(childRel, depth + 1);
+                continue;
+            }
+            if (entry.isRegular && ImageUtils::isImageName(entry.name))
+                out->append(childRel);
+        }
+    };
+    scan(startRel, 0);
+}
+
+QStringList NoteIndex::imageRels() const
+{
+    if (!m_imageRelsCached) {
+        QVector<QString> collected;
+        if (!m_root.isEmpty())
+            collectImageFiles(QString(), &collected);
+        QStringList rels;
+        rels.reserve(collected.size());
+        for (const QString &rel : collected)
+            rels.append(rel);
+        std::sort(rels.begin(), rels.end(), [](const QString &a, const QString &b) {
+            const int c = QString::compare(a, b, Qt::CaseInsensitive);
+            return c == 0 ? a < b : c < 0;
+        });
+        m_imageRels = rels;
+        m_imageSet.clear();
+        m_imagesByName.clear();
+        for (const QString &rel : rels) {
+            m_imageSet.insert(rel);
+            m_imagesByName[baseNameOfRel(rel).toLower()].append(rel);
+        }
+        m_imageRelsCached = true;
+    }
+    return m_imageRels;
+}
+
+void NoteIndex::ensureImageIndex() const
+{
+    if (!m_imageRelsCached)
+        (void)imageRels();
+}
+
+bool NoteIndex::preferMarkdownLinks() const
+{
+    if (m_preferMarkdownCached)
+        return m_preferMarkdownLinks;
+    bool result = false;
+    if (!m_root.isEmpty()) {
+        QByteArray bytes;
+        if (VaultUtils::readFileInsideRoot(m_root, QStringLiteral(".obsidian/app.json"),
+                                           VaultUtils::MaxControlFileBytes, &bytes)
+            == VaultUtils::RootReadStatus::Ok) {
+            const QJsonDocument document = QJsonDocument::fromJson(bytes);
+            if (document.isObject())
+                result = document.object().value(QStringLiteral("useMarkdownLinks")).toBool(false);
+        }
+    }
+    m_preferMarkdownLinks = result;
+    m_preferMarkdownCached = true;
+    return result;
+}
+
+QString NoteIndex::relativePathBetween(const QString &fromDirRel, const QString &toRel) const
+{
+    const QStringList fromParts = fromDirRel.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    const QStringList toParts = toRel.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    int common = 0;
+    while (common < fromParts.size() && common < toParts.size()
+           && fromParts.at(common) == toParts.at(common)) {
+        ++common;
+    }
+    QStringList result;
+    for (int i = common; i < fromParts.size(); ++i)
+        result.append(QStringLiteral(".."));
+    for (int i = common; i < toParts.size(); ++i)
+        result.append(toParts.at(i));
+    return result.isEmpty() ? QStringLiteral(".") : result.join(QLatin1Char('/'));
+}
+
+QString NoteIndex::imageLinkForRel(const QString &imageRel, const QString &noteRel,
+                                   int width, int height, const QString &alt) const
+{
+    const QString clean = VaultUtils::cleanRelPath(imageRel);
+    if (clean.isEmpty())
+        return {};
+    const bool validSize = width > 0 && ImageUtils::validateDisplaySize(width, height);
+    if (preferMarkdownLinks()) {
+        const QString relative = relativePathBetween(parentOfRel(noteRel), clean);
+        const QByteArray dest = QUrl::toPercentEncoding(relative, "/-._~");
+        QString altText = alt.trimmed();
+        if (altText.isEmpty())
+            altText = baseNameOfRel(clean);
+        altText.replace(QLatin1Char(']'), QStringLiteral("\\]"));
+        altText.replace(QLatin1Char('\n'), QLatin1Char(' '));
+        QString link = QStringLiteral("![") + altText + QStringLiteral("](")
+                       + QString::fromLatin1(dest);
+        if (validSize)
+            link += QStringLiteral(" \"") + ImageUtils::formatTitleDisplaySize(width, height)
+                    + QLatin1Char('"');
+        link += QLatin1Char(')');
+        return link;
+    }
+    QString link = QStringLiteral("![[") + clean;
+    if (validSize) {
+        link += QLatin1Char('|');
+        link += height > 0 ? QStringLiteral("%1x%2").arg(width).arg(height)
+                           : QString::number(width);
+    }
+    link += QStringLiteral("]]");
+    return link;
+}
+
+NoteIndex::ImageResolution NoteIndex::resolveImageLink(MarkdownImageKind kind,
+                                                       const QString &target,
+                                                       const QString &fromRelPath) const
+{
+    ImageResolution result;
+    if (kind == MarkdownImageKind::DataUri) {
+        result.status = ImageResolutionStatus::Ok;
+        return result;
+    }
+    if (m_root.isEmpty()) {
+        result.status = ImageResolutionStatus::Invalid;
+        result.errorKey = QStringLiteral("image.error.invalid");
+        return result;
+    }
+    ensureImageIndex();
+    QString raw = target.trimmed();
+    if (kind == MarkdownImageKind::Markdown) {
+        raw = QUrl::fromPercentEncoding(raw.toUtf8());
+        raw.replace(QStringLiteral("\\"), QStringLiteral("/"));
+    } else {
+        raw.replace(QStringLiteral("\\"), QStringLiteral("/"));
+    }
+    if (raw.isEmpty() || raw.contains(QChar(0)) || raw.startsWith(QLatin1Char('/'))
+        || raw.contains(QStringLiteral("://"))
+        || QRegularExpression(QStringLiteral("^[A-Za-z][A-Za-z0-9+.-]*:"))
+               .match(raw).hasMatch()) {
+        result.status = ImageResolutionStatus::Invalid;
+        result.errorKey = QStringLiteral("image.error.invalid");
+        return result;
+    }
+
+    if (kind == MarkdownImageKind::Wiki) {
+        if (!ImageUtils::isImageName(raw)) {
+            result.status = ImageResolutionStatus::Unsupported;
+            result.errorKey = QStringLiteral("image.error.unsupported");
+            return result;
+        }
+        while (raw.startsWith(QStringLiteral("./")))
+            raw.remove(0, 2);
+        const QString lexical = QDir::cleanPath(raw);
+        if (lexical == QStringLiteral("..") || lexical.startsWith(QStringLiteral("../"))) {
+            result.status = ImageResolutionStatus::Invalid;
+            result.errorKey = QStringLiteral("image.error.invalid");
+            return result;
+        }
+        bool ok = false;
+        const QString clean = VaultUtils::cleanRelPath(raw, &ok);
+        if (ok && !clean.isEmpty() && m_imageSet.contains(clean)) {
+            result.status = ImageResolutionStatus::Ok;
+            result.relPath = clean;
+            return result;
+        }
+        const QString base = baseNameOfRel(raw).toLower();
+        const QStringList matches = m_imagesByName.value(base);
+        if (matches.size() == 1) {
+            result.status = ImageResolutionStatus::Ok;
+            result.relPath = matches.first();
+        } else if (matches.size() > 1) {
+            result.status = ImageResolutionStatus::Ambiguous;
+            result.errorKey = QStringLiteral("image.error.ambiguous");
+        } else {
+            result.status = ImageResolutionStatus::NotFound;
+            result.errorKey = QStringLiteral("image.error.not_found");
+        }
+        return result;
+    }
+
+    // Markdown relative link: resolve from the note folder, and only inside vault.
+    if (!ImageUtils::isImageName(raw)) {
+        result.status = ImageResolutionStatus::Unsupported;
+        result.errorKey = QStringLiteral("image.error.unsupported");
+        return result;
+    }
+    const QString parent = parentOfRel(fromRelPath);
+    QString candidate = parent.isEmpty() ? raw : parent + QLatin1Char('/') + raw;
+    candidate = QDir::cleanPath(candidate);
+    if (candidate == QStringLiteral("..") || candidate.startsWith(QStringLiteral("../"))
+        || candidate.startsWith(QLatin1Char('/'))) {
+        result.status = ImageResolutionStatus::Invalid;
+        result.errorKey = QStringLiteral("image.error.invalid");
+        return result;
+    }
+    bool ok = false;
+    const QString clean = VaultUtils::cleanRelPath(candidate, &ok);
+    if (!ok || clean.isEmpty()) {
+        result.status = ImageResolutionStatus::Invalid;
+        result.errorKey = QStringLiteral("image.error.invalid");
+        return result;
+    }
+    if (m_imageSet.contains(clean)) {
+        result.status = ImageResolutionStatus::Ok;
+        result.relPath = clean;
+    } else {
+        result.status = ImageResolutionStatus::NotFound;
+        result.errorKey = QStringLiteral("image.error.not_found");
+    }
+    return result;
+}
+
 QString NoteIndex::resolveWikiTarget(const QString &target, const QString &fromRelPath) const
 {
     const QString clean = cleanTarget(target);
@@ -760,7 +1081,7 @@ QVariantList NoteIndex::quickSwitchFiles(const QString &query) const
         int score;
     };
     QVector<Entry> entries;
-    for (const QString &rel : allTextFiles()) {
+    for (const QString &rel : noteRels()) {
         const QString name = baseNameOfRel(rel);
         const bool nameStarts = name.startsWith(needle, Qt::CaseInsensitive);
         const bool nameContains = name.contains(needle, Qt::CaseInsensitive);
@@ -921,7 +1242,7 @@ QVariantList NoteIndex::backlinksForPath(const QString &absPath) const
             const QString content = lines.at(i).content;
             if (fence.feed(content))
                 continue;
-            const QString masked = maskInlineCode(content);
+            const QString masked = maskDataUris(maskInlineCode(content));
             auto it = linkRe.globalMatch(masked);
             while (it.hasNext()) {
                 const auto match = it.next();
@@ -943,7 +1264,7 @@ QVariantList NoteIndex::backlinksForPath(const QString &absPath) const
                 const QString parent = parentOfRel(sourceRel);
                 map.insert(QStringLiteral("path"), parent.isEmpty() ? QStringLiteral(".") : parent);
                 map.insert(QStringLiteral("line"), i + 1);
-                map.insert(QStringLiteral("snippet"), content.trimmed());
+                map.insert(QStringLiteral("snippet"), displayWithoutDataUris(content));
                 result.append(map);
             }
         }
@@ -1124,7 +1445,7 @@ QVariantList NoteIndex::tagMatches(const QString &tag) const
                 }
             }
             if (matched)
-                addHit(i, content);
+                addHit(i, displayWithoutDataUris(content));
         }
     }
     return result;
@@ -1495,6 +1816,7 @@ QString NoteIndex::embedExcerptForTarget(const QString &target,
                || text.startsWith(QStringLiteral("- ")) || text.startsWith(QStringLiteral("* ")))
             text = text.mid(text.startsWith(QStringLiteral("- ")) || text.startsWith(QStringLiteral("* "))
                                 ? 2 : 1).trimmed();
+        text = displayWithoutDataUris(text);
         if (text.isEmpty())
             continue;
         if (text.size() > 120)
@@ -1576,29 +1898,80 @@ void NoteIndex::startSearchTask()
     QStringList files;
     for (const QString &rel : allTextFiles()) {
         const QString abs = root + QLatin1Char('/') + rel;
-        if (QFileInfo(abs).size() > 10LL * 1024 * 1024)
+        const bool markdown = rel.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive);
+        if (!markdown && QFileInfo(abs).size() > 10LL * 1024 * 1024)
             continue;
         files.append(rel);
     }
     m_searchTaskRunning = true;
     QPointer<NoteIndex> guard(this);
-    auto task = [guard, root, files, query, caseSensitive, generation]() {
+    auto searchCache = m_searchCache;
+    auto task = [guard, root, files, query, caseSensitive, generation, searchCache]() {
         QVector<SearchHit> hits;
         const Qt::CaseSensitivity cs = caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
         for (const QString &rel : files) {
             if (hits.size() >= 1000)
                 break;
-            const ReadText read = readTextFile(root + QLatin1Char('/') + rel, root);
-            if (!read.ok)
+            const QString abs = root + QLatin1Char('/') + rel;
+            if (!rel.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)
+                && QFileInfo(abs).size() > 10LL * 1024 * 1024) {
                 continue;
-            const QVector<LineSlice> lines = splitLinesKeepEnds(read.text);
-            for (int i = 0; i < lines.size(); ++i) {
+            }
+            qint64 mtimeNs = -1;
+            qint64 fileSize = -1;
+            struct stat st{};
+            if (VaultUtils::lstatInsideRoot(root, rel, &st, nullptr, nullptr)) {
+                mtimeNs = static_cast<qint64>(st.st_mtim.tv_sec) * 1000000000LL
+                          + static_cast<qint64>(st.st_mtim.tv_nsec);
+                fileSize = static_cast<qint64>(st.st_size);
+            }
+            QStringList searchableLines;
+            bool haveLines = false;
+            if (searchCache && mtimeNs >= 0) {
+                QMutexLocker locker(&searchCache->mutex);
+                const auto cached = searchCache->entries.constFind(rel);
+                if (cached != searchCache->entries.constEnd()
+                    && cached->mtimeNs == mtimeNs && cached->size == fileSize) {
+                    searchableLines = cached->lines;
+                    haveLines = true;
+                }
+            }
+            if (!haveLines) {
+                const ReadText read = readTextFile(abs, root);
+                if (!read.ok)
+                    continue;
+                if (read.text.size() > 10LL * 1024 * 1024) {
+                    const QString maskedAll = maskDataUris(read.text);
+                    qint64 effective = 0;
+                    for (const QChar c : maskedAll) {
+                        if (c.unicode() != 0xFFFC)
+                            ++effective;
+                    }
+                    if (effective > 10LL * 1024 * 1024)
+                        continue;
+                }
+                const QVector<LineSlice> lines = splitLinesKeepEnds(read.text);
+                searchableLines.reserve(lines.size());
+                for (const LineSlice &slice : lines)
+                    searchableLines.append(maskDataUris(slice.content));
+                if (searchCache && mtimeNs >= 0) {
+                    QMutexLocker locker(&searchCache->mutex);
+                    if (searchCache->entries.size() > 4096)
+                        searchCache->entries.clear();
+                    NoteSearchCacheEntry entry;
+                    entry.mtimeNs = mtimeNs;
+                    entry.size = fileSize;
+                    entry.lines = searchableLines;
+                    searchCache->entries.insert(rel, entry);
+                }
+            }
+            for (int i = 0; i < searchableLines.size(); ++i) {
                 if (hits.size() >= 1000)
                     break;
-                const QString &content = lines.at(i).content;
+                const QString &searchable = searchableLines.at(i);
                 int from = 0;
                 while (true) {
-                    const int pos = content.indexOf(query, from, cs);
+                    const int pos = searchable.indexOf(query, from, cs);
                     if (pos < 0)
                         break;
                     SearchHit hit;
@@ -1608,10 +1981,15 @@ void NoteIndex::startSearchTask()
                     const int contextBefore = 40;
                     const int contextAfter = 80;
                     const int start = qMax(0, pos - contextBefore);
-                    const int end = qMin(content.size(), pos + query.size() + contextAfter);
-                    hit.before = content.mid(start, pos - start);
-                    hit.match = content.mid(pos, query.size());
-                    hit.after = content.mid(pos + query.size(), end - pos - query.size());
+                    const int end = qMin(searchable.size(), pos + query.size() + contextAfter);
+                    const auto displayPart = [&](int at, int length) {
+                        QString part = searchable.mid(at, length);
+                        part.replace(QChar(0xFFFC), QLatin1Char(' '));
+                        return part;
+                    };
+                    hit.before = displayPart(start, pos - start);
+                    hit.match = displayPart(pos, query.size());
+                    hit.after = displayPart(pos + query.size(), end - pos - query.size());
                     hits.append(hit);
                     from = pos + query.size();
                     if (hits.size() >= 1000)
@@ -1682,26 +2060,43 @@ bool NoteIndex::rewriteLinksAfterMove(const QString &oldAbsPath, const QString &
         return true;
     const QFileInfo newInfo(newAbsPath);
     const bool dirMove = newInfo.isDir();
-    if (!dirMove && !relIsMarkdown(oldRel))
+    const bool oldIsNote = relIsMarkdown(oldRel);
+    const bool oldIsImage = ImageUtils::isImageName(oldRel);
+    if (!dirMove && !oldIsNote && !oldIsImage)
         return true;
 
     const QStringList currentRels = noteRels();
-    QStringList virtualRels;
-    virtualRels.reserve(currentRels.size());
-    QHash<QString, QString> oldToNew; // virtual old rel -> current rel
+    const QStringList currentImages = imageRels();
+    QStringList virtualNoteRels;
+    QStringList virtualImageRels;
+    QHash<QString, QString> noteOldToNew;
+    QHash<QString, QString> imageOldToNew;
     for (const QString &rel : currentRels) {
         if (dirMove && rel.startsWith(newRel + QLatin1Char('/'))) {
             const QString old = oldRel + rel.mid(newRel.size());
-            virtualRels.append(old);
-            oldToNew.insert(old, rel);
-        } else if (!dirMove && rel == newRel) {
-            virtualRels.append(oldRel);
-            oldToNew.insert(oldRel, rel);
+            virtualNoteRels.append(old);
+            noteOldToNew.insert(old, rel);
+        } else if (!dirMove && oldIsNote && rel == newRel) {
+            virtualNoteRels.append(oldRel);
+            noteOldToNew.insert(oldRel, rel);
         } else {
-            virtualRels.append(rel);
+            virtualNoteRels.append(rel);
         }
     }
-    auto resolveInVirtual = [&](const QString &target, const QString &fromRel) -> QString {
+    for (const QString &rel : currentImages) {
+        if (dirMove && rel.startsWith(newRel + QLatin1Char('/'))) {
+            const QString old = oldRel + rel.mid(newRel.size());
+            virtualImageRels.append(old);
+            imageOldToNew.insert(old, rel);
+        } else if (!dirMove && oldIsImage && rel == newRel) {
+            virtualImageRels.append(oldRel);
+            imageOldToNew.insert(oldRel, rel);
+        } else {
+            virtualImageRels.append(rel);
+        }
+    }
+
+    auto resolveNoteInVirtual = [&](const QString &target, const QString &fromRel) -> QString {
         const QString clean = cleanTarget(target);
         if (clean.isEmpty())
             return {};
@@ -1712,7 +2107,7 @@ bool NoteIndex::rewriteLinksAfterMove(const QString &oldAbsPath, const QString &
         const QString fromParent = parentOfRel(fromRel);
         QString best;
         int bestScore = 1 << 30;
-        for (const QString &rel : virtualRels) {
+        for (const QString &rel : virtualNoteRels) {
             QString relLower = rel.toLower();
             if (relLower.endsWith(QStringLiteral(".md")))
                 relLower.chop(3);
@@ -1736,8 +2131,80 @@ bool NoteIndex::rewriteLinksAfterMove(const QString &oldAbsPath, const QString &
         return best;
     };
 
+    auto resolveImageWikiInVirtual = [&](const QString &target, const QString &fromRel) -> QString {
+        QString clean = cleanTarget(target);
+        if (clean.isEmpty())
+            return {};
+        clean.replace(QStringLiteral("\\"), QStringLiteral("/"));
+        while (clean.startsWith(QStringLiteral("./")))
+            clean.remove(0, 2);
+        const QString targetLower = clean.toLower();
+        const bool hasSlash = targetLower.contains(QLatin1Char('/'));
+        const QString fromParent = parentOfRel(fromRel);
+        QString best;
+        int bestScore = 1 << 30;
+        for (const QString &rel : virtualImageRels) {
+            const QString relLower = rel.toLower();
+            bool match = false;
+            if (hasSlash) {
+                match = relLower == targetLower;
+            } else {
+                const int slash = relLower.lastIndexOf(QLatin1Char('/'));
+                const QString base = slash < 0 ? relLower : relLower.mid(slash + 1);
+                match = base == targetLower;
+            }
+            if (!match)
+                continue;
+            const int score = (parentOfRel(rel).compare(fromParent, Qt::CaseInsensitive) == 0 ? 0 : 100000)
+                              + rel.size();
+            if (score < bestScore || (score == bestScore && rel < best)) {
+                bestScore = score;
+                best = rel;
+            }
+        }
+        return best;
+    };
+
+    auto resolveImageMarkdownInVirtual = [&](const QString &target,
+                                             const QString &fromRel) -> QString {
+        if (target.trimmed().isEmpty())
+            return {};
+        const QString decoded = QUrl::fromPercentEncoding(target.trimmed().toUtf8());
+        if (decoded.isEmpty() || decoded.contains(QChar(0)) || decoded.startsWith(QLatin1Char('/'))
+            || decoded.contains(QStringLiteral("://"))
+            || QRegularExpression(QStringLiteral("^[A-Za-z][A-Za-z0-9+.-]*:"))
+                   .match(decoded).hasMatch()) {
+            return {};
+        }
+        QString normalized = decoded;
+        normalized.replace(QStringLiteral("\\"), QStringLiteral("/"));
+        const QString parent = parentOfRel(fromRel);
+        QString candidate = parent.isEmpty() ? normalized : parent + QLatin1Char('/') + normalized;
+        candidate = QDir::cleanPath(candidate);
+        if (candidate == QStringLiteral("..") || candidate.startsWith(QStringLiteral("../"))
+            || candidate.startsWith(QLatin1Char('/'))) {
+            return {};
+        }
+        bool ok = false;
+        const QString clean = VaultUtils::cleanRelPath(candidate, &ok);
+        if (!ok || clean.isEmpty())
+            return {};
+        if (virtualImageRels.contains(clean))
+            return clean;
+        return {};
+    };
+
     static const QRegularExpression linkRe(QStringLiteral("(!?)\\[\\[([^\\[\\]\\n]+)\\]\\]"));
-    auto rewriteText = [&](const QString &sourceRelOld, const QString &text) -> QString {
+    static const QRegularExpression markdownImageRe(
+        QStringLiteral("!\\[([^\\]\\n]*)\\]\\(\\s*(<[^>\\n]+>|[^)\\s]+)(?:\\s+(\"[^\"\\n]*\"|'[^'\\n]*'))?\\s*\\)"));
+    struct Replacement {
+        int start;
+        int end;
+        QString text;
+    };
+
+    auto rewriteText = [&](const QString &sourceRelOld, const QString &sourceRelNew,
+                           const QString &text) -> QString {
         const QVector<LineSlice> lines = splitLinesKeepEnds(text);
         const int bodyStart = frontmatterEndLine(lines);
         FenceTracker fence;
@@ -1750,41 +2217,103 @@ bool NoteIndex::rewriteLinksAfterMove(const QString &oldAbsPath, const QString &
             if (!skip && fence.feed(content))
                 skip = true;
             if (!skip && content.contains(QStringLiteral("[["))) {
-                const QString masked = maskInlineCode(content);
-                struct Replacement {
-                    int start;
-                    int end;
-                    QString text;
-                };
+                const QString masked = maskDataUris(maskInlineCode(content));
                 QVector<Replacement> replacements;
                 auto it = linkRe.globalMatch(masked);
                 while (it.hasNext()) {
                     const auto match = it.next();
                     const int innerStart = match.capturedStart(2);
                     const int innerEnd = match.capturedEnd(2);
+                    const bool embed = match.captured(1) == QStringLiteral("!");
                     const WikiInner inner = parseWikiInner(match.captured(2));
                     if (inner.base.isEmpty())
                         continue;
-                    const QString resolvedOld = resolveInVirtual(inner.base, sourceRelOld);
-                    if (resolvedOld.isEmpty() || !oldToNew.contains(resolvedOld))
-                        continue;
-                    const QString mappedRel = oldToNew.value(resolvedOld);
+                    const bool imageRef = embed && ImageUtils::isImageName(inner.base.trimmed());
                     WikiInner updated = inner;
-                    const bool pathStyle = inner.base.contains(QLatin1Char('/'));
-                    if (pathStyle) {
-                        updated.base = stripMdSuffix(mappedRel);
-                    } else {
-                        const QString oldBase = noteTitleFromRel(resolvedOld);
-                        const QString newBase = noteTitleFromRel(mappedRel);
-                        if (oldBase.compare(newBase, Qt::CaseSensitive) == 0)
+                    bool changed = false;
+                    if (imageRef) {
+                        const QString resolvedOld = resolveImageWikiInVirtual(inner.base, sourceRelOld);
+                        if (resolvedOld.isEmpty())
                             continue;
-                        updated.base = newBase;
+                        const QString mappedRel = imageOldToNew.value(resolvedOld, resolvedOld);
+                        const bool pathStyle = inner.base.contains(QLatin1Char('/'));
+                        if (pathStyle) {
+                            if (mappedRel != resolvedOld) {
+                                updated.base = mappedRel;
+                                changed = true;
+                            }
+                        } else {
+                            const QString oldBase = baseNameOfRel(resolvedOld);
+                            const QString newBase = baseNameOfRel(mappedRel);
+                            if (oldBase != newBase) {
+                                updated.base = newBase;
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        const QString resolvedOld = resolveNoteInVirtual(inner.base, sourceRelOld);
+                        if (resolvedOld.isEmpty() || !noteOldToNew.contains(resolvedOld))
+                            continue;
+                        const QString mappedRel = noteOldToNew.value(resolvedOld);
+                        const bool pathStyle = inner.base.contains(QLatin1Char('/'));
+                        if (pathStyle) {
+                            updated.base = stripMdSuffix(mappedRel);
+                            changed = updated.base != inner.base;
+                        } else {
+                            const QString oldBase = noteTitleFromRel(resolvedOld);
+                            const QString newBase = noteTitleFromRel(mappedRel);
+                            if (oldBase.compare(newBase, Qt::CaseSensitive) != 0) {
+                                updated.base = newBase;
+                                changed = true;
+                            }
+                        }
                     }
-                    const QString oldInner = match.captured(2);
+                    if (!changed)
+                        continue;
                     const QString newInner = joinWikiInner(updated);
-                    if (newInner == oldInner)
+                    if (newInner == match.captured(2))
                         continue;
                     replacements.append({innerStart, innerEnd, newInner});
+                }
+                for (int r = replacements.size() - 1; r >= 0; --r) {
+                    const Replacement &rep = replacements.at(r);
+                    content.replace(rep.start, rep.end - rep.start, rep.text);
+                }
+            }
+            if (!skip && content.contains(QStringLiteral("!["))) {
+                const QString masked = maskDataUris(maskInlineCode(content));
+                QVector<Replacement> replacements;
+                auto it = markdownImageRe.globalMatch(masked);
+                while (it.hasNext()) {
+                    const auto match = it.next();
+                    QString dest = match.captured(2);
+                    if (dest.startsWith(QLatin1Char('<')) && dest.endsWith(QLatin1Char('>')))
+                        dest = dest.mid(1, dest.size() - 2);
+                    if (dest.startsWith(QStringLiteral("data:"), Qt::CaseInsensitive))
+                        continue;
+                    const QString resolvedOld = resolveImageMarkdownInVirtual(dest, sourceRelOld);
+                    if (resolvedOld.isEmpty())
+                        continue;
+                    const QString mappedRel = imageOldToNew.value(resolvedOld, resolvedOld);
+                    const QString newRelative = relativePathBetween(parentOfRel(sourceRelNew), mappedRel);
+                    const QString newDest = QString::fromLatin1(
+                        QUrl::toPercentEncoding(newRelative, "/-._~"));
+                    const QString oldDecoded = QUrl::fromPercentEncoding(dest.toUtf8());
+                    if (newDest == dest || newRelative == oldDecoded)
+                        continue;
+                    const QString alt = content.mid(static_cast<int>(match.capturedStart(1)),
+                                                    static_cast<int>(match.capturedLength(1)));
+                    const QString titleRaw = match.capturedLength(3) > 0
+                                                 ? content.mid(static_cast<int>(match.capturedStart(3)),
+                                                               static_cast<int>(match.capturedLength(3)))
+                                                 : QString();
+                    QString replacement = QStringLiteral("![") + alt + QStringLiteral("](")
+                                          + newDest;
+                    if (!titleRaw.isEmpty())
+                        replacement += QLatin1Char(' ') + titleRaw;
+                    replacement += QLatin1Char(')');
+                    replacements.append({static_cast<int>(match.capturedStart(0)),
+                                         static_cast<int>(match.capturedEnd(0)), replacement});
                 }
                 for (int r = replacements.size() - 1; r >= 0; --r) {
                     const Replacement &rep = replacements.at(r);
@@ -1810,7 +2339,7 @@ bool NoteIndex::rewriteLinksAfterMove(const QString &oldAbsPath, const QString &
         QString sourceRelOld = rel;
         if (dirMove && rel.startsWith(newRel + QLatin1Char('/')))
             sourceRelOld = oldRel + rel.mid(newRel.size());
-        else if (!dirMove && rel == newRel)
+        else if (!dirMove && oldIsNote && rel == newRel)
             sourceRelOld = oldRel;
 
         const bool isOpen = !openClean.isEmpty()
@@ -1818,13 +2347,13 @@ bool NoteIndex::rewriteLinksAfterMove(const QString &oldAbsPath, const QString &
         if (isOpen && openModified) {
             if (!updatedOpenText)
                 continue;
-            *updatedOpenText = rewriteText(sourceRelOld, openBufferText);
+            *updatedOpenText = rewriteText(sourceRelOld, rel, openBufferText);
             continue;
         }
         const ReadText read = readTextFile(absPath, m_root);
         if (!read.ok)
             continue;
-        const QString rewritten = rewriteText(sourceRelOld, read.text);
+        const QString rewritten = rewriteText(sourceRelOld, rel, read.text);
         if (rewritten == read.text)
             continue;
         QString writeError;

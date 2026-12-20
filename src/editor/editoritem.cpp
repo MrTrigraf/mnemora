@@ -3,16 +3,26 @@
 #include "lexer.h"
 #include "searchcontroller.h"
 #include "textdocument.h"
+#include "../images/imageutils.h"
+#include "../vault/vaultutils.h"
 
+#include <QBuffer>
 #include <QClipboard>
 #include <QCursor>
 #include <QDesktopServices>
+#include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QFile>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QGuiApplication>
 #include <QHoverEvent>
+#include <QImage>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QRegularExpression>
@@ -21,18 +31,185 @@
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
+#include <sys/stat.h>
 
 namespace {
 constexpr int TabWidth = 4;
 constexpr qreal TableCellPadding = 10.0;
+constexpr qsizetype DataUriCollapseThreshold = 512;
+
+struct DataUriDisplaySpan {
+    qint64 sourceStart = 0;
+    qint64 sourceEnd = 0;
+    qsizetype displayStart = 0;
+    qsizetype displayEnd = 0;
+};
+
+struct DisplayLineInfo {
+    QString display;
+    QVector<DataUriDisplaySpan> spans;
+};
+
+bool isBase64PayloadChar(QChar c)
+{
+    const ushort u = c.unicode();
+    return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9')
+           || u == '+' || u == '/' || u == '=';
+}
+
+QVector<DataUriDisplaySpan> findLongDataUriPayloads(const QString &line)
+{
+    QVector<DataUriDisplaySpan> spans;
+    qsizetype pos = 0;
+    while (pos < line.size()) {
+        const qsizetype dataAt = line.indexOf(QStringLiteral("data:image/"), pos,
+                                              Qt::CaseInsensitive);
+        if (dataAt < 0)
+            break;
+        const qsizetype comma = line.indexOf(QLatin1Char(','), dataAt);
+        if (comma < 0 || comma - dataAt > 256) {
+            pos = dataAt + 11;
+            continue;
+        }
+        const QString header = line.mid(dataAt, comma - dataAt);
+        if (!header.endsWith(QStringLiteral(";base64"), Qt::CaseInsensitive)) {
+            pos = comma + 1;
+            continue;
+        }
+        qsizetype end = comma + 1;
+        while (end < line.size() && isBase64PayloadChar(line.at(end)))
+            ++end;
+        if (end - (comma + 1) > DataUriCollapseThreshold) {
+            DataUriDisplaySpan span;
+            span.sourceStart = comma + 1;
+            span.sourceEnd = end;
+            spans.append(span);
+        }
+        pos = end > comma + 1 ? end : comma + 1;
+    }
+    return spans;
+}
+
+void appendExpandedTabs(const QString &line, qint64 from, qint64 to, QString *out)
+{
+    if (!out)
+        return;
+    to = qMin<qint64>(to, line.size());
+    for (qint64 i = qMax<qint64>(0, from); i < to; ++i) {
+        const QChar c = line.at(i);
+        if (c == QLatin1Char('\t'))
+            out->append(QStringLiteral("    "));
+        else
+            out->append(c);
+    }
+}
+
+DisplayLineInfo buildDisplayLineInfo(const QString &line)
+{
+    DisplayLineInfo info;
+    QVector<DataUriDisplaySpan> spans = findLongDataUriPayloads(line);
+    if (spans.isEmpty()) {
+        if (!line.contains(QLatin1Char('\t'))) {
+            info.display = line;
+            return info;
+        }
+        QString display;
+        display.reserve(line.size() + 8);
+        appendExpandedTabs(line, 0, line.size(), &display);
+        info.display = display;
+        return info;
+    }
+    QString display;
+    display.reserve(qMin<qsizetype>(line.size(), 65536));
+    qint64 src = 0;
+    for (DataUriDisplaySpan &span : spans) {
+        appendExpandedTabs(line, src, span.sourceStart, &display);
+        span.displayStart = display.size();
+        display.append(QChar(0x2026));
+        span.displayEnd = display.size();
+        src = span.sourceEnd;
+    }
+    appendExpandedTabs(line, src, line.size(), &display);
+    info.display = display;
+    info.spans = spans;
+    return info;
+}
+
+qsizetype sourceToDisplayColumn(const DisplayLineInfo &info, const QString &line,
+                                qint64 column)
+{
+    column = qBound<qint64>(0, column, line.size());
+    if (info.spans.isEmpty()) {
+        if (!line.contains(QLatin1Char('\t')))
+            return static_cast<qsizetype>(column);
+        qsizetype display = 0;
+        for (qint64 i = 0; i < column; ++i)
+            display += line.at(i) == QLatin1Char('\t') ? TabWidth : 1;
+        return display;
+    }
+    qint64 src = 0;
+    qsizetype display = 0;
+    for (const DataUriDisplaySpan &span : info.spans) {
+        const qint64 segEnd = qMin<qint64>(column, span.sourceStart);
+        for (qint64 i = src; i < segEnd; ++i)
+            display += line.at(i) == QLatin1Char('\t') ? TabWidth : 1;
+        if (column <= span.sourceStart)
+            return display;
+        if (column < span.sourceEnd)
+            return span.displayEnd;
+        display += span.displayEnd - span.displayStart;
+        src = span.sourceEnd;
+        if (column == span.sourceEnd)
+            return display;
+    }
+    for (qint64 i = src; i < column; ++i)
+        display += line.at(i) == QLatin1Char('\t') ? TabWidth : 1;
+    return display;
+}
+
+qint64 displayToSourceColumn(const DisplayLineInfo &info, const QString &line,
+                             qsizetype displayCol)
+{
+    displayCol = qMax<qsizetype>(0, displayCol);
+    if (info.spans.isEmpty() && !line.contains(QLatin1Char('\t')))
+        return qBound<qint64>(0, displayCol, line.size());
+    qint64 src = 0;
+    qsizetype display = 0;
+    int spanIndex = 0;
+    while (src < line.size()) {
+        if (spanIndex < info.spans.size()
+            && src == info.spans.at(spanIndex).sourceStart) {
+            const DataUriDisplaySpan &span = info.spans.at(spanIndex);
+            const qsizetype width = span.displayEnd - span.displayStart;
+            if (displayCol <= display)
+                return src;
+            if (displayCol < display + width)
+                return span.sourceEnd;
+            display += width;
+            src = span.sourceEnd;
+            ++spanIndex;
+            continue;
+        }
+        const QChar c = line.at(src);
+        const qsizetype step = c == QLatin1Char('\t') ? TabWidth : 1;
+        if (displayCol <= display)
+            return src;
+        if (displayCol < display + step)
+            return src + 1;
+        display += step;
+        ++src;
+    }
+    return line.size();
+}
 }
 
 EditorItem::EditorItem(QQuickItem *parent)
     : QQuickPaintedItem(parent)
 {
     setFlag(ItemAcceptsInputMethod, true);
-    setAcceptedMouseButtons(Qt::LeftButton);
+    setAcceptedMouseButtons(Qt::LeftButton | Qt::RightButton);
     setAcceptHoverEvents(true);
+    setFlag(ItemAcceptsDrops, true);
     setCursor(Qt::IBeamCursor);
     setOpaquePainting(true);
     setAntialiasing(true);
@@ -43,13 +220,21 @@ EditorItem::EditorItem(QQuickItem *parent)
     m_markdownPreview = new MarkdownPreview(this);
     connect(m_markdownPreview, &MarkdownPreview::changed, this, [this] {
         invalidateLineLayout();
+        emit caretRectChanged();
+        emit caretVisibleChanged();
         update();
     });
 
+    setImageCache(new ImageUtils::ImageCache(this));
+
     m_blinkTimer.setInterval(530);
     connect(&m_blinkTimer, &QTimer::timeout, this, [this] {
+        if (!hasActiveFocus()) {
+            m_blinkTimer.stop();
+            return;
+        }
         m_caretVisible = !m_caretVisible;
-        update();
+        emit caretVisibleChanged();
     });
 
     recomputeFont();
@@ -64,6 +249,12 @@ void EditorItem::setDocument(TextDocument *document)
         disconnect(m_document, nullptr, this, nullptr);
 
     m_document = document;
+    m_contextImage = ContextImage();
+    m_resize = ResizeState();
+    m_hoverImageLine = -1;
+    m_hoverImageSourceStart = -1;
+    if (m_imageCache)
+        m_imageCache->invalidateDataUris();
     if (m_highlighter)
         m_highlighter->setDocument(document);
     if (m_markdownPreview)
@@ -71,6 +262,8 @@ void EditorItem::setDocument(TextDocument *document)
     updateMarkdownPreviewState();
     if (m_document) {
         connect(m_document, &TextDocument::contentChanged, this, &EditorItem::onContentChanged);
+        connect(m_document, &TextDocument::contentInvalidatedFrom, this,
+                [this](qint64 offset) { m_pendingInvalidatedOffset = offset; });
         connect(m_document, &TextDocument::documentReset, this, &EditorItem::onDocumentReset);
         connect(m_document, &TextDocument::metadataChanged, this, &EditorItem::onMetadataChanged);
     }
@@ -89,8 +282,15 @@ void EditorItem::recomputeFont()
     const QFontMetricsF metrics(m_font);
     m_lineHeight = std::ceil(metrics.height() * 1.25);
     m_ascent = metrics.ascent();
+    m_markdownCharWidth = metrics.averageCharWidth();
+    for (int level = 1; level <= 6; ++level) {
+        const QFontMetricsF headingMetrics(markdownFont(MarkdownRun(), level, false));
+        m_headingHeights[level] = qMax<qreal>(m_lineHeight,
+                                             std::ceil(headingMetrics.height() * 1.35));
+    }
     invalidateLineLayout();
     clampScroll();
+    emit caretRectChanged();
     emit fontChanged();
     emit layoutChanged();
     update();
@@ -123,6 +323,7 @@ void EditorItem::setPreviewEnabled(bool enabled)
     m_previewEnabled = enabled;
     updateMarkdownPreviewState();
     invalidateLineLayout();
+    emit caretRectChanged();
     emit previewEnabledChanged();
     update();
 }
@@ -134,6 +335,7 @@ void EditorItem::setLineNumbersVisible(bool visible)
     m_lineNumbersVisible = visible;
     invalidateLineLayout();
     clampScroll();
+    emit caretRectChanged();
     emit lineNumbersVisibleChanged();
     update();
 }
@@ -141,7 +343,9 @@ void EditorItem::setLineNumbersVisible(bool visible)
 bool EditorItem::previewActive() const
 {
     return m_previewEnabled && m_languageId == LanguageId::Markdown && m_document
-           && !m_document->isLargeFileMode();
+           && (!m_document->isLargeFileMode()
+               || m_document->effectiveLengthWithoutDataUris()
+                      <= TextDocument::LargeFileThresholdBytes);
 }
 
 bool EditorItem::markdownUsable() const
@@ -161,9 +365,11 @@ qreal EditorItem::gutterWidth() const
 {
     if (!m_document || !m_lineNumbersVisible)
         return 0.0;
-    const int digits = qMax(3, QString::number(m_document->lineCount()).size());
-    const QFontMetricsF metrics(m_font);
-    return digits * metrics.averageCharWidth() + 28.0;
+    int digits = 1;
+    for (int n = m_document->lineCount(); n >= 1000; n /= 10)
+        ++digits;
+    digits = qMax(3, digits);
+    return digits * m_markdownCharWidth + 28.0;
 }
 
 qreal EditorItem::leftPadding() const
@@ -318,6 +524,39 @@ void EditorItem::setNotes(NoteIndex *notes)
     update();
 }
 
+void EditorItem::setImageCache(ImageUtils::ImageCache *cache)
+{
+    if (m_imageCache == cache)
+        return;
+    if (m_imageCache && m_imageCache->parent() == this)
+        m_imageCache->deleteLater();
+    m_imageCache = cache;
+    if (m_imageCache) {
+        connect(m_imageCache, &ImageUtils::ImageCache::changed, this, [this] {
+            invalidateLineLayout();
+            emit caretRectChanged();
+            update();
+        });
+    }
+    invalidateLineLayout();
+    emit imageCacheChanged();
+    update();
+}
+
+void EditorItem::setImageCacheObject(QObject *cache)
+{
+    setImageCache(qobject_cast<ImageUtils::ImageCache *>(cache));
+}
+
+void EditorItem::setImageLabels(const QVariantMap &labels)
+{
+    if (m_imageLabels == labels)
+        return;
+    m_imageLabels = labels;
+    emit imageLabelsChanged();
+    update();
+}
+
 void EditorItem::setSearch(SearchController *search)
 {
     if (m_search == search)
@@ -338,6 +577,43 @@ void EditorItem::setSearch(SearchController *search)
 void EditorItem::invalidateLineLayout() const
 {
     m_lineLayoutDirty = true;
+    m_lineLayoutDirtyFrom = 0;
+    m_activeBlocksValid = false;
+    m_paintRowCache.clear();
+    m_rawRowCache.clear();
+}
+
+void EditorItem::invalidateLineLayoutHeightsOnly() const
+{
+    m_lineLayoutDirty = true;
+    m_lineLayoutDirtyFrom = 0;
+}
+
+void EditorItem::invalidateLineLayoutFromLine(int firstLine) const
+{
+    if (m_lineLayoutDirty)
+        m_lineLayoutDirtyFrom = qMin(m_lineLayoutDirtyFrom, qMax(0, firstLine));
+    else
+        m_lineLayoutDirtyFrom = qMax(0, firstLine);
+    m_lineLayoutDirty = true;
+    m_activeBlocksValid = false;
+    if (firstLine <= 0) {
+        m_paintRowCache.clear();
+        m_rawRowCache.clear();
+        return;
+    }
+    for (auto it = m_paintRowCache.begin(); it != m_paintRowCache.end();) {
+        if (it.key() / 2 >= firstLine)
+            it = m_paintRowCache.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = m_rawRowCache.begin(); it != m_rawRowCache.end();) {
+        if (it.key() >= firstLine)
+            it = m_rawRowCache.erase(it);
+        else
+            ++it;
+    }
 }
 
 qreal EditorItem::frontmatterLineHeight(int lineIndex, const MarkdownBlock &block) const
@@ -368,11 +644,8 @@ qreal EditorItem::markdownBaseRowHeight(int lineIndex, const MarkdownLine &line,
             return 0.0;
         return m_lineHeight;
     }
-    if (line.headingLevel > 0) {
-        const QFont font = markdownFont(MarkdownRun(), line.headingLevel, false);
-        const QFontMetricsF metrics(font);
-        return qMax<qreal>(m_lineHeight, std::ceil(metrics.height() * 1.35));
-    }
+    if (line.headingLevel > 0)
+        return m_headingHeights[qBound(1, line.headingLevel, 6)];
     return m_lineHeight;
 }
 
@@ -400,16 +673,92 @@ qreal EditorItem::markdownLineVisualHeight(int lineIndex, const MarkdownLine &li
             return 0.0;
         return markdownTableRowHeightForLine(lineIndex, line, block);
     }
-    const qreal base = markdownBaseRowHeight(lineIndex, line, block);
-    if (base <= 0.0 || !markdownBlockWraps(block))
-        return base;
+    if (!markdownBlockWraps(block))
+        return markdownBaseRowHeight(lineIndex, line, block);
     const qreal charW = markdownCharWidth();
     qreal startX = textLeft() - m_xOffset + line.indentChars * charW;
     if (line.task)
         startX += 3.0 * charW;
+    const int cacheKey = lineIndex * 2;
+    const auto cacheIt = m_paintRowCache.constFind(cacheKey);
+    if (cacheIt != m_paintRowCache.constEnd()
+        && !cacheIt->requestImages
+        && qFuzzyCompare(cacheIt->viewWidth + 1.0, width() + 1.0)
+        && qFuzzyCompare(cacheIt->startX + 1.0, startX + 1.0)) {
+        return cacheIt->totalHeight;
+    }
+    const qreal base = markdownBaseRowHeight(lineIndex, line, block);
+    if (base <= 0.0)
+        return base;
     const qreal available = qMax<qreal>(40.0, width() - rightPadding() - startX);
-    const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, startX, available, false);
-    return base * qMax(1, rows.size());
+    const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, lineIndex, startX, available,
+                                                               false, false);
+    qreal totalHeight = base;
+    if (!rows.isEmpty()) {
+        const QVector<qreal> heights = markdownRowHeights(lineIndex, rows);
+        qreal total = 0.0;
+        for (qreal height : heights)
+            total += height;
+        totalHeight = qMax(base, total);
+    }
+    CachedPaintRows cached;
+    cached.viewWidth = width();
+    cached.startX = startX;
+    cached.requestImages = false;
+    cached.totalHeight = totalHeight;
+    if (m_paintRowCache.size() > 4096)
+        m_paintRowCache.clear();
+    m_paintRowCache.insert(cacheKey, cached);
+    return totalHeight;
+}
+
+QVector<qreal> EditorItem::markdownRowHeights(int lineIndex,
+                                              const QVector<MarkdownRowLayout> &rows) const
+{
+    qreal base = m_lineHeight;
+    if (m_markdownPreview) {
+        const MarkdownLine &line = m_markdownPreview->line(lineIndex);
+        if (line.blockIndex >= 0)
+            base = markdownBaseRowHeight(lineIndex, line,
+                                         m_markdownPreview->block(line.blockIndex));
+    }
+    QVector<qreal> heights;
+    heights.reserve(rows.size());
+    for (const MarkdownRowLayout &row : rows)
+        heights.append(qMax(base, row.height));
+    if (heights.isEmpty())
+        heights.append(base);
+    return heights;
+}
+
+int EditorItem::markdownRowIndexAt(int lineIndex, const QVector<MarkdownRowLayout> &rows,
+                                   qreal localY, qreal *rowTop, qreal *rowHeight) const
+{
+    if (rows.isEmpty()) {
+        if (rowTop)
+            *rowTop = 0.0;
+        if (rowHeight)
+            *rowHeight = m_lineHeight;
+        return 0;
+    }
+    const QVector<qreal> heights = markdownRowHeights(lineIndex, rows);
+    qreal top = 0.0;
+    for (int i = 0; i < rows.size(); ++i) {
+        const qreal height = heights.value(i, m_lineHeight);
+        if (localY < top + height || i + 1 == rows.size()) {
+            if (rowTop)
+                *rowTop = top;
+            if (rowHeight)
+                *rowHeight = height;
+            return i;
+        }
+        top += height;
+    }
+    if (rowTop)
+        *rowTop = top;
+    if (rowHeight)
+        *rowHeight = heights.last();
+    return rows.size() - 1;
 }
 
 QVector<qreal> EditorItem::markdownTableColumnWidths(const MarkdownBlock &block) const
@@ -502,7 +851,7 @@ qreal EditorItem::markdownTableRowHeightForLine(int lineIndex, const MarkdownLin
         const qreal colWidth = widths.value(c, qMax<qreal>(44.0, m_fontPixelSize * 3.6));
         const qreal inner = qMax<qreal>(20.0, colWidth - 2.0 * TableCellPadding);
         const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(
-                cellLine, textLeft() - m_xOffset + TableCellPadding, inner, line.tableHeader);
+                cellLine, lineIndex, textLeft() - m_xOffset + TableCellPadding, inner, line.tableHeader);
         maxRows = qMax(maxRows, rows.size());
     }
     return qMax<qreal>(26.0, maxRows * m_lineHeight + 10.0);
@@ -517,10 +866,14 @@ void EditorItem::ensureLineLayout() const
         return;
     m_lineLayoutDirty = false;
     m_lineLayoutCount = count;
-    m_lineHeights.resize(count);
-    m_lineTops.resize(count + 1);
+    const bool sameShape = m_lineHeights.size() == count && m_lineTops.size() == count + 1;
     if (count <= 0) {
+        m_lineHeights.resize(0);
+        m_lineTops.resize(1);
         m_lineTops[0] = 0.0;
+        m_lineLayoutActiveBlocks.clear();
+        m_lineLayoutHadPreview = false;
+        m_lineLayoutDirtyFrom = 0;
         return;
     }
     const bool preview = previewActive() && m_markdownPreview && m_markdownPreview->hasData()
@@ -528,8 +881,15 @@ void EditorItem::ensureLineLayout() const
     QSet<int> active;
     if (preview)
         active = activeMarkdownBlocks();
-    qreal y = 0.0;
-    for (int line = 0; line < count; ++line) {
+    int startLine = 0;
+    if (sameShape && m_lineLayoutDirtyFrom > 0 && preview == m_lineLayoutHadPreview
+        && active == m_lineLayoutActiveBlocks && m_lineLayoutDirtyFrom < count) {
+        startLine = m_lineLayoutDirtyFrom;
+    }
+    m_lineHeights.resize(count);
+    m_lineTops.resize(count + 1);
+    qreal y = startLine == 0 ? 0.0 : m_lineTops.at(startLine);
+    for (int line = startLine; line < count; ++line) {
         qreal height = m_lineHeight;
         if (preview && lineRenderedNow(line, active)) {
             const MarkdownLine &ml = m_markdownPreview->line(line);
@@ -547,6 +907,9 @@ void EditorItem::ensureLineLayout() const
         y += height;
     }
     m_lineTops[count] = y;
+    m_lineLayoutActiveBlocks = active;
+    m_lineLayoutHadPreview = preview;
+    m_lineLayoutDirtyFrom = 0;
 }
 
 qreal EditorItem::lineTopOffset(int lineIndex) const
@@ -608,7 +971,10 @@ void EditorItem::setScrollY(qreal value)
     if (qFuzzyCompare(value + 1.0, m_scrollY + 1.0))
         return;
     m_scrollY = value;
+    m_hoverImageLine = -1;
+    m_hoverImageSourceStart = -1;
     emit scrollChanged();
+    emit caretRectChanged();
     update();
 }
 
@@ -621,14 +987,19 @@ void EditorItem::clampScroll()
     }
     if (m_xOffset < 0.0)
         m_xOffset = 0.0;
+    emit caretRectChanged();
 }
 
 void EditorItem::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry)
 {
     QQuickPaintedItem::geometryChange(newGeometry, oldGeometry);
     invalidateLineLayout();
+    m_hoverImageLine = -1;
+    m_hoverImageSourceStart = -1;
     clampScroll();
+    emit caretRectChanged();
     emit layoutChanged();
+    update();
 }
 
 void EditorItem::resetView()
@@ -641,12 +1012,17 @@ void EditorItem::resetView()
     m_dragging = false;
     m_completionActive = false;
     m_completionSuppressed = false;
+    m_hoverImageLine = -1;
+    m_hoverImageSourceStart = -1;
+    m_pendingInvalidatedOffset = -1;
     invalidateLineLayout();
     emit completionDismissed();
     clampScroll();
     emit scrollChanged();
     emit layoutChanged();
     emit cursorChanged();
+    emit caretRectChanged();
+    emit caretVisibleChanged();
     if (m_search)
         m_search->setCursorOffset(0);
     update();
@@ -654,12 +1030,17 @@ void EditorItem::resetView()
 
 void EditorItem::onDocumentReset()
 {
+    m_contextImage = ContextImage();
+    m_resize = ResizeState();
+    if (m_imageCache)
+        m_imageCache->invalidateDataUris();
     resetView();
 }
 
 void EditorItem::onMetadataChanged()
 {
     updateMarkdownPreviewState();
+    emit caretRectChanged();
     update();
 }
 
@@ -670,7 +1051,15 @@ void EditorItem::onContentChanged()
     const qint64 length = m_document->length();
     m_cursor = qBound<qint64>(0, m_cursor, length);
     m_anchor = qBound<qint64>(0, m_anchor, length);
-    invalidateLineLayout();
+    const int count = m_document->lineCount();
+    int firstDirtyLine = 0;
+    if (m_pendingInvalidatedOffset >= 0 && m_lineLayoutCount == count)
+        firstDirtyLine = qMax(0, m_document->lineForOffset(m_pendingInvalidatedOffset));
+    m_pendingInvalidatedOffset = -1;
+    if (firstDirtyLine > 0)
+        invalidateLineLayoutFromLine(firstDirtyLine);
+    else
+        invalidateLineLayout();
     clampScroll();
     if (!m_suppressAutoEnsure)
         ensureCursorVisible();
@@ -681,21 +1070,23 @@ void EditorItem::onContentChanged()
 
 void EditorItem::updateCursorMetrics()
 {
-    invalidateLineLayout();
+    invalidateLineLayoutIfActiveChanged();
     if (m_search)
         m_search->setCursorOffset(m_cursor);
     emit cursorChanged();
+    emit caretRectChanged();
+    emit caretVisibleChanged();
     updateCompletion();
 }
 
 void EditorItem::restartBlink()
 {
     m_caretVisible = true;
+    emit caretVisibleChanged();
     if (hasActiveFocus())
         m_blinkTimer.start();
     else
         m_blinkTimer.stop();
-    update();
 }
 
 void EditorItem::focusEditor()
@@ -717,6 +1108,27 @@ int EditorItem::cursorColumn() const
         return 1;
     const int line = m_document->lineForOffset(m_cursor);
     return static_cast<int>(m_cursor - m_document->lineStart(line)) + 1;
+}
+
+QRectF EditorItem::caretRect() const
+{
+    if (!m_document)
+        return {};
+    const QPointF point = cursorPoint();
+    return QRectF(point.x(), point.y() + 2.0, 2.0,
+                  qMax<qreal>(2.0, m_lineHeight - 4.0));
+}
+
+bool EditorItem::caretVisible() const
+{
+    if (!m_document || !hasActiveFocus() || !m_caretVisible)
+        return false;
+    const bool preview = previewActive() && m_markdownPreview && m_markdownPreview->hasData()
+                         && m_markdownPreview->lineCount() == m_document->lineCount();
+    if (!preview)
+        return true;
+    const int caretLine = m_document->lineForOffset(m_cursor);
+    return !lineRenderedNow(caretLine, activeMarkdownBlocks());
 }
 
 int EditorItem::selectionLength() const
@@ -789,6 +1201,16 @@ void EditorItem::insertTextAtCursor(const QString &text)
 {
     if (!m_document || text.isEmpty())
         return;
+    replaceSelection(text);
+}
+
+void EditorItem::insertTextAtPosition(qreal x, qreal y, const QString &text)
+{
+    if (!m_document || text.isEmpty())
+        return;
+    const qint64 pos = positionAt(QPointF(x, y));
+    m_cursor = qBound<qint64>(0, pos, m_document->length());
+    m_anchor = m_cursor;
     replaceSelection(text);
 }
 
@@ -879,7 +1301,7 @@ void EditorItem::updateCompletion()
         emit completionChanged();
     }
     emit completionRequested(notePart, headingPart, headingMode,
-                             QRectF(cursorPoint(), QSizeF(2.0, lineHeightAt(line))));
+                             QRectF(cursorPoint(), QSizeF(2.0, m_lineHeight)));
 }
 
 qint64 EditorItem::selectionStart() const
@@ -894,36 +1316,20 @@ qint64 EditorItem::selectionEnd() const
 
 QString EditorItem::displayLine(const QString &line)
 {
-    if (!line.contains(QLatin1Char('\t')))
-        return line;
-    QString display;
-    display.reserve(line.size() + 8);
-    for (const QChar c : line) {
-        if (c == QLatin1Char('\t'))
-            display.append(QStringLiteral("    "));
-        else
-            display.append(c);
-    }
-    return display;
+    return buildDisplayLineInfo(line).display;
 }
 
 qsizetype EditorItem::displayColumn(const QString &line, qint64 column)
 {
-    column = qBound<qint64>(0, column, line.size());
-    qsizetype display = static_cast<qsizetype>(column);
-    for (qint64 i = 0; i < column; ++i) {
-        if (line.at(static_cast<qsizetype>(i)) == QLatin1Char('\t'))
-            display += TabWidth - 1;
-    }
-    return display;
+    return sourceToDisplayColumn(buildDisplayLineInfo(line), line, column);
 }
 
 qreal EditorItem::columnX(const QString &line, qint64 column) const
 {
-    const QString display = displayLine(line);
-    const qsizetype displayCol = displayColumn(line, column);
+    const DisplayLineInfo info = buildDisplayLineInfo(line);
+    const qsizetype displayCol = sourceToDisplayColumn(info, line, column);
     const QFontMetricsF metrics(m_font);
-    return metrics.horizontalAdvance(display.left(displayCol));
+    return metrics.horizontalAdvance(info.display.left(displayCol));
 }
 
 bool EditorItem::rawLineWraps() const
@@ -933,12 +1339,9 @@ bool EditorItem::rawLineWraps() const
 
 int EditorItem::sourceColumnForDisplayColumn(const QString &line, int displayCol) const
 {
-    displayCol = qMax(0, displayCol);
-    for (int col = 0; col <= line.size(); ++col) {
-        if (displayColumn(line, col) >= displayCol)
-            return col;
-    }
-    return line.size();
+    const DisplayLineInfo info = buildDisplayLineInfo(line);
+    return static_cast<int>(qBound<qint64>(0, displayToSourceColumn(info, line, displayCol),
+                                            line.size()));
 }
 
 QVector<QPair<int, int>> EditorItem::wrapDisplayRows(const QString &display, qreal available) const
@@ -953,7 +1356,7 @@ QVector<QPair<int, int>> EditorItem::wrapDisplayRows(const QString &display, qre
     const qreal maxWidth = qMax<qreal>(40.0, available);
     QVector<qreal> prefix(n + 1, 0.0);
     for (int i = 0; i < n; ++i)
-        prefix[i + 1] = prefix[i] + metrics.horizontalAdvance(display.mid(i, 1));
+        prefix[i + 1] = prefix[i] + metrics.horizontalAdvance(display.at(i));
     int start = 0;
     while (start < n) {
         if (prefix.at(n) - prefix.at(start) <= maxWidth) {
@@ -993,9 +1396,17 @@ QVector<QPair<int, int>> EditorItem::rawRowsForLine(int lineIndex) const
 {
     if (!m_document || !rawLineWraps())
         return {qMakePair(0, 0)};
-    const QString display = displayLine(m_document->lineText(lineIndex));
     const qreal available = qMax<qreal>(40.0, width() - rightPadding() - textLeft());
-    return wrapDisplayRows(display, available);
+    const auto cached = m_rawRowCache.constFind(lineIndex);
+    if (cached != m_rawRowCache.constEnd()
+        && qFuzzyCompare(cached->available + 1.0, available + 1.0))
+        return cached->rows;
+    const QString display = displayLine(m_document->lineText(lineIndex));
+    const QVector<QPair<int, int>> rows = wrapDisplayRows(display, available);
+    if (m_rawRowCache.size() > 4096)
+        m_rawRowCache.clear();
+    m_rawRowCache.insert(lineIndex, CachedRawRows{available, rows});
+    return rows;
 }
 
 QPointF EditorItem::cursorPoint() const
@@ -1008,11 +1419,10 @@ QPointF EditorItem::cursorPoint() const
     if (rawLineWraps()) {
         const QString display = displayLine(lineText);
         const int displayCol = static_cast<int>(displayColumn(lineText, m_cursor - lineStart));
-        const QVector<QPair<int, int>> rows = wrapDisplayRows(
-                display, qMax<qreal>(40.0, width() - rightPadding() - textLeft()));
+        const QVector<QPair<int, int>> rows = rawRowsForLine(line);
         int row = rows.size() - 1;
         for (int r = 0; r < rows.size(); ++r) {
-            if (displayCol <= rows.at(r).second) {
+            if (displayCol < rows.at(r).second) {
                 row = r;
                 break;
             }
@@ -1033,7 +1443,7 @@ void EditorItem::ensureCursorVisible()
     if (!m_document)
         return;
 
-    invalidateLineLayout();
+    invalidateLineLayoutIfActiveChanged();
     const int line = m_document->lineForOffset(m_cursor);
     const qreal lineTop = topPadding() + lineTopOffset(line);
     const qreal rowHeight = qMax(m_lineHeight, lineHeightAt(line));
@@ -1141,8 +1551,7 @@ qint64 EditorItem::positionAt(const QPointF &point) const
     const qreal target = point.x() - textLeft() + m_xOffset;
 
     if (rawLineWraps()) {
-        const QVector<QPair<int, int>> rows = wrapDisplayRows(
-                display, qMax<qreal>(40.0, width() - rightPadding() - textLeft()));
+        const QVector<QPair<int, int>> rows = rawRowsForLine(line);
         const int row = qBound(0,
                 static_cast<int>(std::floor((point.y() - lineY(line)) / m_lineHeight)),
                 rows.size() - 1);
@@ -1289,8 +1698,62 @@ void EditorItem::pasteClipboard()
 {
     if (!m_document)
         return;
-    if (QClipboard *clipboard = QGuiApplication::clipboard())
-        replaceSelection(clipboard->text());
+    QClipboard *clipboard = QGuiApplication::clipboard();
+    if (!clipboard)
+        return;
+    const QMimeData *mime = clipboard->mimeData();
+    const QString clipboardText = clipboard->text();
+    if (mime && mime->hasUrls()) {
+        QStringList imagePaths;
+        QStringList notePaths;
+        for (const QUrl &url : mime->urls()) {
+            if (!url.isLocalFile())
+                continue;
+            const QString path = QDir::cleanPath(QFileInfo(url.toLocalFile()).absoluteFilePath());
+            if (ImageUtils::isImageName(path))
+                imagePaths.append(path);
+            else if (path.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive))
+                notePaths.append(path);
+        }
+        if (!imagePaths.isEmpty()) {
+            emit imageFilesPasted(imagePaths);
+            return;
+        }
+        if (!notePaths.isEmpty() && m_notes && m_document && !m_notes->vaultRoot().isEmpty()) {
+            QString currentRel = m_notes->relativePath(m_document->filePath());
+            if (currentRel.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive))
+                currentRel.chop(3);
+            QStringList links;
+            for (const QString &path : notePaths) {
+                QString rel = m_notes->relativePath(path);
+                if (rel.isEmpty())
+                    continue;
+                if (rel.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive))
+                    rel.chop(3);
+                if (rel.isEmpty() || rel == currentRel)
+                    continue;
+                links.append(QStringLiteral("[[") + rel + QStringLiteral("]]"));
+            }
+            if (!links.isEmpty()) {
+                replaceSelection(links.join(QLatin1Char('\n')));
+                return;
+            }
+        }
+    }
+    if (mime && mime->hasImage()) {
+        const QImage image = clipboard->image();
+        if (!image.isNull()) {
+            emit clipboardImagePasteRequested();
+            return;
+        }
+    }
+    if (clipboardText.length() > 0) {
+        replaceSelection(clipboardText);
+        return;
+    }
+    const QImage image = clipboard->image();
+    if (!image.isNull())
+        emit clipboardImagePasteRequested();
 }
 
 void EditorItem::selectWordAt(qint64 pos)
@@ -1541,7 +2004,7 @@ void EditorItem::keyPressEvent(QKeyEvent *event)
 
 void EditorItem::mousePressEvent(QMouseEvent *event)
 {
-    if (!m_document || event->button() != Qt::LeftButton) {
+    if (!m_document || (event->button() != Qt::LeftButton && event->button() != Qt::RightButton)) {
         event->ignore();
         return;
     }
@@ -1554,6 +2017,45 @@ void EditorItem::mousePressEvent(QMouseEvent *event)
             const qreal contentY = event->position().y() - topPadding() + m_scrollY;
             clickLine = lineAtContentY(contentY);
             previewRendered = lineRenderedNow(clickLine, activeMarkdownBlocks());
+        }
+    }
+    if (event->button() == Qt::RightButton) {
+        event->ignore();
+        return;
+    }
+    if (previewRendered) {
+        ContextImage ctx;
+        bool onHandle = false;
+        QString action;
+        if (imageHitAt(event->position(), &ctx, &onHandle, &action)) {
+            m_contextImage = ctx;
+            if (action == QStringLiteral("find")) {
+                emit brokenImageFindRequested();
+                event->accept();
+                return;
+            }
+            if (action == QStringLiteral("fix")) {
+                emit brokenImageFixRequested();
+                event->accept();
+                return;
+            }
+            if (onHandle && ctx.canResize) {
+                m_resize = ResizeState();
+                m_resize.active = true;
+                m_resize.line = ctx.line;
+                m_resize.sourceStart = ctx.sourceStart;
+                m_resize.sourceLength = ctx.sourceLength;
+                m_resize.kind = ctx.kind;
+                m_resize.linkText = ctx.linkText;
+                m_resize.startMouseX = event->position().x();
+                m_resize.startWidth = qMax<qreal>(24.0, ctx.width);
+                m_resize.startHeight = qMax<qreal>(24.0, ctx.height);
+                m_resize.width = qRound(m_resize.startWidth);
+                m_resize.height = 0;
+                m_dragging = false;
+                event->accept();
+                return;
+            }
         }
     }
     if (previewRendered && tryOpenMarkdownLink(clickLine, event->position())) {
@@ -1579,7 +2081,7 @@ void EditorItem::mousePressEvent(QMouseEvent *event)
         m_anchor = pos;
         m_cursor = pos;
         m_preedit.clear();
-        invalidateLineLayout();
+        invalidateLineLayoutIfActiveChanged();
         ensureLineLayout();
         const qreal newTop = lineTopOffset(clickLine);
         setScrollY(oldScroll + newTop - oldTop);
@@ -1594,6 +2096,19 @@ void EditorItem::mousePressEvent(QMouseEvent *event)
 
 void EditorItem::mouseMoveEvent(QMouseEvent *event)
 {
+    if (m_resize.active && (event->buttons() & Qt::LeftButton)) {
+        const qreal delta = event->position().x() - m_resize.startMouseX;
+        const int newWidth = qBound(24, qRound(m_resize.startWidth + delta),
+                                    ImageUtils::MaxDisplaySide);
+        if (newWidth != m_resize.width) {
+            m_resize.width = newWidth;
+            m_resize.height = 0;
+            invalidateLineLayout();
+            update();
+        }
+        event->accept();
+        return;
+    }
     if (m_dragging && (event->buttons() & Qt::LeftButton) && m_document) {
         m_cursor = positionAt(event->position());
         m_preedit.clear();
@@ -1610,6 +2125,11 @@ void EditorItem::mouseMoveEvent(QMouseEvent *event)
 void EditorItem::mouseReleaseEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::LeftButton) {
+        if (m_resize.active) {
+            finishImageResize();
+            event->accept();
+            return;
+        }
         m_dragging = false;
         event->accept();
         return;
@@ -1619,14 +2139,140 @@ void EditorItem::mouseReleaseEvent(QMouseEvent *event)
 
 void EditorItem::hoverMoveEvent(QHoverEvent *event)
 {
-    setCursor(markdownInteractiveAt(event->position()) ? Qt::PointingHandCursor : Qt::IBeamCursor);
+    ContextImage ctx;
+    bool onHandle = false;
+    QString action;
+    const bool hit = imageHitAt(event->position(), &ctx, &onHandle, &action);
+    const int hoverLine = hit && !ctx.error ? ctx.line : -1;
+    const int hoverSource = hit && !ctx.error ? ctx.sourceStart : -1;
+    if (hoverLine != m_hoverImageLine || hoverSource != m_hoverImageSourceStart) {
+        m_hoverImageLine = hoverLine;
+        m_hoverImageSourceStart = hoverSource;
+        update();
+    }
+    const bool imageInteractive = hit && (onHandle || !action.isEmpty());
+    setCursor(imageInteractive || markdownInteractiveAt(event->position())
+                  ? Qt::PointingHandCursor : Qt::IBeamCursor);
     event->accept();
 }
 
 void EditorItem::hoverLeaveEvent(QHoverEvent *event)
 {
+    clearHoveredImage();
     setCursor(Qt::IBeamCursor);
     event->accept();
+}
+
+void EditorItem::clearHoveredImage()
+{
+    if (m_hoverImageLine < 0 && m_hoverImageSourceStart < 0)
+        return;
+    m_hoverImageLine = -1;
+    m_hoverImageSourceStart = -1;
+    update();
+}
+
+static bool dragMimeHasImage(const QMimeData *mime)
+{
+    if (!mime)
+        return false;
+    if (mime->hasImage())
+        return true;
+    for (const QString &format : mime->formats()) {
+        if (format.startsWith(QStringLiteral("image/"), Qt::CaseInsensitive))
+            return true;
+    }
+    return false;
+}
+
+void EditorItem::dragEnterEvent(QDragEnterEvent *event)
+{
+    if (!event->mimeData())
+        return;
+    bool acceptable = false;
+    if (event->mimeData()->hasUrls()) {
+        for (const QUrl &url : event->mimeData()->urls()) {
+            if (url.isLocalFile() && ImageUtils::isImageName(url.toLocalFile())) {
+                acceptable = true;
+                break;
+            }
+        }
+    }
+    if (!acceptable && dragMimeHasImage(event->mimeData()))
+        acceptable = true;
+    if (acceptable)
+        event->acceptProposedAction();
+    else
+        event->ignore();
+}
+
+void EditorItem::dragMoveEvent(QDragMoveEvent *event)
+{
+    if (!event->mimeData())
+        return;
+    bool acceptable = false;
+    if (event->mimeData()->hasUrls()) {
+        for (const QUrl &url : event->mimeData()->urls()) {
+            if (url.isLocalFile() && ImageUtils::isImageName(url.toLocalFile())) {
+                acceptable = true;
+                break;
+            }
+        }
+    }
+    if (!acceptable && dragMimeHasImage(event->mimeData()))
+        acceptable = true;
+    if (acceptable)
+        event->acceptProposedAction();
+    else
+        event->ignore();
+}
+
+void EditorItem::dropEvent(QDropEvent *event)
+{
+    if (!m_document || !event->mimeData()) {
+        event->ignore();
+        return;
+    }
+    const qint64 dropPos = positionAt(event->position());
+    setCaret(dropPos, false);
+    QStringList paths;
+    if (event->mimeData()->hasUrls()) {
+        for (const QUrl &url : event->mimeData()->urls()) {
+            if (!url.isLocalFile())
+                continue;
+            const QString path = QDir::cleanPath(QFileInfo(url.toLocalFile()).absoluteFilePath());
+            if (ImageUtils::isImageName(path))
+                paths.append(path);
+        }
+    }
+    if (!paths.isEmpty()) {
+        emit imageFilesDropped(paths);
+        event->acceptProposedAction();
+        return;
+    }
+    if (dragMimeHasImage(event->mimeData())) {
+        QImage image;
+        const QVariant data = event->mimeData()->imageData();
+        if (data.canConvert<QImage>())
+            image = qvariant_cast<QImage>(data);
+        if (image.isNull() && event->mimeData()->hasFormat(QStringLiteral("image/png")))
+            image.loadFromData(event->mimeData()->data(QStringLiteral("image/png")), "PNG");
+        if (!image.isNull()) {
+            const qint64 pixels = static_cast<qint64>(image.width()) * image.height();
+            if (pixels > 0 && pixels <= ImageUtils::MaxDecodePixels) {
+                QByteArray png;
+                QBuffer buffer(&png);
+                if (buffer.open(QIODevice::WriteOnly) && image.save(&buffer, "PNG")) {
+                    buffer.close();
+                    emit imageBytesDropped(QString::fromLatin1(png.toBase64()),
+                                           QStringLiteral("image.png"), QStringLiteral("png"));
+                    event->acceptProposedAction();
+                    return;
+                }
+            }
+        }
+    }
+    event->ignore();
 }
 
 void EditorItem::mouseDoubleClickEvent(QMouseEvent *event)
@@ -1672,6 +2318,7 @@ void EditorItem::wheelEvent(QWheelEvent *event)
         amount = static_cast<qreal>(event->pixelDelta().y()) / m_lineHeight;
     if (event->modifiers().testFlag(Qt::ShiftModifier)) {
         m_xOffset = qMax<qreal>(0.0, m_xOffset - amount * m_fontPixelSize * 3.0);
+        emit caretRectChanged();
         update();
     } else {
         setScrollY(m_scrollY - amount * m_lineHeight * 3.0);
@@ -1688,7 +2335,10 @@ void EditorItem::focusInEvent(QFocusEvent *event)
 void EditorItem::focusOutEvent(QFocusEvent *event)
 {
     m_blinkTimer.stop();
+    const bool wasVisible = m_caretVisible;
     m_caretVisible = false;
+    if (wasVisible)
+        emit caretVisibleChanged();
     m_preedit.clear();
     update();
     QQuickPaintedItem::focusOutEvent(event);
@@ -1718,11 +2368,10 @@ QVariant EditorItem::inputMethodQuery(Qt::InputMethodQuery query) const
         return true;
     case Qt::ImCursorRectangle: {
         const QPointF point = cursorPoint();
-        const int line = m_document ? m_document->lineForOffset(m_cursor) : 0;
         const qreal preeditWidth = m_preedit.isEmpty()
                                        ? 0.0
                                        : QFontMetricsF(m_font).horizontalAdvance(m_preedit);
-        return QRectF(point.x() + preeditWidth, point.y(), 2.0, qMax(m_lineHeight, lineHeightAt(line)));
+        return QRectF(point.x() + preeditWidth, point.y(), 2.0, m_lineHeight);
     }
     case Qt::ImFont:
         return m_font;
@@ -1759,11 +2408,11 @@ void EditorItem::drawLine(QPainter *painter, int line, qint64 selStart, qint64 s
     const qreal lineTop = lineY(line);
     const qreal spaceWidth = metrics.horizontalAdvance(QStringLiteral(" "));
     const QVector<QPair<int, int>> rows = rawLineWraps()
-            ? wrapDisplayRows(display, qMax<qreal>(40.0, width() - rightPadding() - textLeft()))
+            ? rawRowsForLine(line)
             : QVector<QPair<int, int>>{qMakePair(0, display.size())};
     QVector<qreal> prefix(display.size() + 1, 0.0);
     for (int i = 0; i < display.size(); ++i)
-        prefix[i + 1] = prefix[i] + metrics.horizontalAdvance(display.mid(i, 1));
+        prefix[i + 1] = prefix[i] + metrics.horizontalAdvance(display.at(i));
 
     struct Highlight {
         int start = 0;
@@ -1890,22 +2539,44 @@ bool EditorItem::lineRenderedNow(int line, const QSet<int> &activeBlocks) const
     return true;
 }
 
-QSet<int> EditorItem::activeMarkdownBlocks() const
+const QSet<int> &EditorItem::activeMarkdownBlocks() const
 {
-    QSet<int> active;
-    if (!m_document || !m_markdownPreview)
-        return active;
-    const int cursorLine = m_document->lineForOffset(m_cursor);
-    const qint64 start = selectionStart();
-    const qint64 end = selectionEnd();
-    const int minLine = m_document->lineForOffset(start);
-    const int maxLine = m_document->lineForOffset(end);
-    return m_markdownPreview->activeBlocks(cursorLine, minLine, maxLine, end > start);
+    if (m_activeBlocksValid && m_activeBlocksCursor == m_cursor
+        && m_activeBlocksAnchor == m_anchor)
+        return m_activeBlocksCache;
+    m_activeBlocksCache.clear();
+    m_activeBlocksCursor = m_cursor;
+    m_activeBlocksAnchor = m_anchor;
+    m_activeBlocksValid = true;
+    if (m_document && m_markdownPreview) {
+        const int cursorLine = m_document->lineForOffset(m_cursor);
+        const qint64 start = selectionStart();
+        const qint64 end = selectionEnd();
+        const int minLine = m_document->lineForOffset(start);
+        const int maxLine = m_document->lineForOffset(end);
+        m_activeBlocksCache = m_markdownPreview->activeBlocks(cursorLine, minLine, maxLine,
+                                                              end > start);
+    }
+    return m_activeBlocksCache;
+}
+
+void EditorItem::invalidateLineLayoutIfActiveChanged() const
+{
+    const bool preview = previewActive() && m_markdownPreview && m_markdownPreview->hasData()
+                         && m_document
+                         && m_markdownPreview->lineCount() == m_document->lineCount();
+    if (!preview) {
+        if (!m_lineLayoutActiveBlocks.isEmpty())
+            invalidateLineLayoutHeightsOnly();
+        return;
+    }
+    if (activeMarkdownBlocks() != m_lineLayoutActiveBlocks)
+        invalidateLineLayoutHeightsOnly();
 }
 
 qreal EditorItem::markdownCharWidth() const
 {
-    return QFontMetricsF(m_font).averageCharWidth();
+    return m_markdownCharWidth;
 }
 
 QColor EditorItem::paletteRole(const QString &key, const QColor &fallback) const
@@ -1988,12 +2659,202 @@ QColor EditorItem::markdownColor(const MarkdownRun &run, int headingLevel) const
     return previewRoleColor(run.color);
 }
 
+EditorItem::MarkdownRunLayout EditorItem::layoutImageRun(const MarkdownRun &run, int lineIndex,
+                                                         qreal maxWidth, bool requestImages) const
+{
+    MarkdownRunLayout item;
+    item.image = true;
+    item.imageWiki = run.imageKind == MarkdownImageKind::Wiki;
+    item.imageTarget = run.imageTarget;
+    item.requestedWidth = run.imageWidth;
+    item.requestedHeight = run.imageHeight;
+    item.sourceStart = run.sourceStart;
+    item.sourceEnd = run.sourceEnd;
+    item.imageWidth = 260.0;
+    item.imageHeight = 80.0;
+
+    QString errorKey = run.imageError;
+    bool broken = false;
+    bool canFind = false;
+    bool canFix = false;
+    ImageUtils::ImageRequest request;
+    bool haveRequest = false;
+
+    if (errorKey.isEmpty()) {
+        if (run.imageKind == MarkdownImageKind::DataUri) {
+            if (run.imageDataColumn < 0 || run.imageDataLength <= 0) {
+                errorKey = QStringLiteral("image.error.invalid");
+            } else if (run.imageDataLength > ImageUtils::MaxDataUriBase64Bytes) {
+                errorKey = QStringLiteral("image.error.too_large_file");
+            } else {
+                const QString ext = ImageUtils::canonicalExtensionForMime(run.imageMime);
+                if (ext.isEmpty()) {
+                    errorKey = QStringLiteral("image.error.unsupported");
+                } else {
+                    const QString notePath = m_document ? m_document->filePath() : QString();
+                    const QString key = ImageUtils::ImageRequest::dataKey(
+                        notePath, run.imageDataColumn, run.imageDataLength, run.imageDataHash);
+                    if (!m_imageCache) {
+                        errorKey = QStringLiteral("image.error.memory");
+                    } else if (!m_imageCache->hasKey(key)) {
+                        if (!requestImages) {
+                            item.imageLoading = true;
+                        } else {
+                            const qint64 lineStart = m_document ? m_document->lineStart(lineIndex) : 0;
+                            const QString dataUri = m_document
+                                ? m_document->slice(lineStart + run.imageDataColumn, run.imageDataLength)
+                                : QString();
+                            if (dataUri.isEmpty())
+                                errorKey = QStringLiteral("image.error.invalid");
+                            else {
+                                request.kind = ImageUtils::ImageRequest::Kind::DataUri;
+                                request.key = key;
+                                request.dataUri = dataUri;
+                                request.extension = ext;
+                                haveRequest = true;
+                            }
+                        }
+                    } else {
+                        request.key = key;
+                    }
+                    if (errorKey.isEmpty() && m_imageCache && m_imageCache->hasKey(key)
+                        && !haveRequest) {
+                        const ImageUtils::ImageResult cached = m_imageCache->cachedResult(key);
+                        if (cached.state == ImageUtils::ImageResult::State::Ready) {
+                            item.imageData = cached.image;
+                            item.naturalSize = cached.naturalSize;
+                        } else if (cached.state == ImageUtils::ImageResult::State::Loading) {
+                            item.imageLoading = true;
+                        } else {
+                            errorKey = cached.errorKey.isEmpty() ? QStringLiteral("image.error.invalid")
+                                                                 : cached.errorKey;
+                            item.imageErrorDetail = cached.errorDetail;
+                        }
+                    }
+                }
+            }
+        } else if (m_notes && !m_notes->vaultRoot().isEmpty() && m_document) {
+            const QString noteRel = m_notes->relativePath(m_document->filePath());
+            const NoteIndex::ImageResolution resolution = m_notes->resolveImageLink(
+                run.imageKind, run.imageTarget, noteRel);
+            if (resolution.status == NoteIndex::ImageResolutionStatus::Ok) {
+                request.kind = ImageUtils::ImageRequest::Kind::VaultFile;
+                request.relPath = resolution.relPath;
+                request.key = ImageUtils::ImageRequest::vaultKey(resolution.relPath);
+                request.extension = ImageUtils::canonicalExtensionForName(resolution.relPath);
+                haveRequest = true;
+            } else {
+                errorKey = resolution.errorKey.isEmpty() ? QStringLiteral("image.error.not_found")
+                                                         : resolution.errorKey;
+                broken = resolution.status == NoteIndex::ImageResolutionStatus::NotFound
+                         || resolution.status == NoteIndex::ImageResolutionStatus::Ambiguous;
+                canFind = broken;
+                canFix = broken || resolution.status == NoteIndex::ImageResolutionStatus::Invalid;
+            }
+        } else if (m_document) {
+            const ImageUtils::SingleImageResolution resolved = ImageUtils::resolveSingleImagePath(
+                m_document->filePath(), run.imageTarget,
+                run.imageKind == MarkdownImageKind::Markdown);
+            if (!resolved.ok) {
+                errorKey = resolved.errorKey;
+                broken = errorKey == QStringLiteral("image.error.not_found");
+            } else {
+                request.kind = ImageUtils::ImageRequest::Kind::SingleFile;
+                request.absPath = resolved.absPath;
+                request.key = ImageUtils::ImageRequest::fileKey(resolved.absPath);
+                request.extension = ImageUtils::canonicalExtensionForName(resolved.absPath);
+                haveRequest = true;
+            }
+        } else {
+            errorKey = QStringLiteral("image.error.not_found");
+            broken = true;
+        }
+    }
+
+    if (errorKey.isEmpty() && haveRequest && m_imageCache) {
+        if (requestImages) {
+            const ImageUtils::ImageResult result = m_imageCache->request(request);
+            if (result.state == ImageUtils::ImageResult::State::Ready) {
+                item.imageData = result.image;
+                item.naturalSize = result.naturalSize;
+            } else if (result.state == ImageUtils::ImageResult::State::Loading) {
+                item.imageLoading = true;
+            } else {
+                errorKey = result.errorKey.isEmpty() ? QStringLiteral("image.error.invalid")
+                                                     : result.errorKey;
+                item.imageErrorDetail = result.errorDetail;
+            }
+        } else {
+            const ImageUtils::ImageResult cached = m_imageCache->cachedResult(request.key);
+            if (m_imageCache->hasKey(request.key)
+                && cached.state == ImageUtils::ImageResult::State::Ready) {
+                item.imageData = cached.image;
+                item.naturalSize = cached.naturalSize;
+            } else if (m_imageCache->hasKey(request.key)
+                       && cached.state == ImageUtils::ImageResult::State::Error) {
+                errorKey = cached.errorKey.isEmpty() ? QStringLiteral("image.error.invalid")
+                                                     : cached.errorKey;
+                item.imageErrorDetail = cached.errorDetail;
+            } else {
+                item.imageLoading = true;
+            }
+        }
+    } else if (errorKey.isEmpty() && !m_imageCache) {
+        errorKey = QStringLiteral("image.error.memory");
+    }
+
+    if (!errorKey.isEmpty()) {
+        item.imageErrorKey = errorKey;
+        item.imageBroken = broken;
+        item.imageCanFind = canFind;
+        item.imageCanFix = canFix;
+        item.imageInvalid = true;
+        item.imageWidth = qMin<qreal>(280.0, maxWidth > 0 ? maxWidth : 280.0);
+        item.imageHeight = (canFind || canFix) ? 86.0 : 58.0;
+        return item;
+    }
+
+    int reqW = run.imageWidth;
+    int reqH = run.imageHeight;
+    if (m_resize.active && m_resize.line == lineIndex
+        && m_resize.sourceStart == run.sourceStart
+        && m_resize.kind == run.imageKind) {
+        reqW = m_resize.width;
+        reqH = 0;
+    }
+    item.requestedWidth = reqW;
+    item.requestedHeight = reqH;
+    if (item.imageData.isNull() && item.imageLoading) {
+        const qreal width = reqW > 0 ? qMin<qreal>(reqW, maxWidth > 0 ? maxWidth : reqW) : 240.0;
+        const qreal height = reqW > 0 && reqH > 0 ? qMax<qreal>(24.0, width * reqH / reqW)
+                                                 : (reqW > 0 ? width * 0.6 : 140.0);
+        item.imageWidth = qMax<qreal>(24.0, width);
+        item.imageHeight = qMax<qreal>(24.0, height);
+        return item;
+    }
+    QSize natural = item.naturalSize;
+    if (!natural.isValid() || natural.width() <= 0 || natural.height() <= 0)
+        natural = item.imageData.size();
+    QSize display = ImageUtils::fittedDisplaySize(natural, reqW, reqH);
+    if (!display.isValid() || display.width() <= 0 || display.height() <= 0)
+        display = QSize(64, 64);
+    if (maxWidth > 0 && display.width() > maxWidth) {
+        display.setHeight(qMax(1, qRound(display.height() * maxWidth / display.width())));
+        display.setWidth(qMax(1, qRound(maxWidth)));
+    }
+    item.imageWidth = display.width();
+    item.imageHeight = display.height();
+    return item;
+}
+
 QVector<EditorItem::MarkdownRunLayout> EditorItem::layoutMarkdownRuns(
-    const MarkdownLine &line, qreal startX, bool forceBold) const
+    const MarkdownLine &line, int lineIndex, qreal startX, bool forceBold,
+    bool requestImages) const
 {
     QVector<MarkdownRunLayout> layouts;
     layouts.reserve(line.runs.size());
     qreal total = 0.0;
+    const qreal available = qMax<qreal>(80.0, width() - textLeft() - rightPadding());
     for (int i = 0; i < line.runs.size(); ++i) {
         const MarkdownRun &run = line.runs.at(i);
         MarkdownRunLayout item;
@@ -2001,7 +2862,11 @@ QVector<EditorItem::MarkdownRunLayout> EditorItem::layoutMarkdownRuns(
         item.font = markdownFont(run, line.headingLevel, forceBold);
         item.sourceStart = run.sourceStart;
         item.sourceEnd = run.sourceEnd;
-        if (run.style & MdStyleEmbed) {
+        if (run.imageKind != MarkdownImageKind::None) {
+            item = layoutImageRun(run, lineIndex, available, requestImages);
+            item.runIndex = i;
+            item.font = markdownFont(run, line.headingLevel, forceBold);
+        } else if (run.style & MdStyleEmbed) {
             item.embed = true;
             item.embedTarget = run.url.isEmpty() ? run.text : run.url;
             if (m_notes && m_document)
@@ -2034,7 +2899,8 @@ QVector<EditorItem::MarkdownRunLayout> EditorItem::layoutMarkdownRuns(
 }
 
 QVector<EditorItem::MarkdownRowLayout> EditorItem::layoutMarkdownRows(
-    const MarkdownLine &line, qreal startX, qreal availableWidth, bool forceBold) const
+    const MarkdownLine &line, int lineIndex, qreal startX, qreal availableWidth, bool forceBold,
+    bool requestImages) const
 {
     QVector<MarkdownRowLayout> rows;
     rows.append(MarkdownRowLayout());
@@ -2043,12 +2909,24 @@ QVector<EditorItem::MarkdownRowLayout> EditorItem::layoutMarkdownRows(
     auto appendItem = [&](MarkdownRunLayout item) {
         item.x = rows.last().width;
         rows.last().width += item.width;
+        if (item.image)
+            rows.last().height = qMax(rows.last().height, item.imageHeight + 4.0);
         rows.last().layouts.append(item);
     };
 
     for (int i = 0; i < line.runs.size(); ++i) {
         const MarkdownRun &run = line.runs.at(i);
         const QFont font = markdownFont(run, line.headingLevel, forceBold);
+        if (run.imageKind != MarkdownImageKind::None) {
+            MarkdownRunLayout item = layoutImageRun(run, lineIndex, maxWidth, requestImages);
+            item.runIndex = i;
+            item.font = font;
+            item.width = item.imageWidth;
+            if (rows.last().width > 0.0 && rows.last().width + item.width > maxWidth)
+                rows.append(MarkdownRowLayout());
+            appendItem(item);
+            continue;
+        }
         if (run.style & MdStyleEmbed) {
             MarkdownRunLayout item;
             item.runIndex = i;
@@ -2165,6 +3043,10 @@ void EditorItem::paintMarkdownRuns(QPainter *painter, int lineIndex, const Markd
             continue;
         const MarkdownRun &run = runs.at(layout.runIndex);
         const QColor color = markdownColor(run, line.headingLevel);
+        if (layout.image) {
+            drawImageLayout(painter, layout, layout.x, y, rowHeight, lineIndex);
+            continue;
+        }
         if (layout.embed) {
             const QColor accent = paletteRole(QStringLiteral("accent"), m_caretColor);
             painter->fillRect(QRectF(layout.x, y + 2.0, layout.width, rowHeight - 4.0),
@@ -2240,6 +3122,84 @@ void EditorItem::paintMarkdownRuns(QPainter *painter, int lineIndex, const Markd
     }
 }
 
+void EditorItem::drawImageLayout(QPainter *painter, const MarkdownRunLayout &layout,
+                                 qreal x, qreal y, qreal rowHeight, int lineIndex) const
+{
+    Q_UNUSED(rowHeight);
+    const QRectF rect(x, y + 2.0, layout.imageWidth, layout.imageHeight);
+    const QColor accent = paletteRole(QStringLiteral("accent"), m_caretColor);
+    if (!layout.imageErrorKey.isEmpty()) {
+        painter->save();
+        painter->setPen(QPen(QColor::fromRgbF(m_foregroundColor.redF(), m_foregroundColor.greenF(),
+                                             m_foregroundColor.blueF(), 0.18), 1.0));
+        painter->setBrush(QColor::fromRgbF(m_foregroundColor.redF(), m_foregroundColor.greenF(),
+                                           m_foregroundColor.blueF(), 0.05));
+        painter->drawRoundedRect(rect, 3.0, 3.0);
+        QFont font = m_font;
+        font.setPixelSize(qMax(9, m_fontPixelSize - 1));
+        painter->setFont(font);
+        painter->setPen(m_foregroundColor);
+        const QString message = m_imageLabels.value(layout.imageErrorKey,
+                                                    layout.imageErrorKey).toString();
+        const QFontMetricsF metrics(font);
+        const qreal textHeight = layout.imageCanFind || layout.imageCanFix ? 24.0 : rect.height() - 12.0;
+        painter->drawText(QRectF(rect.left() + 8.0, rect.top() + 4.0, rect.width() - 16.0,
+                                 textHeight),
+                          Qt::AlignLeft | Qt::AlignVCenter,
+                          metrics.elidedText(message, Qt::ElideRight, rect.width() - 16.0));
+        if (layout.imageCanFind || layout.imageCanFix) {
+            const qreal buttonWidth = qMin<qreal>(96.0, (rect.width() - 22.0) / 2.0);
+            const qreal buttonY = rect.bottom() - 28.0;
+            const QRectF findRect(rect.left() + 8.0, buttonY, buttonWidth, 22.0);
+            const QRectF fixRect(findRect.right() + 6.0, buttonY,
+                                 qMax<qreal>(40.0, rect.width() - buttonWidth - 22.0), 22.0);
+            auto drawButton = [&](const QRectF &r, const QString &label) {
+                painter->setPen(QPen(QColor::fromRgbF(accent.redF(), accent.greenF(),
+                                                     accent.blueF(), 0.55), 1.0));
+                painter->setBrush(QColor::fromRgbF(accent.redF(), accent.greenF(), accent.blueF(),
+                                                   0.12));
+                painter->drawRoundedRect(r, 2.0, 2.0);
+                painter->setPen(accent);
+                painter->drawText(r, Qt::AlignCenter,
+                                  metrics.elidedText(label, Qt::ElideRight, r.width() - 4.0));
+            };
+            if (layout.imageCanFind)
+                drawButton(findRect, m_imageLabels.value(QStringLiteral("image.action.find"),
+                                                        QStringLiteral("Find file")).toString());
+            if (layout.imageCanFix)
+                drawButton(fixRect, m_imageLabels.value(QStringLiteral("image.action.fix"),
+                                                       QStringLiteral("Fix link")).toString());
+        }
+        painter->restore();
+        return;
+    }
+    if (layout.imageLoading || layout.imageData.isNull()) {
+        painter->save();
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor::fromRgbF(m_foregroundColor.redF(), m_foregroundColor.greenF(),
+                                           m_foregroundColor.blueF(), 0.07));
+        painter->drawRoundedRect(rect, 3.0, 3.0);
+        painter->setPen(m_lineNumberColor);
+        painter->drawText(rect, Qt::AlignCenter, QStringLiteral("\u2026"));
+        painter->restore();
+        return;
+    }
+    painter->save();
+    painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter->drawImage(rect, layout.imageData);
+    const bool resizeActive = m_resize.active && m_resize.line == lineIndex
+                              && m_resize.sourceStart == layout.sourceStart;
+    const bool hovered = m_hoverImageLine == lineIndex
+                         && m_hoverImageSourceStart == layout.sourceStart;
+    if (resizeActive || hovered) {
+        const QRectF handle(rect.right() - 11.0, rect.bottom() - 11.0, 10.0, 10.0);
+        painter->setPen(QPen(accent, 1.2));
+        painter->setBrush(QColor::fromRgbF(accent.redF(), accent.greenF(), accent.blueF(), 0.55));
+        painter->drawRect(handle);
+    }
+    painter->restore();
+}
+
 void EditorItem::drawCheckbox(QPainter *painter, qreal x, qreal y, qreal rowHeight, bool checked) const
 {
     const qreal size = 12.0;
@@ -2301,8 +3261,8 @@ void EditorItem::drawMarkdownTable(QPainter *painter, int lineIndex, const Markd
             cellLine.runs = cellRuns;
             cellLine.align = block.tableAligns.value(c, 0);
             const qreal inner = qMax<qreal>(20.0, colWidth - 2.0 * TableCellPadding);
-            cellRows[c] = layoutMarkdownRows(cellLine, colX + TableCellPadding, inner,
-                                             line.tableHeader);
+            cellRows[c] = layoutMarkdownRows(cellLine, lineIndex, colX + TableCellPadding, inner,
+                                             line.tableHeader, true);
             maxRows = qMax(maxRows, cellRows.at(c).size());
         }
         colX += colWidth;
@@ -2402,13 +3362,33 @@ void EditorItem::drawMarkdownLine(QPainter *painter, int lineIndex, qreal y,
     }
     const qreal available = qMax<qreal>(40.0, width() - rightPadding() - startX);
     if (markdownBlockWraps(block)) {
-        const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, startX, available, false);
-        for (int r = 0; r < rows.size(); ++r) {
-            paintMarkdownRuns(painter, lineIndex, line, line.runs, rows.at(r).layouts,
-                              y + r * rowHeight, rowHeight, false);
+        const int cacheKey = lineIndex * 2 + 1;
+        CachedPaintRows cached;
+        const auto cacheIt = m_paintRowCache.constFind(cacheKey);
+        if (cacheIt != m_paintRowCache.constEnd()
+            && cacheIt->requestImages
+            && qFuzzyCompare(cacheIt->viewWidth + 1.0, width() + 1.0)
+            && qFuzzyCompare(cacheIt->startX + 1.0, startX + 1.0)) {
+            cached = cacheIt.value();
+        } else {
+            cached.viewWidth = width();
+            cached.startX = startX;
+            cached.requestImages = true;
+            cached.rows = layoutMarkdownRows(line, lineIndex, startX, available, false, true);
+            cached.heights = markdownRowHeights(lineIndex, cached.rows);
+            if (m_paintRowCache.size() > 4096)
+                m_paintRowCache.clear();
+            m_paintRowCache.insert(cacheKey, cached);
+        }
+        qreal rowTop = y;
+        for (int r = 0; r < cached.rows.size(); ++r) {
+            const qreal rowHeightForRow = cached.heights.value(r, rowHeight);
+            paintMarkdownRuns(painter, lineIndex, line, line.runs, cached.rows.at(r).layouts,
+                              rowTop, rowHeightForRow, false);
+            rowTop += rowHeightForRow;
         }
     } else {
-        const auto layouts = layoutMarkdownRuns(line, startX, false);
+        const auto layouts = layoutMarkdownRuns(line, lineIndex, startX, false, true);
         paintMarkdownRuns(painter, lineIndex, line, line.runs, layouts, y, rowHeight, false);
     }
 }
@@ -2562,7 +3542,7 @@ qint64 EditorItem::renderedPositionAt(int lineIndex, const QPointF &point) const
                 cellLine.align = block.tableAligns.value(col, 0);
                 const qreal inner = qMax<qreal>(20.0, widths.value(col) - 2.0 * TableCellPadding);
                 const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(
-                        cellLine, colX + TableCellPadding, inner, line.tableHeader);
+                        cellLine, lineIndex, colX + TableCellPadding, inner, line.tableHeader, true);
                 if (!rows.isEmpty()) {
                     const qreal cellTop = lineY(lineIndex) + 5.0;
                     const int rowIndex = qBound(0,
@@ -2609,16 +3589,19 @@ qint64 EditorItem::renderedPositionAt(int lineIndex, const QPointF &point) const
         if (layout.runIndex < 0 || layout.runIndex >= runList.size())
             return lineStart;
         const MarkdownRun &run = runList.at(layout.runIndex);
-        if (point.x() < layout.x || point.x() > layout.x + layout.width)
-            return -1;
+        if (layout.image) {
+            const int col = run.sourceStart >= 0 ? run.sourceStart : 0;
+            return lineStart + qBound(0, col, rawLine.size());
+        }
         const QFontMetricsF metrics(layout.font);
         int best = 0;
         qreal bestDistance = 1e9;
         const QString &text = layout.text.isEmpty() ? run.text : layout.text;
         if (!layout.embed) {
+            const qreal localX = qBound<qreal>(0.0, point.x() - layout.x, layout.width);
             for (int k = 0; k <= text.size(); ++k) {
                 const qreal w = k == 0 ? 0.0 : metrics.horizontalAdvance(text.left(k));
-                const qreal distance = std::abs(point.x() - (layout.x + w));
+                const qreal distance = std::abs(localX - w);
                 if (distance < bestDistance) {
                     bestDistance = distance;
                     best = k;
@@ -2629,20 +3612,31 @@ qint64 EditorItem::renderedPositionAt(int lineIndex, const QPointF &point) const
         const int sourceColumn = baseSource >= 0 ? baseSource + best : 0;
         return lineStart + qBound(0, sourceColumn, rawLine.size());
     };
-    if (markdownBlockWraps(block)) {
-        const qreal rowHeight = markdownBaseRowHeight(lineIndex, line, block);
-        const qreal available = qMax<qreal>(40.0, width() - rightPadding() - startX);
-        const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, startX, available, false);
-        if (!rows.isEmpty()) {
-            const int rowIndex = qBound(0,
-                    static_cast<int>(std::floor((point.y() - lineY(lineIndex))
-                                                / qMax<qreal>(1.0, rowHeight))),
-                    rows.size() - 1);
-            for (const MarkdownRunLayout &layout : rows.at(rowIndex).layouts) {
-                const qint64 resolved = resolveLayout(layout, line.runs);
-                if (resolved >= 0)
-                    return resolved;
+    const auto resolveNearestLayout = [&](const QVector<MarkdownRunLayout> &layouts) -> qint64 {
+        const MarkdownRunLayout *closest = nullptr;
+        qreal closestDistance = 1e9;
+        for (const MarkdownRunLayout &layout : layouts) {
+            const qreal left = layout.x;
+            const qreal right = layout.x + layout.width;
+            const qreal distance = point.x() < left ? left - point.x()
+                                  : point.x() > right ? point.x() - right : 0.0;
+            if (distance < closestDistance) {
+                closestDistance = distance;
+                closest = &layout;
             }
+        }
+        return closest ? resolveLayout(*closest, line.runs) : -1;
+    };
+    if (markdownBlockWraps(block)) {
+        const qreal available = qMax<qreal>(40.0, width() - rightPadding() - startX);
+        const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, lineIndex, startX, available,
+                                                                   false, true);
+        if (!rows.isEmpty()) {
+            const int rowIndex = markdownRowIndexAt(lineIndex, rows,
+                                                    point.y() - lineY(lineIndex));
+            const qint64 resolved = resolveNearestLayout(rows.at(rowIndex).layouts);
+            if (resolved >= 0)
+                return resolved;
             for (int r = rowIndex; r >= 0; --r) {
                 if (!rows.at(r).layouts.isEmpty()) {
                     const MarkdownRunLayout &layout = rows.at(r).layouts.last();
@@ -2653,15 +3647,293 @@ qint64 EditorItem::renderedPositionAt(int lineIndex, const QPointF &point) const
         }
         return lineStart;
     }
-    const auto layouts = layoutMarkdownRuns(line, startX, false);
-    for (const MarkdownRunLayout &layout : layouts) {
-        const qint64 resolved = resolveLayout(layout, line.runs);
-        if (resolved >= 0)
-            return resolved;
-    }
+    const auto layouts = layoutMarkdownRuns(line, lineIndex, startX, false, true);
+    const qint64 resolved = resolveNearestLayout(layouts);
+    if (resolved >= 0)
+        return resolved;
     const MarkdownRun &lastRun = line.runs.last();
     int sourceColumn = lastRun.sourceEnd >= 0 ? lastRun.sourceEnd : rawLine.size();
     return lineStart + qBound(0, sourceColumn, rawLine.size());
+}
+
+bool EditorItem::imageHitAt(const QPointF &point, ContextImage *context, bool *onHandle,
+                            QString *action) const
+{
+    if (onHandle)
+        *onHandle = false;
+    if (action)
+        action->clear();
+    if (!m_document || !m_markdownPreview || !previewActive() || !markdownUsable())
+        return false;
+    const qreal contentY = point.y() - topPadding() + m_scrollY;
+    const int lineIndex = lineAtContentY(contentY);
+    const QSet<int> active = activeMarkdownBlocks();
+    if (!lineRenderedNow(lineIndex, active))
+        return false;
+    const MarkdownLine &line = m_markdownPreview->line(lineIndex);
+    if (line.blockIndex < 0)
+        return false;
+    const MarkdownBlock &block = m_markdownPreview->block(line.blockIndex);
+    const qreal charW = markdownCharWidth();
+    qreal startX = textLeft() - m_xOffset + line.indentChars * charW;
+    if (line.task)
+        startX += 3.0 * charW;
+    const qreal available = qMax<qreal>(40.0, width() - rightPadding() - startX);
+    QVector<MarkdownRunLayout> layouts;
+    qreal rowTop = lineY(lineIndex);
+    if (markdownBlockWraps(block)) {
+        const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, lineIndex, startX, available,
+                                                                   false, true);
+        if (rows.isEmpty())
+            return false;
+        qreal rowOffset = 0.0;
+        qreal rowHeightForRow = 0.0;
+        const int rowIndex = markdownRowIndexAt(lineIndex, rows, point.y() - rowTop,
+                                                &rowOffset, &rowHeightForRow);
+        Q_UNUSED(rowHeightForRow);
+        rowTop += rowOffset;
+        layouts = rows.at(rowIndex).layouts;
+    } else {
+        layouts = layoutMarkdownRuns(line, lineIndex, startX, false, true);
+    }
+    for (const MarkdownRunLayout &layout : layouts) {
+        if (!layout.image || layout.runIndex < 0 || layout.runIndex >= line.runs.size())
+            continue;
+        const QRectF rect(layout.x, rowTop + 2.0, layout.imageWidth, layout.imageHeight);
+        if (!rect.contains(point))
+            continue;
+        const MarkdownRun &run = line.runs.at(layout.runIndex);
+        if (run.sourceStart < 0 || run.sourceEnd < run.sourceStart)
+            continue;
+        if (context) {
+            ContextImage ctx;
+            ctx.valid = true;
+            ctx.line = lineIndex;
+            ctx.sourceStart = run.sourceStart;
+            ctx.sourceLength = run.sourceEnd - run.sourceStart;
+            ctx.kind = run.imageKind;
+            ctx.target = run.imageTarget;
+            ctx.alt = run.text;
+            ctx.wiki = run.imageKind == MarkdownImageKind::Wiki;
+            ctx.error = !layout.imageErrorKey.isEmpty();
+            ctx.canResize = !ctx.error;
+            ctx.canFix = layout.imageCanFix;
+            ctx.width = qRound(layout.imageWidth);
+            ctx.height = qRound(layout.imageHeight);
+            const qint64 lineStart = m_document->lineStart(lineIndex);
+            ctx.linkText = m_document->slice(lineStart + ctx.sourceStart, ctx.sourceLength);
+            if (ctx.error) {
+                const qreal buttonWidth = qMin<qreal>(96.0, (rect.width() - 22.0) / 2.0);
+                const qreal buttonY = rect.bottom() - 28.0;
+                const QRectF findRect(rect.left() + 8.0, buttonY, buttonWidth, 22.0);
+                const QRectF fixRect(findRect.right() + 6.0, buttonY,
+                                     qMax<qreal>(40.0, rect.width() - buttonWidth - 22.0), 22.0);
+                if (action && layout.imageCanFind && findRect.contains(point))
+                    *action = QStringLiteral("find");
+                else if (action && layout.imageCanFix && fixRect.contains(point))
+                    *action = QStringLiteral("fix");
+            } else if (onHandle) {
+                const QRectF handle(rect.right() - 16.0, rect.bottom() - 16.0, 16.0, 16.0);
+                if (handle.contains(point))
+                    *onHandle = true;
+            }
+            *context = ctx;
+        }
+        return true;
+    }
+    return false;
+}
+
+QString EditorItem::resizedImageLink(const QString &link, MarkdownImageKind kind,
+                                     int width, int height) const
+{
+    if (kind == MarkdownImageKind::Wiki) {
+        if (!link.startsWith(QStringLiteral("![[")) || !link.endsWith(QStringLiteral("]]")))
+            return link;
+        const QString inner = link.mid(3, link.size() - 5);
+        const int pipe = inner.indexOf(QLatin1Char('|'));
+        const QString target = (pipe >= 0 ? inner.left(pipe) : inner).trimmed();
+        if (target.isEmpty())
+            return link;
+        if (width <= 0 || !ImageUtils::validateDisplaySize(width, height))
+            return QStringLiteral("![[") + target + QStringLiteral("]]");
+        const QString size = height > 0 ? QStringLiteral("%1x%2").arg(width).arg(height)
+                                        : QString::number(width);
+        return QStringLiteral("![[") + target + QLatin1Char('|') + size + QStringLiteral("]]");
+    }
+    const int open = link.indexOf(QStringLiteral("]("));
+    if (open < 0 || !link.endsWith(QLatin1Char(')')))
+        return link;
+    const int close = link.size() - 1;
+    const QString inner = link.mid(open + 2, close - open - 2).trimmed();
+    int destEnd = 0;
+    if (inner.startsWith(QLatin1Char('<'))) {
+        const int gt = inner.indexOf(QLatin1Char('>'));
+        destEnd = gt >= 0 ? gt + 1 : inner.size();
+    } else {
+        int space = 0;
+        while (space < inner.size() && !inner.at(space).isSpace())
+            ++space;
+        destEnd = space;
+    }
+    const QString dest = inner.left(destEnd);
+    if (dest.isEmpty())
+        return link;
+    QString result = link.left(open + 2) + dest;
+    if (width > 0 && ImageUtils::validateDisplaySize(width, height))
+        result += QStringLiteral(" \"") + ImageUtils::formatTitleDisplaySize(width, height)
+                  + QLatin1Char('"');
+    result += QLatin1Char(')');
+    return result;
+}
+
+QString EditorItem::rebuiltImageLink(const ContextImage &context, const QString &newTarget) const
+{
+    const QString target = newTarget.trimmed();
+    if (context.linkText.isEmpty() || target.isEmpty() || target.contains(QChar(0)))
+        return {};
+    if (context.kind == MarkdownImageKind::Wiki) {
+        const QString link = context.linkText;
+        if (!link.startsWith(QStringLiteral("![[")) || !link.endsWith(QStringLiteral("]]")))
+            return {};
+        const QString inner = link.mid(3, link.size() - 5);
+        const int pipe = inner.indexOf(QLatin1Char('|'));
+        const QString suffix = pipe >= 0 ? inner.mid(pipe) : QString();
+        return QStringLiteral("![[") + target + suffix + QStringLiteral("]]");
+    }
+    if (context.kind == MarkdownImageKind::Markdown) {
+        const QString link = context.linkText;
+        const int open = link.indexOf(QStringLiteral("]("));
+        if (open < 0 || !link.endsWith(QLatin1Char(')')))
+            return {};
+        const int close = link.size() - 1;
+        const QString inner = link.mid(open + 2, close - open - 2).trimmed();
+        int destEnd = 0;
+        if (inner.startsWith(QLatin1Char('<'))) {
+            const int gt = inner.indexOf(QLatin1Char('>'));
+            destEnd = gt >= 0 ? gt + 1 : inner.size();
+        } else {
+            while (destEnd < inner.size() && !inner.at(destEnd).isSpace())
+                ++destEnd;
+        }
+        const QString rest = inner.mid(destEnd);
+        return link.left(open + 2) + target + rest + QLatin1Char(')');
+    }
+    return {};
+}
+
+void EditorItem::replaceDocumentRange(int line, int column, int length, const QString &text)
+{
+    if (!m_document || line < 0 || line >= m_document->lineCount() || column < 0 || length < 0)
+        return;
+    const qint64 start = m_document->lineStart(line) + column;
+    if (start < 0 || start + length > m_document->length())
+        return;
+    m_suppressAutoEnsure = true;
+    m_document->edit(start, length, text);
+    m_suppressAutoEnsure = false;
+    invalidateLineLayout();
+    m_cursor = qBound<qint64>(0, m_cursor, m_document->length());
+    m_anchor = qBound<qint64>(0, m_anchor, m_document->length());
+    update();
+}
+
+void EditorItem::finishImageResize()
+{
+    if (!m_resize.active)
+        return;
+    const ResizeState state = m_resize;
+    m_resize = ResizeState();
+    if (state.width <= 0)
+        return;
+    replaceDocumentRange(state.line, state.sourceStart, state.sourceLength,
+                         resizedImageLink(state.linkText, state.kind, state.width, state.height));
+}
+
+int EditorItem::contextImageWidth() const
+{
+    return m_contextImage.width;
+}
+
+int EditorItem::contextImageHeight() const
+{
+    return m_contextImage.height;
+}
+
+QString EditorItem::contextImageTarget() const
+{
+    return m_contextImage.target;
+}
+
+bool EditorItem::contextImageIsWiki() const
+{
+    return m_contextImage.wiki;
+}
+
+bool EditorItem::contextImageHasError() const
+{
+    return m_contextImage.error;
+}
+
+bool EditorItem::contextImageCanFix() const
+{
+    return m_contextImage.valid && m_contextImage.canFix;
+}
+
+int EditorItem::contextImageLine() const
+{
+    return m_contextImage.line;
+}
+
+int EditorItem::contextImageColumn() const
+{
+    return m_contextImage.sourceStart;
+}
+
+int EditorItem::contextImageLength() const
+{
+    return m_contextImage.sourceLength;
+}
+
+QString EditorItem::contextImageLinkText() const
+{
+    return m_contextImage.linkText;
+}
+
+QString EditorItem::contextImageAlt() const
+{
+    return m_contextImage.alt;
+}
+
+void EditorItem::replaceContextImageTarget(const QString &newTarget)
+{
+    if (!m_contextImage.valid || !m_contextImage.canFix)
+        return;
+    const QString link = rebuiltImageLink(m_contextImage, newTarget);
+    if (link.isEmpty())
+        return;
+    replaceDocumentRange(m_contextImage.line, m_contextImage.sourceStart,
+                         m_contextImage.sourceLength, link);
+    m_contextImage = ContextImage();
+}
+
+void EditorItem::applyContextImageSize(int width, int height)
+{
+    if (!m_contextImage.valid || !m_contextImage.canResize || m_contextImage.error)
+        return;
+    if (width == 0 && height == 0) {
+        // Reset to natural size.
+    } else if (width < 1 || width > ImageUtils::MaxDisplaySide || height < 0
+               || height > ImageUtils::MaxDisplaySide) {
+        return;
+    }
+    const QString link = resizedImageLink(m_contextImage.linkText, m_contextImage.kind,
+                                         width, height);
+    if (link.isEmpty())
+        return;
+    replaceDocumentRange(m_contextImage.line, m_contextImage.sourceStart,
+                         m_contextImage.sourceLength, link);
+    m_contextImage = ContextImage();
 }
 
 bool EditorItem::markdownInteractiveAt(const QPointF &point) const
@@ -2708,7 +3980,7 @@ bool EditorItem::markdownInteractiveAt(const QPointF &point) const
         cellLine.align = block.tableAligns.value(col, 0);
         const qreal inner = qMax<qreal>(20.0, widths.value(col) - 2.0 * TableCellPadding);
         const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(
-                cellLine, colX + TableCellPadding, inner, line.tableHeader);
+                cellLine, lineIndex, colX + TableCellPadding, inner, line.tableHeader, true);
         if (rows.isEmpty())
             return false;
         const qreal cellTop = rowTop + 5.0;
@@ -2732,17 +4004,15 @@ bool EditorItem::markdownInteractiveAt(const QPointF &point) const
         return false;
     QVector<MarkdownRunLayout> layouts;
     if (markdownBlockWraps(block)) {
-        const qreal baseHeight = markdownBaseRowHeight(lineIndex, line, block);
         const qreal available = qMax<qreal>(40.0, width() - rightPadding() - startX);
-        const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, startX, available, false);
+        const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, lineIndex, startX, available,
+                                                                   false, true);
         if (!rows.isEmpty()) {
-            const int rowIndex = qBound(0,
-                    static_cast<int>(std::floor((point.y() - rowTop) / qMax<qreal>(1.0, baseHeight))),
-                    rows.size() - 1);
+            const int rowIndex = markdownRowIndexAt(lineIndex, rows, point.y() - rowTop);
             layouts = rows.at(rowIndex).layouts;
         }
     } else {
-        layouts = layoutMarkdownRuns(line, startX, false);
+        layouts = layoutMarkdownRuns(line, lineIndex, startX, false, true);
     }
     for (const MarkdownRunLayout &layout : layouts) {
         if (layout.runIndex < 0 || layout.runIndex >= line.runs.size())
@@ -2773,6 +4043,8 @@ bool EditorItem::tryOpenMarkdownLink(int lineIndex, const QPointF &point)
             if (point.x() < layout.x || point.x() > layout.x + layout.width)
                 continue;
             const MarkdownRun &run = runs.at(layout.runIndex);
+            if (run.imageKind != MarkdownImageKind::None)
+                continue;
             if (run.style & (MdStyleWiki | MdStyleEmbed)) {
                 if (!run.url.isEmpty()) {
                     emit noteLinkActivated(run.url);
@@ -2812,7 +4084,7 @@ bool EditorItem::tryOpenMarkdownLink(int lineIndex, const QPointF &point)
                 cellLine.align = block.tableAligns.value(c, 0);
                 const qreal inner = qMax<qreal>(20.0, colWidth - 2.0 * TableCellPadding);
                 const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(
-                        cellLine, colX + TableCellPadding, inner, line.tableHeader);
+                        cellLine, lineIndex, colX + TableCellPadding, inner, line.tableHeader, true);
                 if (!rows.isEmpty()) {
                     const int rowIndex = qBound(0,
                             static_cast<int>(std::floor((point.y() - tableTop) / m_lineHeight)),
@@ -2831,19 +4103,17 @@ bool EditorItem::tryOpenMarkdownLink(int lineIndex, const QPointF &point)
     if (line.task)
         startX += 3.0 * charW;
     if (markdownBlockWraps(block)) {
-        const qreal baseHeight = markdownBaseRowHeight(lineIndex, line, block);
         const qreal available = qMax<qreal>(40.0, width() - rightPadding() - startX);
-        const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, startX, available, false);
+        const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(line, lineIndex, startX, available,
+                                                                   false, true);
         if (!rows.isEmpty()) {
             const qreal rowTop = lineY(lineIndex);
-            const int rowIndex = qBound(0,
-                    static_cast<int>(std::floor((point.y() - rowTop) / qMax<qreal>(1.0, baseHeight))),
-                    rows.size() - 1);
+            const int rowIndex = markdownRowIndexAt(lineIndex, rows, point.y() - rowTop);
             return openRunAt(line.runs, rows.at(rowIndex).layouts);
         }
         return false;
     }
-    const auto layouts = layoutMarkdownRuns(line, startX, false);
+    const auto layouts = layoutMarkdownRuns(line, lineIndex, startX, false, true);
     return openRunAt(line.runs, layouts);
 }
 
@@ -3019,7 +4289,7 @@ void EditorItem::paint(QPainter *painter)
     }
 
     QPointF caret = cursorPoint();
-    const qreal caretRowHeight = qMax(m_lineHeight, lineHeightAt(caretLine));
+    const qreal caretRowHeight = m_lineHeight;
     if (!m_preedit.isEmpty()) {
         painter->setFont(m_font);
         const qreal baseline = caret.y() + (caretRowHeight - metrics.height()) / 2.0 + metrics.ascent();
@@ -3030,14 +4300,6 @@ void EditorItem::paint(QPainter *painter)
         caret.setX(caret.x() + preeditWidth);
     }
 
-    const bool renderedCaret = preview && lineRenderedNow(caretLine, activeBlocks);
-    if (hasActiveFocus() && m_caretVisible && !renderedCaret) {
-        painter->setPen(Qt::NoPen);
-        painter->setBrush(m_caretColor);
-        painter->drawRoundedRect(QRectF(caret.x(), caret.y() + 2.0, 2.0,
-                                        qMax<qreal>(2.0, caretRowHeight - 4.0)),
-                                 1.0, 1.0);
-    }
     painter->restore();
 
     if (gutter > 0.0) {

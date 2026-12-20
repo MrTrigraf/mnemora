@@ -1,14 +1,20 @@
 #pragma once
 
+#include "markdownpreview.h"
+
 #include <QHash>
 #include <QObject>
 #include <QPointer>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
+#include <memory>
 #include <QVariantList>
 #include <QVariantMap>
 #include <QVector>
+
+struct NoteSearchCache;
 
 class NoteIndex : public QObject {
     Q_OBJECT
@@ -25,13 +31,30 @@ public:
     void setShowHidden(bool showHidden);
     bool showHidden() const { return m_showHidden; }
     void notifyVaultChanged();
+    void notifyContentChanged();
 
     int revision() const { return m_revision; }
     QVariantList searchResults() const { return m_searchResults; }
     bool searchRunning() const { return m_searchRunning; }
 
+    enum class ImageResolutionStatus { Ok, NotFound, Ambiguous, Invalid, Unsupported };
+
+    struct ImageResolution {
+        ImageResolutionStatus status = ImageResolutionStatus::Invalid;
+        QString relPath;
+        QString errorKey;
+    };
+
     // Plain C++ API.
     QString resolveWikiTarget(const QString &target, const QString &fromRelPath) const;
+    ImageResolution resolveImageLink(MarkdownImageKind kind, const QString &target,
+                                     const QString &fromRelPath) const;
+    QStringList imageRels() const;
+    bool preferMarkdownLinks() const;
+    QString imageLinkForRel(const QString &imageRel, const QString &noteRel,
+                            int width = 0, int height = 0,
+                            const QString &alt = QString()) const;
+    QString relativePathBetween(const QString &fromDirRel, const QString &toRel) const;
     int headingLine(const QString &relPath, const QString &heading) const;
     QString relativePath(const QString &absPath) const;
     QString absolutePath(const QString &relPath) const;
@@ -89,8 +112,10 @@ private:
     void applySearchResult(int generation, const QVector<SearchHit> &hits);
 
     QStringList noteRels() const;
+    void ensureImageIndex() const;
     QVector<QString> allTextFiles() const;
     void collectFiles(const QString &relDir, bool notesOnly, QVector<QString> *out) const;
+    void collectImageFiles(const QString &relDir, QVector<QString> *out) const;
     bool pathExistsInsideRoot(const QString &absPath) const;
 
     QString m_root;
@@ -101,6 +126,13 @@ private:
     mutable QStringList m_noteRels;
     mutable bool m_filesCached = false;
     mutable QVector<QString> m_files;
+
+    mutable bool m_imageRelsCached = false;
+    mutable QStringList m_imageRels;
+    mutable QSet<QString> m_imageSet;
+    mutable QHash<QString, QStringList> m_imagesByName;
+    mutable bool m_preferMarkdownCached = false;
+    mutable bool m_preferMarkdownLinks = false;
 
     mutable bool m_folderIconsCached = false;
     mutable qint64 m_folderIconsMtime = -1;
@@ -119,4 +151,5 @@ private:
     bool m_searchTaskRunning = false;
     bool m_searchPending = false;
     QVariantList m_searchResults;
+    std::shared_ptr<NoteSearchCache> m_searchCache;
 };

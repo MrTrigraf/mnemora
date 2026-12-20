@@ -113,6 +113,8 @@ void TextDocument::resetFromDecoded(const QByteArray &originalBytes,
                                     const QString &decodedText,
                                     TextCodec::Encoding encoding, bool bom)
 {
+    ++m_contentSerial;
+    m_effectiveLengthCache = -1;
     m_path = identity.requestedPath;
     m_encoding = encoding;
     m_bom = bom;
@@ -216,9 +218,49 @@ void TextDocument::applyPieceEdit(qint64 pos, qint64 removeLength, const QString
 
 void TextDocument::notifyAfterBufferChange()
 {
+    ++m_contentSerial;
     emit contentChanged();
     emit undoStateChanged();
     emit modifiedChanged();
+}
+
+qint64 TextDocument::effectiveLengthWithoutDataUris() const
+{
+    const qint64 rawLength = length();
+    if (!m_largeFileMode || rawLength <= LargeFileThresholdBytes)
+        return rawLength;
+    if (m_effectiveLengthCache >= 0 && m_effectiveLengthSerial == m_contentSerial)
+        return m_effectiveLengthCache;
+    const QString all = text();
+    qint64 removed = 0;
+    int pos = 0;
+    while (pos < all.size()) {
+        const int dataAt = all.indexOf(QStringLiteral("data:image/"), pos, Qt::CaseInsensitive);
+        if (dataAt < 0)
+            break;
+        const int comma = all.indexOf(QLatin1Char(','), dataAt);
+        if (comma < 0 || comma - dataAt > 256)
+            break;
+        if (!all.mid(dataAt, comma - dataAt).contains(QStringLiteral(";base64"),
+                                                      Qt::CaseInsensitive)) {
+            pos = comma + 1;
+            continue;
+        }
+        int end = comma + 1;
+        while (end < all.size()) {
+            const QChar c = all.at(end);
+            if (!(c.isLetterOrNumber() || c == QLatin1Char('+') || c == QLatin1Char('/')
+                  || c == QLatin1Char('='))) {
+                break;
+            }
+            ++end;
+        }
+        removed += end - (comma + 1);
+        pos = qMax(end, comma + 1);
+    }
+    m_effectiveLengthCache = qMax<qint64>(0, rawLength - removed);
+    m_effectiveLengthSerial = m_contentSerial;
+    return m_effectiveLengthCache;
 }
 
 void TextDocument::trimUndoHistory()

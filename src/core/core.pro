@@ -5,14 +5,14 @@ QMAKE_CFLAGS += -std=c99
 
 include($$PWD/../../common.pri)
 
-QT += core gui qml quick network
+QT += core gui qml quick network svg
 
 DESTDIR = $$OUT_PWD/../../lib
 OBJECTS_DIR = $$OUT_PWD/obj
 MOC_DIR = $$OUT_PWD/moc
 RCC_DIR = $$OUT_PWD/rcc
 
-INCLUDEPATH += $$PWD $$PWD/../text $$PWD/../editor $$PWD/../syntax $$PWD/../vault $$PWD/../markdown $$PWD/../markdown/cmark-gfm $$PWD/../notes $$PWD/../git
+INCLUDEPATH += $$PWD $$PWD/../text $$PWD/../editor $$PWD/../syntax $$PWD/../vault $$PWD/../markdown $$PWD/../markdown/cmark-gfm $$PWD/../notes $$PWD/../git $$PWD/../images
 
 HEADERS += \
     appcontroller.h \
@@ -37,6 +37,9 @@ HEADERS += \
     ../vault/vaultutils.h \
     ../markdown/markdownpreview.h \
     ../notes/noteindex.h \
+    ../images/imageutils.h \
+    ../images/imagecache.h \
+    ../images/imagevieweritem.h \
     ../git/gitservice.h
 
 SOURCES += \
@@ -65,6 +68,9 @@ SOURCES += \
     ../vault/vaulttreemodel.cpp \
     ../markdown/markdownpreview.cpp \
     ../notes/noteindex.cpp \
+    ../images/imageutils.cpp \
+    ../images/imagecache.cpp \
+    ../images/imagevieweritem.cpp \
     ../git/gitservice.cpp \
     ../markdown/cmark-gfm/arena.c \
     ../markdown/cmark-gfm/autolink.c \

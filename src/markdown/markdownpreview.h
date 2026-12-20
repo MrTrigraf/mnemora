@@ -43,6 +43,13 @@ enum MarkdownStyleFlag : quint32 {
     MdStyleCalloutTitle = 1u << 14
 };
 
+enum class MarkdownImageKind {
+    None,
+    Markdown,
+    Wiki,
+    DataUri
+};
+
 enum MarkdownColorRole {
     MdColorDefault = 0,
     MdColorSecondary,
@@ -67,6 +74,16 @@ struct MarkdownRun {
     QString url;
     QColor customColor;
     QColor background;
+    MarkdownImageKind imageKind = MarkdownImageKind::None;
+    QString imageTarget;
+    QString imageMime;
+    QString imageTitle;
+    int imageWidth = 0;
+    int imageHeight = 0;
+    int imageDataColumn = -1;
+    int imageDataLength = 0;
+    quint64 imageDataHash = 0;
+    QString imageError;
 };
 
 struct MarkdownLine {

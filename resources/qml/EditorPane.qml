@@ -22,6 +22,8 @@ Item {
 
     signal saveRequested(int flags)
     signal gitDiffRequested()
+    signal brokenImageFindRequested()
+    signal brokenImageFixRequested()
 
     function focusEditor() {
         if (visible && controller.editorOpen && !root.blocked)
@@ -123,7 +125,9 @@ Item {
                     Layout.fillWidth: true
                     text: controller.largeFileHighlighting
                           ? translator.t("editor.big_file_banner_highlight")
-                          : translator.t("editor.big_file_banner")
+                          : controller.markdownPreviewAvailable
+                            ? translator.t("editor.big_file_banner_preview")
+                            : translator.t("editor.big_file_banner")
                     textFormat: Text.PlainText
                     color: theme.foreground
                     font.pixelSize: theme.textSize
@@ -301,6 +305,22 @@ Item {
                 enabled: !root.blocked
                 focus: enabled && visible
                 document: controller.document
+                imageCacheObject: controller.images
+                imageLabels: ({
+                    "image.error.not_found": translator.t("image.error.not_found"),
+                    "image.error.ambiguous": translator.t("image.error.ambiguous"),
+                    "image.error.invalid": translator.t("image.error.invalid"),
+                    "image.error.unsupported": translator.t("image.error.unsupported"),
+                    "image.error.security": translator.t("image.error.security"),
+                    "image.error.too_large_file": translator.t("image.error.too_large_file"),
+                    "image.error.too_large_pixels": translator.t("image.error.too_large_pixels"),
+                    "image.error.invalid_size": translator.t("image.error.invalid_size"),
+                    "image.error.memory": translator.t("image.error.memory"),
+                    "image.error.unsafe_svg": translator.t("image.error.unsafe_svg"),
+                    "image.error.cancelled": translator.t("image.error.cancelled"),
+                    "image.action.find": translator.t("image.action.find"),
+                    "image.action.fix": translator.t("image.action.fix")
+                })
                 languageId: controller.languageId
                 lineNumbersVisible: controller.languageId === "markdown"
                                     ? settings.showLineNumbersMarkdown
@@ -329,6 +349,27 @@ Item {
                 onCompletionDismissed: root.completionVisible = false
                 onCompletionNavigate: function(delta) { root.moveCompletion(delta) }
                 onCompletionAccept: function() { root.applyCompletionIndex(root.completionIndex) }
+                onClipboardImagePasteRequested: controller.handleClipboardImage()
+                onImageFilesPasted: function(paths) { controller.handleImageFilePaths(paths) }
+                onImageFilesDropped: function(paths) { controller.handleImageFilePaths(paths) }
+                onImageBytesDropped: function(base64, fileName, extension) {
+                    controller.handleImageBase64(base64, fileName, extension)
+                }
+                onBrokenImageFindRequested: root.brokenImageFindRequested()
+                onBrokenImageFixRequested: root.brokenImageFixRequested()
+            }
+
+            Rectangle {
+                id: editorCaret
+                visible: controller.editorOpen && editor.visible && editor.caretVisible
+                x: editor.caretRect.x
+                y: editor.caretRect.y
+                width: Math.max(1, editor.caretRect.width)
+                height: editor.caretRect.height
+                color: theme.accent
+                radius: 1
+                antialiasing: true
+                z: 20
             }
 
             Text {

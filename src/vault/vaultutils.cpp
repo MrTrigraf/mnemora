@@ -395,8 +395,12 @@ bool isBinaryName(const QString &name)
         QStringLiteral("png"),   QStringLiteral("jpg"),    QStringLiteral("jpeg"),
         QStringLiteral("gif"),   QStringLiteral("webp"),   QStringLiteral("bmp"),
         QStringLiteral("tif"),   QStringLiteral("tiff"),   QStringLiteral("ico"),
-        QStringLiteral("svg"),   QStringLiteral("avif"),   QStringLiteral("heic"),
-        QStringLiteral("heif"),  QStringLiteral("psd"),    QStringLiteral("xcf"),
+        QStringLiteral("tga"),   QStringLiteral("svg"),    QStringLiteral("avif"),
+        QStringLiteral("heic"),  QStringLiteral("heif"),   QStringLiteral("jxl"),
+        QStringLiteral("icns"),  QStringLiteral("wbmp"),   QStringLiteral("pnm"),
+        QStringLiteral("pbm"),   QStringLiteral("pgm"),    QStringLiteral("ppm"),
+        QStringLiteral("xbm"),   QStringLiteral("xpm"),    QStringLiteral("psd"),
+        QStringLiteral("xcf"),
         QStringLiteral("mp3"),   QStringLiteral("wav"),    QStringLiteral("ogg"),
         QStringLiteral("oga"),   QStringLiteral("flac"),   QStringLiteral("m4a"),
         QStringLiteral("aac"),   QStringLiteral("opus"),   QStringLiteral("wma"),
@@ -428,7 +432,8 @@ bool isBinaryName(const QString &name)
 bool isAlwaysHiddenName(const QString &name)
 {
     return name == QStringLiteral(".git") || name == QStringLiteral(".obsidian")
-           || name == QStringLiteral(".mnemora");
+           || name == QStringLiteral(".mnemora")
+           || name.startsWith(QStringLiteral(".mnemora-tmp-"));
 }
 
 bool isValidName(const QString &name)
@@ -1037,6 +1042,156 @@ bool writeNewFileNoFollow(const QString &dirAbs, const QString &name, const QByt
         fsyncFd(dirFd);
     ::close(dirFd);
     return ok;
+}
+
+bool writeNewFileAtomicNoFollow(const QString &dirAbs, const QString &name,
+                                const QByteArray &bytes, QString *error)
+{
+    if (!isValidName(name)) {
+        setError(error, QStringLiteral("Invalid file name."));
+        return false;
+    }
+    const int dirFd = openDirectoryFd(dirAbs, error);
+    if (dirFd < 0)
+        return false;
+
+    const QByteArray encoded = QFile::encodeName(name);
+    struct stat existing{};
+    if (::fstatat(dirFd, encoded.constData(), &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+        setError(error, QStringLiteral("Destination already exists."));
+        ::close(dirFd);
+        errno = EEXIST;
+        return false;
+    }
+    if (errno != ENOENT) {
+        setError(error, errnoString());
+        ::close(dirFd);
+        return false;
+    }
+
+    QByteArray tempName;
+    int fd = -1;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        tempName = QByteArray(".mnemora-tmp-")
+                   + QByteArray::number(static_cast<qulonglong>(::getpid())) + QByteArray("-")
+                   + QByteArray::number(QRandomGenerator::global()->generate64(), 16);
+        fd = ::openat(dirFd, tempName.constData(),
+                      O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0)
+            break;
+        if (errno != EEXIST) {
+            setError(error, errnoString());
+            ::close(dirFd);
+            return false;
+        }
+    }
+    if (fd < 0) {
+        setError(error, QStringLiteral("Cannot create temporary file."));
+        ::close(dirFd);
+        return false;
+    }
+
+    bool ok = writeAll(fd, bytes) && fsyncFd(fd);
+    if (ok && ::fchmod(fd, 0644) != 0) {
+        setError(error, errnoString());
+        ok = false;
+    }
+    if (!ok && error && error->isEmpty())
+        setError(error, errnoString());
+    if (::close(fd) != 0 && ok) {
+        setError(error, errnoString());
+        ok = false;
+    }
+    if (!ok) {
+        ::unlinkat(dirFd, tempName.constData(), 0);
+        ::close(dirFd);
+        return false;
+    }
+
+    long result = ::syscall(SYS_renameat2, dirFd, tempName.constData(), dirFd,
+                            encoded.constData(), RENAME_NOREPLACE);
+    if (result != 0) {
+        const int code = errno;
+        ::unlinkat(dirFd, tempName.constData(), 0);
+        errno = code;
+        if (code == EEXIST)
+            setError(error, QStringLiteral("Destination already exists."));
+        else
+            setError(error, errnoString(code));
+        ::close(dirFd);
+        return false;
+    }
+    if (!fsyncFd(dirFd))
+        setError(error, errnoString());
+    ::close(dirFd);
+    return true;
+}
+
+bool readAbsoluteNoFollow(const QString &path, qint64 maxBytes, QByteArray *out,
+                          QString *error)
+{
+    if (out)
+        out->clear();
+    if (path.isEmpty() || !path.startsWith(QLatin1Char('/'))) {
+        setError(error, QStringLiteral("Invalid absolute path."));
+        return false;
+    }
+    QString parentDir;
+    QByteArray name;
+    if (!splitAbsoluteParent(path, &parentDir, &name, error))
+        return false;
+    const int parentFd = openDirectoryFd(parentDir, error);
+    if (parentFd < 0)
+        return false;
+    const int fd = ::openat(parentFd, name.constData(),
+                            O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    const int openErr = errno;
+    ::close(parentFd);
+    if (fd < 0) {
+        setError(error, openErr == ELOOP
+                            ? QStringLiteral("Symlink path components are not allowed.")
+                            : errnoString(openErr));
+        return false;
+    }
+    const bool ok = readAtFd(fd, maxBytes, out, nullptr, error);
+    ::close(fd);
+    return ok;
+}
+
+bool lstatAbsoluteNoFollow(const QString &path, struct stat *out, bool *exists,
+                           QString *error)
+{
+    if (exists)
+        *exists = false;
+    if (path.isEmpty() || !path.startsWith(QLatin1Char('/'))) {
+        setError(error, QStringLiteral("Invalid absolute path."));
+        return false;
+    }
+    QString parentDir;
+    QByteArray name;
+    if (!splitAbsoluteParent(path, &parentDir, &name, error))
+        return false;
+    const int parentFd = openDirectoryFd(parentDir, error);
+    if (parentFd < 0)
+        return false;
+    struct stat st{};
+    const int result = ::fstatat(parentFd, name.constData(), &st, AT_SYMLINK_NOFOLLOW);
+    const int statErr = errno;
+    ::close(parentFd);
+    if (result != 0) {
+        if (statErr == ENOENT || statErr == ENOTDIR) {
+            if (error)
+                error->clear();
+            return false;
+        }
+        setError(error, errnoString(statErr));
+        return false;
+    }
+    if (exists)
+        *exists = true;
+    if (out)
+        *out = st;
+    return true;
 }
 
 bool replaceFileNoFollow(const QString &dirAbs, const QString &name, const QByteArray &bytes,

@@ -2,16 +2,27 @@
 #include "language.h"
 #include "settings.h"
 #include "vaultutils.h"
+#include "../images/imageutils.h"
 
+#include <QBuffer>
+#include <QClipboard>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QGuiApplication>
+#include <QImage>
+#include <QMimeData>
 #include <QUrl>
 #include <QVariantMap>
+#include <cerrno>
+#include <sys/stat.h>
 
 AppController::AppController(Settings *settings, QObject *parent)
-    : QObject(parent), m_settings(settings), m_document(new TextDocument(this)),
+    : QObject(parent), m_settings(settings), m_images(new ImageUtils::ImageCache(this)),
+      m_document(new TextDocument(this)),
       m_search(new SearchController(m_document, this)), m_vault(new VaultController(this)),
-      m_notes(new NoteIndex(this)), m_git(new GitService(this)), m_picker(new FileBrowser(this))
+      m_notes(new NoteIndex(this)), m_git(new GitService(this)),
+      m_picker(new FileBrowser(this))
 {
     if (m_settings) {
         connect(m_settings, &Settings::recentFoldersChanged,
@@ -25,6 +36,11 @@ AppController::AppController(Settings *settings, QObject *parent)
     }
     m_markdownPreview = m_settings ? m_settings->markdownPreviewDefault() : true;
 
+    connect(m_images, &ImageUtils::ImageCache::changed, this, [this] {
+        if (m_imageViewerOpen)
+            refreshImageViewerState();
+    });
+
     connect(m_vault, &VaultController::showHiddenChanged, this, [this] {
         if (m_notes)
             m_notes->setShowHidden(m_vault->showHidden());
@@ -32,6 +48,14 @@ AppController::AppController(Settings *settings, QObject *parent)
     connect(m_vault, &VaultController::refreshed, this, [this] {
         if (m_notes)
             m_notes->notifyVaultChanged();
+        if (m_git)
+            m_git->notifyVaultChanged();
+        if (m_images)
+            m_images->invalidateAll();
+    });
+    connect(m_vault, &VaultController::contentRefreshed, this, [this] {
+        if (m_notes)
+            m_notes->notifyContentChanged();
         if (m_git)
             m_git->notifyVaultChanged();
     });
@@ -43,6 +67,8 @@ AppController::AppController(Settings *settings, QObject *parent)
             m_vault->refresh();
         if (m_notes)
             m_notes->notifyVaultChanged();
+        if (m_images)
+            m_images->invalidateAll();
         if (m_document && !m_document->filePath().isEmpty()) {
             if (!m_document->isModified()) {
                 const QString vaultRoot = (m_vault && m_vault->isOpen()) ? m_vault->rootPath()
@@ -80,6 +106,8 @@ AppController::AppController(Settings *settings, QObject *parent)
             [this](const QString &key, const QString &detail) { setError(key, detail); });
     connect(m_vault, &VaultController::pathMoved, this,
             [this](const QString &oldAbsPath, const QString &newAbsPath) {
+                if (m_images)
+                    m_images->invalidateAll();
                 if (m_document && !m_document->filePath().isEmpty()) {
                     const QString current = QDir::cleanPath(
                         QFileInfo(m_document->filePath()).absoluteFilePath());
@@ -132,6 +160,8 @@ AppController::AppController(Settings *settings, QObject *parent)
             [this](const QString &absPath) {
                 if (m_notes)
                     m_notes->notifyVaultChanged();
+                if (m_images)
+                    m_images->invalidateAll();
                 if (!m_document || m_document->filePath().isEmpty())
                     return;
                 const QString current = QDir::cleanPath(
@@ -276,6 +306,8 @@ int AppController::openFileWithEncoding(const QString &path,
                 m_notes->setVaultRoot(QString());
             if (m_git)
                 m_git->setVaultRoot(QString());
+            if (m_images)
+                m_images->setVaultRoot(QString());
             setSelection(QStringLiteral("file"), m_document->filePath());
         }
         emit editorStateChanged();
@@ -315,6 +347,24 @@ void AppController::selectFile(const QString &pathOrUrl)
         setError(QStringLiteral("error.file_not_found"));
         return;
     }
+    if (ImageUtils::isImageName(path)) {
+        const QString abs = QDir::cleanPath(info.absoluteFilePath());
+        struct stat st{};
+        bool exists = false;
+        QString statError;
+        if (!VaultUtils::lstatAbsoluteNoFollow(abs, &st, &exists, &statError) || !exists
+            || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+            setError(statError.contains(QStringLiteral("Symlink"), Qt::CaseInsensitive)
+                         ? QStringLiteral("image.error.security")
+                         : QStringLiteral("image.error.invalid"),
+                     statError);
+            return;
+        }
+        openImageViewer(abs, QString(), false);
+        return;
+    }
+    if (m_imageViewerOpen)
+        closeImageViewer();
     openFileWithEncoding(info.absoluteFilePath(), std::nullopt, false);
 }
 
@@ -339,6 +389,20 @@ int AppController::openVaultFileInternal(const QString &relPath, int line, const
         setError(QStringLiteral("error.file_not_found"));
         return 2;
     }
+    if (ImageUtils::isImageName(relPath)) {
+        struct stat st{};
+        bool exists = false;
+        QString lstatError;
+        if (!VaultUtils::lstatInsideRoot(m_vault->rootPath(), relPath, &st, &exists, &lstatError)
+            || !exists || !S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
+            setError(QStringLiteral("image.error.security"), lstatError);
+            return 2;
+        }
+        openImageViewer(abs, relPath, true);
+        return 0;
+    }
+    if (m_imageViewerOpen)
+        closeImageViewer();
     const QString cleanAbs = QDir::cleanPath(info.absoluteFilePath());
     if (editorOpen() && !m_document->filePath().isEmpty()
         && QDir::cleanPath(QFileInfo(m_document->filePath()).absoluteFilePath()) == cleanAbs) {
@@ -502,6 +566,87 @@ void AppController::closeVaultFile()
         m_notes->notifyVaultChanged();
 }
 
+void AppController::closeImageViewer()
+{
+    if (!m_imageViewerOpen)
+        return;
+    m_imageViewerOpen = false;
+    m_imageViewerLoading = false;
+    m_imageViewerVault = false;
+    m_imageViewerTitle.clear();
+    m_imageViewerSubtitle.clear();
+    m_imageViewerKey.clear();
+    m_imageViewerAbsPath.clear();
+    m_imageViewerRelPath.clear();
+    m_imageViewerErrorKey.clear();
+    m_imageViewerErrorDetail.clear();
+    ++m_imageViewerRevision;
+    emit imageViewerChanged();
+}
+
+void AppController::openImageViewer(const QString &absPath, const QString &relPath,
+                                    bool vaultMode)
+{
+    m_imageViewerOpen = true;
+    m_imageViewerVault = vaultMode;
+    m_imageViewerAbsPath = absPath;
+    m_imageViewerRelPath = relPath;
+    m_imageViewerTitle = QFileInfo(absPath).fileName();
+    m_imageViewerSubtitle = vaultMode ? relPath : absPath;
+    m_imageViewerKey = vaultMode ? ImageUtils::ImageRequest::vaultKey(relPath)
+                                 : ImageUtils::ImageRequest::fileKey(absPath);
+    m_imageViewerErrorKey.clear();
+    m_imageViewerErrorDetail.clear();
+    m_imageViewerLoading = true;
+    ++m_imageViewerRevision;
+    requestImageViewerImage();
+}
+
+void AppController::requestImageViewerImage()
+{
+    if (!m_imageViewerOpen || !m_images || m_imageViewerKey.isEmpty())
+        return;
+    ImageUtils::ImageRequest request;
+    request.key = m_imageViewerKey;
+    request.extension = ImageUtils::canonicalExtensionForName(m_imageViewerAbsPath);
+    if (m_imageViewerVault) {
+        request.kind = ImageUtils::ImageRequest::Kind::VaultFile;
+        request.relPath = m_imageViewerRelPath;
+    } else {
+        request.kind = ImageUtils::ImageRequest::Kind::SingleFile;
+        request.absPath = m_imageViewerAbsPath;
+    }
+    const ImageUtils::ImageResult result = m_images->request(request);
+    applyImageViewerResult(result);
+}
+
+void AppController::applyImageViewerResult(const ImageUtils::ImageResult &result)
+{
+    m_imageViewerLoading = result.state == ImageUtils::ImageResult::State::Loading;
+    if (result.state == ImageUtils::ImageResult::State::Error) {
+        m_imageViewerErrorKey = result.errorKey.isEmpty()
+                                    ? QStringLiteral("image.error.invalid")
+                                    : result.errorKey;
+        m_imageViewerErrorDetail = result.errorDetail;
+    } else {
+        m_imageViewerErrorKey.clear();
+        m_imageViewerErrorDetail.clear();
+    }
+    ++m_imageViewerRevision;
+    emit imageViewerChanged();
+}
+
+void AppController::refreshImageViewerState()
+{
+    if (!m_imageViewerOpen || !m_images || m_imageViewerKey.isEmpty())
+        return;
+    if (!m_images->hasKey(m_imageViewerKey)) {
+        requestImageViewerImage();
+        return;
+    }
+    applyImageViewerResult(m_images->cachedResult(m_imageViewerKey));
+}
+
 void AppController::toggleMarkdownPreview()
 {
     if (!markdownPreviewAvailable())
@@ -597,6 +742,396 @@ void AppController::buildEncodingChoices()
     }
 }
 
+bool AppController::activeMarkdownNote(QString *noteRelOut) const
+{
+    if (noteRelOut)
+        noteRelOut->clear();
+    if (!m_document || m_document->filePath().isEmpty()
+        || !m_document->filePath().endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+        return false;
+    }
+    if (vaultOpen()) {
+        const QString rel = m_vault->relativePath(m_document->filePath());
+        if (rel.isEmpty())
+            return false;
+        if (noteRelOut)
+            *noteRelOut = rel;
+        return true;
+    }
+    return true;
+}
+
+void AppController::offerPendingImage(const QByteArray &bytes, const QString &fileName,
+                                      const QString &extension, const QString &sourcePath)
+{
+    m_pendingImageBytes = bytes;
+    m_pendingImageName = ImageUtils::sanitizeImageFileName(fileName, extension);
+    m_pendingImageExtension = ImageUtils::canonicalExtensionForName(m_pendingImageName);
+    if (m_pendingImageExtension.isEmpty())
+        m_pendingImageExtension = extension.toLower();
+    m_pendingImageSourcePath = sourcePath;
+    m_pendingImageSave = true;
+    if (!vaultOpen()) {
+        m_pendingImageSave = false;
+        m_pendingImageBytes.clear();
+        m_pendingImageSourcePath.clear();
+        setError(QStringLiteral("image.error.too_large_single"));
+        return;
+    }
+    emit pendingImageSaveRequested();
+}
+
+QString AppController::imageLinkForRel(const QString &relPath) const
+{
+    if (!vaultOpen() || !m_notes)
+        return {};
+    QString noteRel;
+    if (!activeMarkdownNote(&noteRel))
+        return {};
+    return m_notes->imageLinkForRel(relPath, noteRel);
+}
+
+bool AppController::insertImageLinkForRel(const QString &relPath)
+{
+    const QString link = imageLinkForRel(relPath);
+    if (link.isEmpty()) {
+        setError(QStringLiteral("image.error.no_note"));
+        return false;
+    }
+    emit insertTextRequested(link);
+    return true;
+}
+
+bool AppController::copyImageLinkForRel(const QString &relPath)
+{
+    const QString link = imageLinkForRel(relPath);
+    if (link.isEmpty()) {
+        setError(QStringLiteral("image.error.no_note"));
+        return false;
+    }
+    if (QClipboard *clipboard = QGuiApplication::clipboard())
+        clipboard->setText(link);
+    return true;
+}
+
+bool AppController::insertImageLinkFromPath(const QString &inputPath)
+{
+    QString noteRel;
+    if (!activeMarkdownNote(&noteRel)) {
+        setError(QStringLiteral("image.error.no_note"));
+        return false;
+    }
+    QString path = localPath(inputPath);
+    if (path.isEmpty() || path.contains(QStringLiteral("://"))) {
+        setError(QStringLiteral("image.error.invalid"));
+        return false;
+    }
+    if (vaultOpen()) {
+        const QString root = m_vault->rootPath();
+        QString rel;
+        bool ok = false;
+        const QFileInfo info(path);
+        if (info.isAbsolute()) {
+            const QString cleanAbs = QDir::cleanPath(info.absoluteFilePath());
+            if (!VaultUtils::pathInside(cleanAbs, root) || cleanAbs == root) {
+                setError(QStringLiteral("error.vault.outside_root"));
+                return false;
+            }
+            rel = VaultUtils::cleanRelPath(cleanAbs.mid(root.size() + 1), &ok);
+            if (!ok) {
+                setError(QStringLiteral("error.vault.outside_root"));
+                return false;
+            }
+        } else {
+            rel = VaultUtils::cleanRelPath(path, &ok);
+            if (!ok) {
+                setError(QStringLiteral("error.vault.outside_root"));
+                return false;
+            }
+        }
+        if (rel.isEmpty()) {
+            setError(QStringLiteral("error.vault.outside_root"));
+            return false;
+        }
+        if (!ImageUtils::isImageName(rel)) {
+            setError(QStringLiteral("image.error.unsupported"));
+            return false;
+        }
+        struct stat st{};
+        bool exists = false;
+        QString statError;
+        const bool statOk = VaultUtils::lstatInsideRoot(root, rel, &st, &exists, &statError);
+        if (!statOk || !exists || !S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
+            const bool symlinkRejected = !statOk || S_ISLNK(st.st_mode)
+                || statError.contains(QStringLiteral("Symlink"), Qt::CaseInsensitive);
+            if (!exists && statOk && statError.isEmpty())
+                setError(QStringLiteral("image.error.not_found"));
+            else if (symlinkRejected)
+                setError(QStringLiteral("image.error.security"), statError);
+            else
+                setError(QStringLiteral("image.error.invalid"), statError);
+            return false;
+        }
+        const QString link = m_notes->imageLinkForRel(rel, noteRel);
+        if (link.isEmpty()) {
+            setError(QStringLiteral("image.error.invalid"));
+            return false;
+        }
+        emit insertTextRequested(link);
+        return true;
+    }
+
+    const QString notePath = m_document ? m_document->filePath() : QString();
+    const QString noteDir = QFileInfo(notePath).absolutePath();
+    if (!QFileInfo(path).isAbsolute())
+        path = QDir(noteDir).filePath(path);
+    path = QDir::cleanPath(path);
+    struct stat st{};
+    bool exists = false;
+    QString statError;
+    if (!VaultUtils::lstatAbsoluteNoFollow(path, &st, &exists, &statError)
+        || !exists || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+        setError(statError.contains(QStringLiteral("Symlink"), Qt::CaseInsensitive)
+                     ? QStringLiteral("image.error.security")
+                     : !exists && statError.isEmpty() ? QStringLiteral("image.error.not_found")
+                                                      : QStringLiteral("image.error.invalid"),
+                 statError);
+        return false;
+    }
+    if (!ImageUtils::isImageName(path)) {
+        setError(QStringLiteral("image.error.unsupported"));
+        return false;
+    }
+    const QString relativeRaw = QDir(noteDir).relativeFilePath(path);
+    if (relativeRaw.isEmpty() || relativeRaw.startsWith(QLatin1Char('/'))) {
+        setError(QStringLiteral("image.error.invalid"));
+        return false;
+    }
+    const QString dest = QString::fromLatin1(QUrl::toPercentEncoding(relativeRaw, "/-._~"));
+    QString alt = QFileInfo(path).completeBaseName();
+    alt.replace(QLatin1Char(']'), QStringLiteral("\\]"));
+    if (alt.isEmpty())
+        alt = QStringLiteral("image");
+    emit insertTextRequested(QStringLiteral("![") + alt + QStringLiteral("](") + dest
+                             + QLatin1Char(')'));
+    return true;
+}
+
+QString AppController::imageLinkTargetForPath(const QString &inputPath, bool wikilink) const
+{
+    if (!vaultOpen() || !m_notes)
+        return {};
+    QString noteRel;
+    if (!activeMarkdownNote(&noteRel))
+        return {};
+    const QString path = localPath(inputPath);
+    const QString rel = m_vault->relativePath(path);
+    if (rel.isEmpty() || !ImageUtils::isImageName(rel))
+        return {};
+    struct stat st{};
+    bool exists = false;
+    if (!VaultUtils::lstatInsideRoot(m_vault->rootPath(), rel, &st, &exists, nullptr)
+        || !exists || !S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
+        return {};
+    }
+    if (wikilink)
+        return rel;
+    const QString relative = m_notes->relativePathBetween(
+        QFileInfo(noteRel).path() == QStringLiteral(".") ? QString() : QFileInfo(noteRel).path(),
+        rel);
+    return QString::fromLatin1(QUrl::toPercentEncoding(relative, "/-._~"));
+}
+
+void AppController::handleImageData(const QByteArray &bytes, const QString &fileName,
+                                    const QString &extension)
+{
+    if (bytes.size() > ImageUtils::MaxImageFileBytes) {
+        setError(QStringLiteral("image.error.too_large_file"));
+        return;
+    }
+    QString ext = extension.trimmed().toLower();
+    if (ext.isEmpty())
+        ext = ImageUtils::canonicalExtensionForName(fileName);
+    if (ext.isEmpty() || !ImageUtils::isImageName(QStringLiteral("x.") + ext)) {
+        setError(QStringLiteral("image.error.unsupported"));
+        return;
+    }
+    const QString canonicalExt = ImageUtils::canonicalExtensionForName(QStringLiteral("x.") + ext);
+    QString probeKey;
+    QString probeDetail;
+    if (!ImageUtils::probeImage(bytes, canonicalExt, true, &probeKey, &probeDetail)) {
+        if (probeKey == QStringLiteral("image.error.too_large_file")
+            || probeKey == QStringLiteral("image.error.too_large_pixels")) {
+            offerPendingImage(bytes, fileName, canonicalExt, QString());
+        } else {
+            setError(probeKey.isEmpty() ? QStringLiteral("image.error.invalid") : probeKey,
+                     probeDetail);
+        }
+        return;
+    }
+    const QString mime = ImageUtils::mimeForName(QStringLiteral("x.") + canonicalExt);
+    const QString uri = ImageUtils::makeDataUri(bytes, mime);
+    QString alt = QFileInfo(fileName).completeBaseName();
+    if (alt.isEmpty())
+        alt = QStringLiteral("image");
+    alt.replace(QLatin1Char(']'), QStringLiteral("\\]"));
+    alt.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    emit insertTextRequested(QStringLiteral("![") + alt + QStringLiteral("](") + uri
+                             + QLatin1Char(')'));
+}
+
+void AppController::handleClipboardImage()
+{
+    QClipboard *clipboard = QGuiApplication::clipboard();
+    if (!clipboard)
+        return;
+    const QImage image = clipboard->image();
+    if (image.isNull())
+        return;
+    const qint64 pixels = static_cast<qint64>(image.width()) * image.height();
+    if (pixels <= 0 || pixels > ImageUtils::MaxDecodePixels) {
+        setError(QStringLiteral("image.error.too_large_pixels"));
+        return;
+    }
+    QByteArray png;
+    QBuffer buffer(&png);
+    if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
+        setError(QStringLiteral("image.error.invalid"));
+        return;
+    }
+    buffer.close();
+    handleImageData(png, QStringLiteral("image.png"), QStringLiteral("png"));
+}
+
+void AppController::handleImageFilePaths(const QStringList &paths)
+{
+    if (paths.isEmpty())
+        return;
+    QStringList links;
+    for (const QString &raw : paths) {
+        const QString path = localPath(raw);
+        if (path.isEmpty())
+            continue;
+        struct stat st{};
+        if (!VaultUtils::lstatPath(path, &st) || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+            setError(S_ISLNK(st.st_mode) ? QStringLiteral("image.error.security")
+                                         : QStringLiteral("image.error.not_found"));
+            return;
+        }
+        const QString ext = ImageUtils::canonicalExtensionForName(path);
+        if (ext.isEmpty()) {
+            setError(QStringLiteral("image.error.unsupported"));
+            return;
+        }
+        if (vaultOpen() && m_notes) {
+            const QString rel = m_vault->relativePath(path);
+            if (!rel.isEmpty() && ImageUtils::isImageName(rel)) {
+                QString noteRel;
+                if (activeMarkdownNote(&noteRel)) {
+                    const QString link = m_notes->imageLinkForRel(rel, noteRel);
+                    if (!link.isEmpty()) {
+                        links.append(link);
+                        continue;
+                    }
+                }
+            }
+        }
+        const QString fileName = QFileInfo(path).fileName();
+        if (st.st_size > ImageUtils::MaxEmbeddedBytes) {
+            if (st.st_size > ImageUtils::MaxImageFileBytes) {
+                setError(QStringLiteral("image.error.too_large_file"));
+                return;
+            }
+            offerPendingImage(QByteArray(), fileName, ext, path);
+            return;
+        }
+        QByteArray bytes;
+        QString readError;
+        if (!VaultUtils::readAbsoluteNoFollow(path, ImageUtils::MaxEmbeddedBytes, &bytes,
+                                              &readError)) {
+            setError(readError.contains(QStringLiteral("Symlink"), Qt::CaseInsensitive)
+                         ? QStringLiteral("image.error.security")
+                         : QStringLiteral("image.error.invalid"),
+                     readError);
+            return;
+        }
+        QString probeKey;
+        QString probeDetail;
+        if (!ImageUtils::probeImage(bytes, ext, true, &probeKey, &probeDetail)) {
+            if (probeKey == QStringLiteral("image.error.too_large_pixels")
+                || probeKey == QStringLiteral("image.error.too_large_file")) {
+                offerPendingImage(bytes, fileName, ext, QString());
+            } else {
+                setError(probeKey.isEmpty() ? QStringLiteral("image.error.invalid") : probeKey,
+                         probeDetail);
+            }
+            return;
+        }
+        const QString uri = ImageUtils::makeDataUri(
+            bytes, ImageUtils::mimeForName(QStringLiteral("x.") + ext));
+        QString alt = QFileInfo(fileName).completeBaseName();
+        if (alt.isEmpty())
+            alt = QStringLiteral("image");
+        alt.replace(QLatin1Char(']'), QStringLiteral("\\]"));
+        alt.replace(QLatin1Char('\n'), QLatin1Char(' '));
+        links.append(QStringLiteral("![") + alt + QStringLiteral("](") + uri + QLatin1Char(')'));
+    }
+    if (!links.isEmpty())
+        emit insertTextRequested(links.join(QLatin1Char('\n')));
+}
+
+void AppController::handleImageBase64(const QString &base64, const QString &fileName,
+                                      const QString &extension)
+{
+    const qint64 maxBase64Chars =
+        ((ImageUtils::MaxImageFileBytes + 2) / 3) * 4 + 4096;
+    if (base64.size() > maxBase64Chars) {
+        setError(QStringLiteral("image.error.too_large_file"));
+        return;
+    }
+    const QByteArray bytes = QByteArray::fromBase64(base64.toLatin1());
+    if (bytes.isEmpty()) {
+        setError(QStringLiteral("image.error.invalid"));
+        return;
+    }
+    handleImageData(bytes, fileName, extension);
+}
+
+bool AppController::savePendingImageToFolder(const QString &destDirRel)
+{
+    if (!m_pendingImageSave || !vaultOpen()) {
+        setError(QStringLiteral("image.error.invalid"));
+        return false;
+    }
+    QString savedRel;
+    int result = 2;
+    if (!m_pendingImageSourcePath.isEmpty()) {
+        result = m_vault->saveImageFromAbsolute(m_pendingImageSourcePath, destDirRel, &savedRel);
+    } else {
+        result = m_vault->saveImageBytesToDir(destDirRel, m_pendingImageName,
+                                             m_pendingImageBytes, m_pendingImageExtension,
+                                             &savedRel);
+    }
+    if (result != 0)
+        return false;
+    m_pendingImageSave = false;
+    m_pendingImageBytes.clear();
+    m_pendingImageSourcePath.clear();
+    const QString link = imageLinkForRel(savedRel);
+    if (!link.isEmpty())
+        emit insertTextRequested(link);
+    return true;
+}
+
+void AppController::cancelPendingImageSave()
+{
+    m_pendingImageSave = false;
+    m_pendingImageBytes.clear();
+    m_pendingImageSourcePath.clear();
+    m_pendingImageName.clear();
+    m_pendingImageExtension.clear();
+}
+
 void AppController::confirmEncoding(const QString &encodingId)
 {
     if (m_pendingEncodingPath.isEmpty())
@@ -633,13 +1168,19 @@ void AppController::selectFolder(const QString &pathOrUrl)
 
     const QString canonical = info.canonicalFilePath().isEmpty() ? info.absoluteFilePath()
                                                                  : info.canonicalFilePath();
+    if (m_imageViewerOpen)
+        closeImageViewer();
     closeDocumentInternal();
     if (!m_vault->open(canonical)) {
         if (m_git)
             m_git->setVaultRoot(QString());
+        if (m_images)
+            m_images->setVaultRoot(QString());
         setError(QStringLiteral("error.folder_not_found"));
         return;
     }
+    if (m_images)
+        m_images->setVaultRoot(canonical);
     m_pendingHeading.clear();
     m_pendingOpenLine = -1;
     if (m_notes) {
@@ -676,6 +1217,8 @@ void AppController::selectClone()
         m_notes->setVaultRoot(QString());
     if (m_git)
         m_git->setVaultRoot(QString());
+    if (m_images)
+        m_images->setVaultRoot(QString());
     m_pendingHeading.clear();
     m_pendingOpenLine = -1;
     clearErrorInternal();
@@ -690,6 +1233,8 @@ void AppController::removeRecentFolder(const QString &path)
 
 void AppController::goHome()
 {
+    if (m_imageViewerOpen)
+        closeImageViewer();
     closeDocumentInternal();
     if (m_vault && m_vault->isOpen())
         m_vault->close();
@@ -697,6 +1242,8 @@ void AppController::goHome()
         m_notes->setVaultRoot(QString());
     if (m_git)
         m_git->setVaultRoot(QString());
+    if (m_images)
+        m_images->setVaultRoot(QString());
     m_pendingHeading.clear();
     m_pendingOpenLine = -1;
     clearErrorInternal();
@@ -727,10 +1274,8 @@ int AppController::saveDocument(int flags)
         clearErrorInternal();
         refreshDocumentFacts();
         emit editorStateChanged();
-        if (m_vault && m_vault->isOpen())
-            m_vault->refresh();
         if (m_notes)
-            m_notes->notifyVaultChanged();
+            m_notes->notifyContentChanged();
         return 0;
     case TextDocument::SaveStatus::Conflict:
         setError(QStringLiteral("error.save_conflict"), outcome.error);

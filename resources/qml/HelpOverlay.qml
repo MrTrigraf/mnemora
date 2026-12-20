@@ -43,6 +43,7 @@ Rectangle {
         ["Ctrl + N", translator.t("help.new_file")],
         ["Ctrl + Shift + N", translator.t("help.new_folder")],
         ["Ctrl + Shift + M", translator.t("help.insert_template")],
+        ["Ctrl + Shift + I", translator.t("help.insert_image")],
         ["F2", translator.t("help.rename")],
         ["Delete", translator.t("help.delete")],
         ["Ctrl + C / Ctrl + X / Ctrl + V", translator.t("help.clipboard")],

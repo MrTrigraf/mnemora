@@ -107,6 +107,7 @@ public:
     bool hasMixedLineEndings() const { return m_mixedLineEndings; }
     LineEnding lineEnding() const { return m_lineEnding; }
     bool isLargeFileMode() const { return m_largeFileMode; }
+    qint64 effectiveLengthWithoutDataUris() const;
 
     int externalState() const { return static_cast<int>(m_externalState); }
     FileIO::ExternalState externalStateValue() const { return m_externalState; }
@@ -159,6 +160,9 @@ private:
     LineEnding m_lineEnding = LineEnding::Lf;
     bool m_mixedLineEndings = false;
     bool m_largeFileMode = false;
+    mutable qint64 m_effectiveLengthCache = -1;
+    mutable quint64 m_effectiveLengthSerial = 0;
+    quint64 m_contentSerial = 1;
 
     FileIO::FileIdentity m_identity;
     FileIO::ExternalState m_externalState = FileIO::ExternalState::Unchanged;
