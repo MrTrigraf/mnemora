@@ -20,7 +20,8 @@ optdepends=(
   'glib2: trash via gio'
 )
 makedepends=('gcc' 'make')
-_commit=d0b521196e49792eb0a5e48682e55953eff4efcc
+checkdepends=('ttf-dejavu')
+_commit=8d68337d8ec10f85dab2da0f73f96821d1b2b532
 source=("$pkgname::git+$url.git#commit=$_commit")
 sha256sums=('SKIP')
 
