@@ -1,7 +1,7 @@
 # Maintainer: Velora project
 
 pkgname=mnemora
-pkgver=1.1.1
+pkgver=1.2.0
 pkgrel=1
 pkgdesc="Lightweight local Markdown vault, notes and code editor"
 arch=('x86_64')
@@ -20,7 +20,7 @@ optdepends=(
   'glib2: trash via gio'
 )
 makedepends=('gcc' 'make')
-_commit=cd6bc339234c482b99014a4a154ea3f2718ff78f
+_commit=d0b521196e49792eb0a5e48682e55953eff4efcc
 source=("$pkgname::git+$url.git#commit=$_commit")
 sha256sums=('SKIP')
 
