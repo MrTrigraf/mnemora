@@ -953,6 +953,11 @@ DecodeResult decodeImage(const QByteArray &bytes, const QString &extension,
         result.errorKey = QStringLiteral("image.error.unsupported");
         return result;
     }
+    const qint64 maxFileBytes = embedded ? MaxEmbeddedBytes : MaxImageFileBytes;
+    if (bytes.size() > maxFileBytes) {
+        result.errorKey = QStringLiteral("image.error.too_large_file");
+        return result;
+    }
     if (extension.compare(QStringLiteral("svg"), Qt::CaseInsensitive) == 0) {
         if (bytes.size() > MaxSvgBytes) {
             result.errorKey = QStringLiteral("image.error.too_large_file");

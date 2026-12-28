@@ -24,6 +24,7 @@ Item {
     signal gitDiffRequested()
     signal brokenImageFindRequested()
     signal brokenImageFixRequested()
+    signal createTableRequested()
 
     function focusEditor() {
         if (visible && controller.editorOpen && !root.blocked)
@@ -41,6 +42,20 @@ Item {
     function insertTextAtCursor(text) {
         editor.insertTextAtCursor(text)
         root.focusEditor()
+    }
+
+    function openEditorContextMenu(x, y) {
+        const ctx = editor.tableContextAt(x, y)
+        if (ctx.inTable === true) {
+            tableContextMenu.targetLine = ctx.line === undefined ? -1 : ctx.line
+            tableContextMenu.targetColumn = ctx.column === undefined ? -1 : ctx.column
+            tableContextMenu.canInsertRowAbove = ctx.canInsertRowAbove === true
+            tableContextMenu.canDeleteRow = ctx.canDeleteRow === true
+            tableContextMenu.canDeleteColumn = ctx.canDeleteColumn === true
+            tableContextMenu.popup(editor, x, y)
+        } else {
+            createTableContextMenu.popup(editor, x, y)
+        }
     }
 
     function handleCompletion(notePart, headingPart, headingMode, cursorRect) {
@@ -357,6 +372,9 @@ Item {
                 }
                 onBrokenImageFindRequested: root.brokenImageFindRequested()
                 onBrokenImageFixRequested: root.brokenImageFixRequested()
+                onContextMenuRequested: function(x, y) {
+                    root.openEditorContextMenu(x, y)
+                }
             }
 
             Rectangle {
@@ -452,6 +470,154 @@ Item {
                     }
                 }
             }
+        }
+    }
+
+    component TableMenuItem: MenuItem {
+        id: menuItem
+        property string shortcut
+
+        implicitHeight: Math.round(theme.textSize * 2.2)
+        leftPadding: 12
+        rightPadding: 12
+        topPadding: 0
+        bottomPadding: 0
+        verticalPadding: 0
+
+        contentItem: RowLayout {
+            Text {
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+                text: menuItem.text
+                color: menuItem.highlighted ? theme.brightForeground : theme.foreground
+                font.pixelSize: theme.textSize
+                elide: Text.ElideRight
+            }
+            Text {
+                textFormat: Text.PlainText
+                text: menuItem.shortcut
+                color: theme.secondaryForeground
+                font.pixelSize: theme.textSize
+            }
+        }
+
+        background: Rectangle {
+            color: menuItem.highlighted ? theme.tint(theme.accent, 0.22) : "transparent"
+        }
+    }
+
+    Menu {
+        id: createTableContextMenu
+
+        width: 230
+        topPadding: 4
+        bottomPadding: 4
+        enter: Transition {}
+        exit: Transition {}
+
+        background: DialogBackground {}
+
+        onClosed: root.focusEditor()
+
+        TableMenuItem {
+            text: translator.t("table.create")
+            shortcut: "Ctrl+Alt+T"
+            onTriggered: root.createTableRequested()
+        }
+    }
+
+    Menu {
+        id: tableContextMenu
+
+        property int targetLine: -1
+        property int targetColumn: -1
+        property bool canInsertRowAbove: false
+        property bool canDeleteRow: false
+        property bool canDeleteColumn: false
+
+        width: 240
+        topPadding: 4
+        bottomPadding: 4
+        enter: Transition {}
+        exit: Transition {}
+
+        background: DialogBackground {}
+
+        onClosed: root.focusEditor()
+
+        TableMenuItem {
+            text: translator.t("table.insert_row_above")
+            enabled: tableContextMenu.canInsertRowAbove
+            onTriggered: editor.insertTableRowAbove(tableContextMenu.targetLine,
+                                                    tableContextMenu.targetColumn)
+        }
+
+        TableMenuItem {
+            text: translator.t("table.insert_row_below")
+            onTriggered: editor.insertTableRowBelow(tableContextMenu.targetLine,
+                                                    tableContextMenu.targetColumn)
+        }
+
+        TableMenuItem {
+            text: translator.t("table.delete_row")
+            enabled: tableContextMenu.canDeleteRow
+            onTriggered: editor.deleteTableRow(tableContextMenu.targetLine,
+                                               tableContextMenu.targetColumn)
+        }
+
+        MenuSeparator {
+            contentItem: Rectangle {
+                implicitWidth: 220
+                implicitHeight: 1
+                color: theme.tint(theme.foreground, 0.12)
+            }
+        }
+
+        TableMenuItem {
+            text: translator.t("table.insert_column_left")
+            onTriggered: editor.insertTableColumnLeft(tableContextMenu.targetLine,
+                                                      tableContextMenu.targetColumn)
+        }
+
+        TableMenuItem {
+            text: translator.t("table.insert_column_right")
+            onTriggered: editor.insertTableColumnRight(tableContextMenu.targetLine,
+                                                       tableContextMenu.targetColumn)
+        }
+
+        TableMenuItem {
+            text: translator.t("table.delete_column")
+            enabled: tableContextMenu.canDeleteColumn
+            onTriggered: editor.deleteTableColumn(tableContextMenu.targetLine,
+                                                 tableContextMenu.targetColumn)
+        }
+
+        MenuSeparator {
+            contentItem: Rectangle {
+                implicitWidth: 220
+                implicitHeight: 1
+                color: theme.tint(theme.foreground, 0.12)
+            }
+        }
+
+        TableMenuItem {
+            text: translator.t("table.format")
+            onTriggered: editor.formatTable(tableContextMenu.targetLine,
+                                            tableContextMenu.targetColumn)
+        }
+
+        MenuSeparator {
+            contentItem: Rectangle {
+                implicitWidth: 220
+                implicitHeight: 1
+                color: theme.tint(theme.foreground, 0.12)
+            }
+        }
+
+        TableMenuItem {
+            text: translator.t("table.delete_table")
+            onTriggered: editor.deleteTable(tableContextMenu.targetLine,
+                                            tableContextMenu.targetColumn)
         }
     }
 }

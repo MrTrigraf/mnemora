@@ -38,22 +38,24 @@ struct LineStats {
 LineStats scanLineStats(const QString &text)
 {
     LineStats stats;
-    for (qsizetype i = 0; i < text.size(); ++i) {
-        const QChar c = text.at(i);
-        if (c == QLatin1Char('\r')) {
-            if (i + 1 < text.size() && text.at(i + 1) == QLatin1Char('\n')) {
+    const QChar *data = text.constData();
+    const qsizetype n = text.size();
+    for (qsizetype i = 0; i < n; ++i) {
+        const ushort c = data[i].unicode();
+        if (c == '\r') {
+            if (i + 1 < n && data[i + 1].unicode() == '\n') {
                 ++stats.crlf;
                 ++i;
             } else {
                 ++stats.cr;
             }
-        } else if (c == QLatin1Char('\n')) {
+        } else if (c == '\n') {
             ++stats.lf;
         }
     }
-    if (!text.isEmpty()) {
-        const QChar last = text.back();
-        stats.endsWithNewline = last == QLatin1Char('\n') || last == QLatin1Char('\r');
+    if (n > 0) {
+        const ushort last = data[n - 1].unicode();
+        stats.endsWithNewline = last == '\n' || last == '\r';
     }
     return stats;
 }
@@ -105,7 +107,10 @@ void TextDocument::analyzeAndNormalize(const QString &decodedText, QString *norm
         m_lineEnding = LineEnding::Cr;
     }
 
-    *normalized = normalizeNewlines(decodedText);
+    if (stats.crlf == 0 && stats.cr == 0)
+        *normalized = decodedText;
+    else
+        *normalized = normalizeNewlines(decodedText);
 }
 
 void TextDocument::resetFromDecoded(const QByteArray &originalBytes,

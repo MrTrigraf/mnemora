@@ -2,6 +2,7 @@
 #include "imageutils.h"
 #include "../vault/vaultutils.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
 #include <QMetaObject>
@@ -124,7 +125,8 @@ void ImageCache::touch(const QString &key)
 
 void ImageCache::enforceLimit()
 {
-    while (m_cacheBytes > MaxCacheBytes) {
+    constexpr int MaxEntries = 1024;
+    while (m_cacheBytes > MaxCacheBytes || m_entries.size() > MaxEntries) {
         QString oldestKey;
         quint64 oldestUse = UINT64_MAX;
         for (auto it = m_entries.constBegin(); it != m_entries.constEnd(); ++it) {
@@ -162,7 +164,8 @@ ImageResult ImageCache::request(const ImageRequest &request)
         case ImageRequest::Kind::DataUri:
             req.key = QStringLiteral("data:") + req.extension + QLatin1Char(':')
                       + QString::number(req.dataUri.size()) + QLatin1Char(':')
-                      + req.dataUri.left(64);
+                      + QString::fromLatin1(QCryptographicHash::hash(
+                            req.dataUri.toUtf8(), QCryptographicHash::Sha256).toHex());
             break;
         }
     }

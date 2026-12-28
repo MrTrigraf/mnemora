@@ -1,4 +1,5 @@
 #include "markdownpreview.h"
+#include "markdowntable.h"
 #include "language.h"
 #include "lexer.h"
 #include "textdocument.h"
@@ -543,6 +544,62 @@ int applyHtmlTag(const QString &literal, HtmlState &state)
     return 0;
 }
 
+bool hasExcessiveBlockquoteNesting(const QStringList &lines)
+{
+    constexpr int MaxBlockquoteDepth = 64;
+    bool inFence = false;
+    QChar fenceChar;
+    int fenceLength = 0;
+    for (const QString &raw : lines) {
+        const int n = raw.size();
+        int lead = 0;
+        while (lead < n && lead < 3 && raw.at(lead) == QLatin1Char(' '))
+            ++lead;
+        if (lead < n && (raw.at(lead) == QLatin1Char('`') || raw.at(lead) == QLatin1Char('~'))) {
+            const QChar c = raw.at(lead);
+            int run = 0;
+            int pos = lead;
+            while (pos < n && raw.at(pos) == c) {
+                ++run;
+                ++pos;
+            }
+            if (run >= 3) {
+                if (!inFence) {
+                    inFence = true;
+                    fenceChar = c;
+                    fenceLength = run;
+                } else if (c == fenceChar && run >= fenceLength
+                           && raw.mid(pos).trimmed().isEmpty()) {
+                    inFence = false;
+                }
+                continue;
+            }
+        }
+        if (inFence)
+            continue;
+        int depth = 0;
+        int pos = 0;
+        while (pos < n) {
+            int spaces = 0;
+            while (pos < n && raw.at(pos) == QLatin1Char(' ') && spaces < 3) {
+                ++pos;
+                ++spaces;
+            }
+            if (pos < n && raw.at(pos) == QLatin1Char('>')) {
+                ++depth;
+                ++pos;
+                if (pos < n && (raw.at(pos) == QLatin1Char(' ') || raw.at(pos) == QLatin1Char('\t')))
+                    ++pos;
+                continue;
+            }
+            break;
+        }
+        if (depth > MaxBlockquoteDepth)
+            return true;
+    }
+    return false;
+}
+
 void appendStyledText(ParseContext &ctx, int line, const QString &text, int sourceBase,
                       quint32 baseStyle, int baseColor, const QString &baseUrl,
                       const HtmlState &html, QVector<MarkdownRun> *target)
@@ -737,10 +794,12 @@ void appendStyledText(ParseContext &ctx, int line, const QString &text, int sour
 
 void processInlineChildren(ParseContext &ctx, cmark_node *node, HtmlState &html,
                            quint32 style, int color, const QString &url,
-                           QVector<MarkdownRun> *target);
+                           QVector<MarkdownRun> *target, int depth = 0);
 
-QString collectPlainText(cmark_node *node)
+QString collectPlainText(cmark_node *node, int depth = 0)
 {
+    if (depth > 128)
+        return {};
     QString out;
     for (cmark_node *child = cmark_node_first_child(node); child; child = cmark_node_next(child)) {
         const cmark_node_type type = cmark_node_get_type(child);
@@ -751,7 +810,7 @@ QString collectPlainText(cmark_node *node)
         } else if (type == CMARK_NODE_SOFTBREAK || type == CMARK_NODE_LINEBREAK) {
             out.append(QLatin1Char(' '));
         } else if (type != CMARK_NODE_HTML_INLINE) {
-            out.append(collectPlainText(child));
+            out.append(collectPlainText(child, depth + 1));
         }
     }
     return out;
@@ -759,12 +818,15 @@ QString collectPlainText(cmark_node *node)
 
 void processInlineChildren(ParseContext &ctx, cmark_node *node, HtmlState &html,
                            quint32 style, int color, const QString &url,
-                           QVector<MarkdownRun> *target)
+                           QVector<MarkdownRun> *target, int depth)
 {
+    if (depth > 128)
+        return;
     for (cmark_node *child = cmark_node_first_child(node); child; child = cmark_node_next(child)) {
         const QString ts = typeString(child);
         if (ts == QStringLiteral("strikethrough")) {
-            processInlineChildren(ctx, child, html, style | MdStyleStrike, color, url, target);
+            processInlineChildren(ctx, child, html, style | MdStyleStrike, color, url, target,
+                                  depth + 1);
             continue;
         }
         const cmark_node_type type = cmark_node_get_type(child);
@@ -778,7 +840,7 @@ void processInlineChildren(ParseContext &ctx, cmark_node *node, HtmlState &html,
             const char *lit = cmark_node_get_literal(child);
             if (!lit)
                 break;
-            const QString text = decodeEntities(QString::fromUtf8(lit));
+            const QString text = QString::fromUtf8(lit);
             appendStyledText(ctx, line, text, startColumn >= 0 ? startColumn : -1,
                              style, color, url, html, target);
             break;
@@ -787,16 +849,19 @@ void processInlineChildren(ParseContext &ctx, cmark_node *node, HtmlState &html,
         case CMARK_NODE_LINEBREAK:
             break;
         case CMARK_NODE_EMPH:
-            processInlineChildren(ctx, child, html, style | MdStyleItalic, color, url, target);
+            processInlineChildren(ctx, child, html, style | MdStyleItalic, color, url, target,
+                                  depth + 1);
             break;
         case CMARK_NODE_STRONG:
-            processInlineChildren(ctx, child, html, style | MdStyleBold, color, url, target);
+            processInlineChildren(ctx, child, html, style | MdStyleBold, color, url, target,
+                                  depth + 1);
             break;
         case CMARK_NODE_LINK: {
             const char *linkUrl = cmark_node_get_url(child);
             const QString urlText = linkUrl ? QString::fromUtf8(linkUrl) : QString();
             processInlineChildren(ctx, child, html, style | MdStyleLink | MdStyleUnderline,
-                                  color == MdColorDefault ? MdColorBlue : color, urlText, target);
+                                  color == MdColorDefault ? MdColorBlue : color, urlText, target,
+                                  depth + 1);
             break;
         }
         case CMARK_NODE_IMAGE: {
@@ -899,7 +964,7 @@ void processInlineChildren(ParseContext &ctx, cmark_node *node, HtmlState &html,
             break;
         }
         default:
-            processInlineChildren(ctx, child, html, style, color, url, target);
+            processInlineChildren(ctx, child, html, style, color, url, target, depth + 1);
             break;
         }
     }
@@ -1088,62 +1153,6 @@ void processCodeBlock(ParseContext &ctx, cmark_node *node)
         if (cursor < display.size())
             appendPlain(cursor, display.size() - cursor);
     }
-}
-
-bool looksLikeTableSeparator(const QString &raw)
-{
-    static const QRegularExpression re(QStringLiteral("^\\s*\\|?\\s*:?-{1,}:?\\s*(\\|\\s*:?-{1,}:?\\s*)*\\|?\\s*$"));
-    return re.match(raw).hasMatch();
-}
-
-QVector<QPair<int, int>> tableCellContentRanges(const QString &raw)
-{
-    QVector<QPair<int, int>> ranges;
-    const int n = raw.size();
-    int first = 0;
-    while (first < n && raw.at(first).isSpace())
-        ++first;
-    int last = n;
-    while (last > first && raw.at(last - 1).isSpace())
-        --last;
-    if (first >= last)
-        return ranges;
-
-    QVector<int> pipes;
-    for (int i = first; i < last; ++i) {
-        if (raw.at(i) != QLatin1Char('|'))
-            continue;
-        int backslashes = 0;
-        for (int k = i - 1; k >= 0 && raw.at(k) == QLatin1Char('\\'); --k)
-            ++backslashes;
-        if (backslashes % 2 == 0)
-            pipes.append(i);
-    }
-
-    auto appendSegment = [&](int start, int end) {
-        while (start < end && (raw.at(start) == QLatin1Char(' ') || raw.at(start) == QLatin1Char('\t')))
-            ++start;
-        while (end > start && (raw.at(end - 1) == QLatin1Char(' ') || raw.at(end - 1) == QLatin1Char('\t')))
-            --end;
-        ranges.append(qMakePair(start, end));
-    };
-
-    const bool leadingPipe = !pipes.isEmpty() && pipes.first() == first;
-    const bool trailingPipe = !pipes.isEmpty() && pipes.last() == last - 1;
-    int segmentStart = leadingPipe ? pipes.first() + 1 : first;
-    for (int pi = leadingPipe ? 1 : 0; pi < pipes.size(); ++pi) {
-        const int pipe = pipes.at(pi);
-        if (trailingPipe && pi == pipes.size() - 1) {
-            appendSegment(segmentStart, pipe);
-            segmentStart = pipe + 1;
-            break;
-        }
-        appendSegment(segmentStart, pipe);
-        segmentStart = pipe + 1;
-    }
-    if (!trailingPipe)
-        appendSegment(segmentStart, last);
-    return ranges;
 }
 
 void processTable(ParseContext &ctx, cmark_node *table)
@@ -1746,6 +1755,8 @@ void parseDocument(ParseContext &ctx)
     }
 
     maskDataUriPayloads(&bodyLines);
+    if (hasExcessiveBlockquoteNesting(bodyLines))
+        return;
     cmark_gfm_core_extensions_ensure_registered();
     cmark_parser *parser = cmark_parser_new(CMARK_OPT_DEFAULT);
     if (!parser)
@@ -1918,6 +1929,10 @@ void MarkdownPreview::scheduleAsyncParse(int delayMs)
         return;
     }
     m_asyncPending = false;
+    // Coalesce parse requests while the single-shot timer is already pending. Restarting an
+    // active zero-delay QTimer leaves stale timer registrations that spin the event loop.
+    if (m_asyncTimer.isActive())
+        return;
     m_asyncTimer.start(delayMs);
 }
 

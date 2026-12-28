@@ -444,6 +444,9 @@ bool VaultController::open(const QString &path)
 
     const QString canonical = info.canonicalFilePath().isEmpty() ? info.absoluteFilePath()
                                                                  : info.canonicalFilePath();
+    QString rootError;
+    if (!VaultUtils::rememberRootIdentity(canonical, &rootError))
+        return false;
     m_rootPath = canonical;
 
     Node root;

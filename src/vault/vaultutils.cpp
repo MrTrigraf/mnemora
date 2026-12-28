@@ -3,6 +3,9 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QProcess>
 #include <QRandomGenerator>
 #include <QStandardPaths>
@@ -125,11 +128,80 @@ bool splitRelative(const QString &rel, QString *dirRel, QByteArray *name, QStrin
     return true;
 }
 
+struct RootIdentity {
+    quint64 device = 0;
+    quint64 inode = 0;
+};
+
+QHash<QString, RootIdentity> &rootIdentities()
+{
+    static QHash<QString, RootIdentity> identities;
+    return identities;
+}
+
+QMutex &rootMutex()
+{
+    static QMutex mutex;
+    return mutex;
+}
+
+QString rootKey(const QString &root)
+{
+    return QDir::cleanPath(QFileInfo(root).absoluteFilePath());
+}
+
+QString trustedGioExecutable()
+{
+    static const QStringList candidates{
+        QStringLiteral("/usr/bin/gio"),
+        QStringLiteral("/bin/gio"),
+        QStringLiteral("/usr/local/bin/gio")
+    };
+    for (const QString &candidate : candidates) {
+        struct stat st{};
+        if (::stat(QFile::encodeName(candidate).constData(), &st) != 0)
+            continue;
+        if (!S_ISREG(st.st_mode) || st.st_uid != 0
+            || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            continue;
+        }
+        if (::access(QFile::encodeName(candidate).constData(), X_OK) != 0)
+            continue;
+        return candidate;
+    }
+    return {};
+}
+
 QString canonicalRoot(const QString &root, QString *error)
 {
     if (root.isEmpty()) {
         setError(error, QStringLiteral("Vault root is empty."));
         return {};
+    }
+    struct stat st{};
+    const QByteArray encoded = QFile::encodeName(root);
+    if (::lstat(encoded.constData(), &st) != 0) {
+        setError(error, QStringLiteral("Vault root is not a directory."));
+        return {};
+    }
+    if (S_ISLNK(st.st_mode)) {
+        setError(error, QStringLiteral("Vault root cannot be a symlink."));
+        return {};
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        setError(error, QStringLiteral("Vault root is not a directory."));
+        return {};
+    }
+    const QString key = rootKey(root);
+    {
+        QMutexLocker locker(&rootMutex());
+        const auto it = rootIdentities().constFind(key);
+        if (it != rootIdentities().constEnd()
+            && (it->device != static_cast<quint64>(st.st_dev)
+                || it->inode != static_cast<quint64>(st.st_ino))) {
+            setError(error, QStringLiteral("Vault root was replaced."));
+            return {};
+        }
     }
     const QFileInfo rootInfo(root);
     const QString rootCanonical = rootInfo.canonicalFilePath();
@@ -182,8 +254,13 @@ bool readAtFd(int fd, qint64 maxBytes, QByteArray *out, struct stat *statOut, QS
     return true;
 }
 
+constexpr int MaxCopyDepth = 64;
+constexpr int MaxCopyEntries = 100000;
+constexpr qint64 MaxCopyBytes = 4LL * 1024 * 1024 * 1024;
+
 bool copyFileAt(int srcDirFd, const QByteArray &srcName, int dstDirFd,
-                const QByteArray &dstName, bool *created, QString *error)
+                const QByteArray &dstName, bool *created, QString *error,
+                qint64 *copiedBytes = nullptr)
 {
     const int srcFd = ::openat(srcDirFd, srcName.constData(),
                                O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
@@ -199,8 +276,16 @@ bool copyFileAt(int srcDirFd, const QByteArray &srcName, int dstDirFd,
         ::close(srcFd);
         return false;
     }
+    if (copiedBytes) {
+        if (st.st_size < 0 || *copiedBytes > MaxCopyBytes - st.st_size) {
+            setError(error, QStringLiteral("Copy size limit exceeded."));
+            ::close(srcFd);
+            return false;
+        }
+        *copiedBytes += st.st_size;
+    }
     const int dstFd = ::openat(dstDirFd, dstName.constData(),
-                               O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+                               O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (dstFd < 0) {
         setError(error, QStringLiteral("Cannot create file: %1")
                             .arg(QString::fromLocal8Bit(dstName)));
@@ -211,6 +296,10 @@ bool copyFileAt(int srcDirFd, const QByteArray &srcName, int dstDirFd,
         *created = true;
 
     bool ok = true;
+    if (::fchmod(dstFd, static_cast<mode_t>(st.st_mode & 0777)) != 0) {
+        setError(error, errnoString());
+        ok = false;
+    }
     char buffer[64 * 1024];
     for (;;) {
         const ssize_t count = ::read(srcFd, buffer, sizeof(buffer));
@@ -248,8 +337,14 @@ bool copyFileAt(int srcDirFd, const QByteArray &srcName, int dstDirFd,
 }
 
 bool copyRecursiveAt(int srcDirFd, const QByteArray &srcName, int dstDirFd,
-                     const QByteArray &dstName, bool *created, QString *error)
+                     const QByteArray &dstName, bool *created, QString *error,
+                     int depth = 0, int *entryCount = nullptr,
+                     qint64 *copiedBytes = nullptr)
 {
+    if (depth > MaxCopyDepth || (entryCount && ++*entryCount > MaxCopyEntries)) {
+        setError(error, QStringLiteral("Copy limit exceeded."));
+        return false;
+    }
     struct stat st{};
     if (::fstatat(srcDirFd, srcName.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
         setError(error, QStringLiteral("Source does not exist: %1")
@@ -262,7 +357,8 @@ bool copyRecursiveAt(int srcDirFd, const QByteArray &srcName, int dstDirFd,
         return false;
     }
     if (S_ISDIR(st.st_mode)) {
-        if (::mkdirat(dstDirFd, dstName.constData(), 0755) != 0) {
+        if (::mkdirat(dstDirFd, dstName.constData(),
+                      static_cast<mode_t>(st.st_mode & 0777)) != 0) {
             setError(error, QStringLiteral("Cannot create directory: %1")
                                 .arg(QString::fromLocal8Bit(dstName)));
             return false;
@@ -306,12 +402,19 @@ bool copyRecursiveAt(int srcDirFd, const QByteArray &srcName, int dstDirFd,
             const QByteArray childName(child->d_name);
             if (childName == "." || childName == "..")
                 continue;
-            if (!copyRecursiveAt(dirFd, childName, dstChildFd, childName, nullptr, error)) {
+            if (!copyRecursiveAt(dirFd, childName, dstChildFd, childName, nullptr, error,
+                                 depth + 1, entryCount, copiedBytes)) {
                 ok = false;
                 break;
             }
         }
         ::closedir(dir);
+        if (::fchmodat(dstDirFd, dstName.constData(),
+                       static_cast<mode_t>(st.st_mode & 0777), 0) != 0) {
+            if (ok)
+                setError(error, errnoString());
+            ok = false;
+        }
         ::close(dstChildFd);
         return ok;
     }
@@ -320,7 +423,7 @@ bool copyRecursiveAt(int srcDirFd, const QByteArray &srcName, int dstDirFd,
                             .arg(QString::fromLocal8Bit(srcName)));
         return false;
     }
-    return copyFileAt(srcDirFd, srcName, dstDirFd, dstName, created, error);
+    return copyFileAt(srcDirFd, srcName, dstDirFd, dstName, created, error, copiedBytes);
 }
 
 bool removeRecursiveAt(int dirFd, const QByteArray &name, QString *error)
@@ -388,6 +491,42 @@ bool removeRecursiveAt(int dirFd, const QByteArray &name, QString *error)
 }
 
 } // namespace
+
+QString canonicalRootPath(const QString &root, QString *error)
+{
+    return canonicalRoot(root, error);
+}
+
+bool rememberRootIdentity(const QString &root, QString *error)
+{
+    if (root.isEmpty()) {
+        setError(error, QStringLiteral("Vault root is empty."));
+        return false;
+    }
+    struct stat st{};
+    const QByteArray encoded = QFile::encodeName(root);
+    if (::lstat(encoded.constData(), &st) != 0) {
+        setError(error, QStringLiteral("Vault root is not a directory."));
+        return false;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        setError(error, QStringLiteral("Vault root cannot be a symlink."));
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        setError(error, QStringLiteral("Vault root is not a directory."));
+        return false;
+    }
+    const QString key = rootKey(root);
+    QMutexLocker locker(&rootMutex());
+    if (rootIdentities().size() > 64)
+        rootIdentities().clear();
+    RootIdentity identity;
+    identity.device = static_cast<quint64>(st.st_dev);
+    identity.inode = static_cast<quint64>(st.st_ino);
+    rootIdentities().insert(key, identity);
+    return true;
+}
 
 bool isBinaryName(const QString &name)
 {
@@ -750,7 +889,10 @@ bool copyEntry(const QString &src, const QString &dst, QString *error)
     }
 
     bool created = false;
-    if (!copyRecursiveAt(srcParentFd, name, dstParentFd, dstName, &created, error)) {
+    int entryCount = 0;
+    qint64 copiedBytes = 0;
+    if (!copyRecursiveAt(srcParentFd, name, dstParentFd, dstName, &created, error,
+                         0, &entryCount, &copiedBytes)) {
         if (created) {
             QString ignored;
             removeRecursiveAt(dstParentFd, dstName, &ignored);
@@ -845,7 +987,10 @@ bool moveEntry(const QString &src, const QString &dst, QString *error)
     }
 
     bool created = false;
-    if (!copyRecursiveAt(srcParentFd, srcName, dstParentFd, dstName, &created, error)) {
+    int entryCount = 0;
+    qint64 copiedBytes = 0;
+    if (!copyRecursiveAt(srcParentFd, srcName, dstParentFd, dstName, &created, error,
+                         0, &entryCount, &copiedBytes)) {
         if (created) {
             QString ignored;
             removeRecursiveAt(dstParentFd, dstName, &ignored);
@@ -874,9 +1019,9 @@ bool trashEntry(const QString &path, QString *error)
         return false;
     }
 
-    const QString gio = QStandardPaths::findExecutable(QStringLiteral("gio"));
+    const QString gio = trustedGioExecutable();
     if (gio.isEmpty()) {
-        setError(error, QStringLiteral("gio is not installed."));
+        setError(error, QStringLiteral("Trusted gio is not installed."));
         return false;
     }
 
@@ -1091,8 +1236,11 @@ bool writeNewFileAtomicNoFollow(const QString &dirAbs, const QString &name,
         return false;
     }
 
+    const mode_t mask = ::umask(0);
+    ::umask(mask);
+    const mode_t mode = static_cast<mode_t>(0666 & ~mask);
     bool ok = writeAll(fd, bytes) && fsyncFd(fd);
-    if (ok && ::fchmod(fd, 0644) != 0) {
+    if (ok && ::fchmod(fd, mode) != 0) {
         setError(error, errnoString());
         ok = false;
     }

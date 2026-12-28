@@ -584,6 +584,9 @@ void NoteIndex::setVaultRoot(const QString &rootAbs)
         const QFileInfo info(rootAbs);
         clean = info.canonicalFilePath().isEmpty() ? QDir::cleanPath(info.absoluteFilePath())
                                                   : info.canonicalFilePath();
+        QString rootError;
+        if (!VaultUtils::rememberRootIdentity(clean, &rootError))
+            clean.clear();
     }
     if (m_root == clean)
         return;

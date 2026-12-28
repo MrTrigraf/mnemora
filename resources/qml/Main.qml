@@ -91,6 +91,27 @@ ApplicationWindow {
             window.restoreFocus()
     }
 
+    function openTableCreateDialog() {
+        if (!controller.editorOpen || controller.imageViewerOpen)
+            return
+        if (window.activeDialog.length > 0 || controller.git.askpassVisible
+                || controller.encodingChoiceVisible || window.helpVisible
+                || window.overlayOpen())
+            return
+        if (controller.languageId !== "markdown" || !controller.document
+                || controller.document.largeFileMode)
+            return
+        window.activeDialog = "tableCreate"
+    }
+
+    function submitTableCreate(columns, rows) {
+        window.activeDialog = ""
+        if (editorPane.editor.createTable(columns, rows))
+            window.refocusEditor()
+        else
+            window.restoreFocus()
+    }
+
     function currentNoteTitle() {
         if (!controller.document)
             return ""
@@ -772,6 +793,19 @@ ApplicationWindow {
     }
 
     Shortcut {
+        sequence: "Ctrl+Alt+T"
+        context: Qt.ApplicationShortcut
+        enabled: !controller.imageViewerOpen && controller.editorOpen
+                 && controller.languageId === "markdown"
+                 && controller.document && !controller.document.largeFileMode
+                 && window.activeDialog.length === 0 && !controller.git.askpassVisible
+                 && !window.helpVisible && !window.overlayOpen()
+                 && !controller.encodingChoiceVisible
+                 && !controller.search.replaceAllRunning && !controller.search.replaceAllConfirmVisible
+        onActivated: window.openTableCreateDialog()
+    }
+
+    Shortcut {
         sequence: "Ctrl+Shift+I"
         context: Qt.ApplicationShortcut
         enabled: !controller.imageViewerOpen && controller.editorOpen && window.activeDialog.length === 0 && !controller.git.askpassVisible
@@ -1198,6 +1232,7 @@ ApplicationWindow {
                     onGitDiffRequested: window.requestGitAction("diff")
                     onBrokenImageFindRequested: window.openImageFindPicker()
                     onBrokenImageFixRequested: window.openImageFixDialog()
+                    onCreateTableRequested: window.openTableCreateDialog()
                 }
 
                 Item {
@@ -1572,6 +1607,16 @@ ApplicationWindow {
                 }
             }
         ]
+    }
+
+    TableDialog {
+        id: tableDialog
+        visible: window.activeDialog === "tableCreate"
+        onAccepted: function(columns, rows) { window.submitTableCreate(columns, rows) }
+        onCancelled: {
+            window.activeDialog = ""
+            window.restoreFocus()
+        }
     }
 
     TextInputDialog {

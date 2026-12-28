@@ -252,14 +252,6 @@ int main(int argc, char **argv)
     app.installEventFilter(&zoomFilter);
     AppController controller(&settings);
 
-    if (!initialPath.isEmpty()) {
-        const QFileInfo info(initialPath);
-        if (info.exists() && info.isDir())
-            controller.selectFolder(info.absoluteFilePath());
-        else
-            controller.selectFile(info.absoluteFilePath());
-    }
-
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("settings"), &settings);
     engine.rootContext()->setContextProperty(QStringLiteral("translator"), &translator);
@@ -273,6 +265,16 @@ int main(int argc, char **argv)
     engine.load(QUrl(QStringLiteral("qrc:/qml/Main.qml")));
     if (engine.rootObjects().isEmpty())
         return 1;
+
+    if (!initialPath.isEmpty()) {
+        QTimer::singleShot(0, &app, [&controller, initialPath]() {
+            const QFileInfo info(initialPath);
+            if (info.exists() && info.isDir())
+                controller.selectFolder(info.absoluteFilePath());
+            else
+                controller.selectFile(info.absoluteFilePath());
+        });
+    }
 
     if (qEnvironmentVariableIsSet("MNEMORA_SMOKE_TEST"))
         QTimer::singleShot(250, &app, &QCoreApplication::quit);

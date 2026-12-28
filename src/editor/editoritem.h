@@ -16,6 +16,7 @@
 #include <QVariantMap>
 
 class Highlighter;
+struct MarkdownTable;
 
 class EditorItem : public QQuickPaintedItem {
     Q_OBJECT
@@ -142,6 +143,16 @@ public:
     Q_INVOKABLE QString contextImageAlt() const;
     Q_INVOKABLE void replaceContextImageTarget(const QString &newTarget);
     Q_INVOKABLE void applyContextImageSize(int width, int height);
+    Q_INVOKABLE QVariantMap tableContextAt(qreal x, qreal y);
+    Q_INVOKABLE bool createTable(int columns, int rows);
+    Q_INVOKABLE bool insertTableRowAbove(int line, int column);
+    Q_INVOKABLE bool insertTableRowBelow(int line, int column);
+    Q_INVOKABLE bool deleteTableRow(int line, int column);
+    Q_INVOKABLE bool insertTableColumnLeft(int line, int column);
+    Q_INVOKABLE bool insertTableColumnRight(int line, int column);
+    Q_INVOKABLE bool deleteTableColumn(int line, int column);
+    Q_INVOKABLE bool formatTable(int line, int column);
+    Q_INVOKABLE bool deleteTable(int line, int column);
 
     void paint(QPainter *painter) override;
 
@@ -173,6 +184,7 @@ signals:
     void completionDismissed();
     void completionNavigate(int delta);
     void completionAccept();
+    void contextMenuRequested(qreal x, qreal y);
     void scrollChanged();
     void layoutChanged();
     void cursorChanged();
@@ -242,6 +254,26 @@ private:
 
     bool previewActive() const;
     bool markdownUsable() const;
+    bool tableEditingAvailable() const;
+    QStringList documentLines() const;
+    bool findTableAtLineFast(int line, MarkdownTable *table, int *logicalRow = nullptr,
+                             bool *isSeparator = nullptr) const;
+    bool fillTableContext(int line, int column, QVariantMap *out) const;
+    bool resolveTableCommand(int line, int column, MarkdownTable *table, int *logicalRow,
+                             bool *isSeparator, int *clampedColumn) const;
+    bool applyTableLinesEdit(int startLine, int endLine, const QStringList &newLines,
+                             int targetLineOffset, int targetColumn);
+    bool handleTableNavigation(int key, bool shift);
+    int tableDeletionAction(bool backward) const;
+    bool tableCellAtPoint(const QPointF &point, int tableStartLine, int *row, int *column) const;
+    bool resolveTableSelection(MarkdownTable *table, int *minRow, int *maxRow,
+                               int *minCol, int *maxCol, bool *wholeTable) const;
+    void clearTableSelection();
+    bool insertTableBlock(const QStringList &tableLines);
+    bool copyTableSelection() const;
+    bool cutTableSelection();
+    bool deleteTableSelection();
+    bool pasteTableSelection();
     void updateMarkdownPreviewState();
     bool lineRenderedNow(int line, const QSet<int> &activeBlocks) const;
     const QSet<int> &activeMarkdownBlocks() const;
@@ -266,6 +298,8 @@ private:
     bool markdownBlockWraps(const MarkdownBlock &block) const;
     qreal frontmatterLineHeight(int lineIndex, const MarkdownBlock &block) const;
     QVector<qreal> markdownTableColumnWidths(const MarkdownBlock &block) const;
+    QPointF markdownTableCursorPoint(int lineIndex, const MarkdownBlock &block,
+                                     const MarkdownLine &line, int sourceColumn) const;
     qreal markdownTableRowHeightForLine(int lineIndex, const MarkdownLine &line,
                                         const MarkdownBlock &block) const;
     struct MarkdownRunLayout {
@@ -392,6 +426,7 @@ private:
     mutable QVector<qreal> m_lineHeights;
     mutable QHash<int, CachedPaintRows> m_paintRowCache;
     mutable QHash<int, CachedRawRows> m_rawRowCache;
+    mutable QHash<int, QVector<qreal>> m_tableWidthCache;
     mutable bool m_activeBlocksValid = false;
     mutable qint64 m_activeBlocksCursor = -1;
     mutable qint64 m_activeBlocksAnchor = -1;
@@ -453,4 +488,17 @@ private:
     QTimer m_blinkTimer;
     bool m_caretVisible = true;
     bool m_dragging = false;
+    bool m_tableDragActive = false;
+    int m_tableDragStartLine = -1;
+    int m_tableDragEndLine = -1;
+    int m_tableDragAnchorRow = 0;
+    int m_tableDragAnchorCol = 0;
+    QPointF m_tableDragStartPoint;
+    bool m_tableSelectionActive = false;
+    int m_tableSelectionStartLine = -1;
+    int m_tableSelectionEndLine = -1;
+    int m_tableSelectionAnchorRow = 0;
+    int m_tableSelectionAnchorCol = 0;
+    int m_tableSelectionFocusRow = 0;
+    int m_tableSelectionFocusCol = 0;
 };

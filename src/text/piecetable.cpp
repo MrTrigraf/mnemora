@@ -33,8 +33,10 @@ void PieceTable::rebuildLineIndex()
 {
     m_lineStarts.clear();
     m_lineStarts.append(0);
-    for (qsizetype i = 0; i < m_original.size(); ++i) {
-        if (m_original.at(i) == QLatin1Char('\n'))
+    const QChar *data = m_original.constData();
+    const qsizetype n = m_original.size();
+    for (qsizetype i = 0; i < n; ++i) {
+        if (data[i].unicode() == '\n')
             m_lineStarts.append(i + 1);
     }
 }
@@ -158,7 +160,6 @@ void PieceTable::replace(qint64 pos, qint64 removeLength, const QString &insertT
     if (removeLength == 0 && insertText.isEmpty())
         return;
 
-    const QVector<qint64> oldStarts = m_lineStarts;
     const qint64 oldLength = m_length;
     const qint64 oldEnd = pos + removeLength;
 
@@ -226,24 +227,24 @@ void PieceTable::replace(qint64 pos, qint64 removeLength, const QString &insertT
     m_length = oldLength - removeLength + static_cast<qint64>(insertText.size());
 
     // Rebuild line starts for the changed range and shift untouched suffix
-    // starts by the byte/code-unit delta.
-    const int firstLine = lineForOffsetIn(oldStarts, pos);
-    const int oldEndLine = lineForOffsetIn(oldStarts, oldEnd);
+    // starts by the code-unit delta. The prefix and suffix stay in place.
+    const int oldSize = m_lineStarts.size();
+    const int firstLine = lineForOffsetIn(m_lineStarts, pos);
+    const int oldEndLine = lineForOffsetIn(m_lineStarts, oldEnd);
     const int nextLine = oldEndLine + 1;
-    const qint64 lineStartOffset = oldStarts.at(firstLine);
-    const bool hasSuffix = nextLine < oldStarts.size();
-    const qint64 suffixStart = hasSuffix ? oldStarts.at(nextLine) : oldLength;
+    const qint64 lineStartOffset = m_lineStarts.at(firstLine);
+    const bool hasSuffix = nextLine < oldSize;
+    const qint64 suffixStart = hasSuffix ? m_lineStarts.at(nextLine) : oldLength;
     const qint64 suffixLength = suffixStart - oldEnd;
     const qint64 delta = static_cast<qint64>(insertText.size()) - removeLength;
     const qint64 insertedLength = static_cast<qint64>(insertText.size());
     const qint64 segmentLength = (pos - lineStartOffset) + insertedLength + suffixLength;
 
     const QString segment = slice(lineStartOffset, segmentLength);
-    QVector<qint64> newStarts;
-    newStarts.reserve(oldStarts.size() + 8);
-    for (int i = 0; i <= firstLine; ++i)
-        newStarts.append(oldStarts.at(i));
-
+    const int prefixCount = firstLine + 1;
+    const int suffixCount = oldSize - nextLine;
+    QVector<qint64> middleStarts;
+    middleStarts.reserve(qMax(0, oldEndLine - firstLine) + 4);
     const qint64 newSuffixStart = suffixStart + delta;
     for (qsizetype i = 0; i < segment.size(); ++i) {
         if (segment.at(i) != QLatin1Char('\n'))
@@ -251,11 +252,24 @@ void PieceTable::replace(qint64 pos, qint64 removeLength, const QString &insertT
         const qint64 nextStart = lineStartOffset + i + 1;
         if (hasSuffix && nextStart >= newSuffixStart)
             continue;
-        newStarts.append(nextStart);
+        middleStarts.append(nextStart);
     }
 
-    for (int i = nextLine; i < oldStarts.size(); ++i)
-        newStarts.append(oldStarts.at(i) + delta);
-
-    m_lineStarts = std::move(newStarts);
+    const int newSuffixIndex = prefixCount + middleStarts.size();
+    const int newSize = newSuffixIndex + suffixCount;
+    if (suffixCount > 0 && newSuffixIndex < nextLine) {
+        for (int i = 0; i < suffixCount; ++i)
+            m_lineStarts[newSuffixIndex + i] = m_lineStarts[nextLine + i] + delta;
+    } else if (suffixCount > 0 && newSuffixIndex == nextLine) {
+        for (int i = 0; i < suffixCount; ++i)
+            m_lineStarts[nextLine + i] += delta;
+    }
+    if (newSize != oldSize)
+        m_lineStarts.resize(newSize);
+    if (suffixCount > 0 && newSuffixIndex > nextLine) {
+        for (int i = suffixCount - 1; i >= 0; --i)
+            m_lineStarts[newSuffixIndex + i] = m_lineStarts[nextLine + i] + delta;
+    }
+    for (int i = 0; i < middleStarts.size(); ++i)
+        m_lineStarts[prefixCount + i] = middleStarts.at(i);
 }

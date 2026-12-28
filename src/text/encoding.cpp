@@ -460,25 +460,39 @@ QVector<Encoding> manualChoices()
 
 DecodeResult decode(const QByteArray &bytes, Encoding encoding)
 {
+    DecodeResult result;
     switch (encoding) {
     case Encoding::Utf8:
-        return decodeUtf8(bytes, false);
+        result = decodeUtf8(bytes, false);
+        break;
     case Encoding::Utf16LE:
-        return decodeUtf16(bytes, true, false);
+        result = decodeUtf16(bytes, true, false);
+        break;
     case Encoding::Utf16BE:
-        return decodeUtf16(bytes, false, false);
+        result = decodeUtf16(bytes, false, false);
+        break;
     case Encoding::Utf32LE:
-        return decodeUtf32(bytes, true);
+        result = decodeUtf32(bytes, true);
+        break;
     case Encoding::Utf32BE:
-        return decodeUtf32(bytes, false);
+        result = decodeUtf32(bytes, false);
+        break;
     case Encoding::Windows1251:
     case Encoding::Windows1252:
     case Encoding::Koi8R:
     case Encoding::Iso8859_1:
     case Encoding::Iso8859_5:
-        return decodeSingleByte(bytes, encoding);
+        result = decodeSingleByte(bytes, encoding);
+        break;
+    default:
+        return failure(Encoding::Utf8, QStringLiteral("Unknown encoding."));
     }
-    return failure(Encoding::Utf8, QStringLiteral("Unknown encoding."));
+    if (result.ok && containsNull(result.text)) {
+        result.ok = false;
+        result.binary = true;
+        result.error = QStringLiteral("File contains NUL bytes and looks binary.");
+    }
+    return result;
 }
 
 DecodeResult detect(const QByteArray &bytes)

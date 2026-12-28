@@ -1,6 +1,7 @@
 #include "editoritem.h"
 #include "highlighter.h"
 #include "lexer.h"
+#include "markdowntable.h"
 #include "searchcontroller.h"
 #include "textdocument.h"
 #include "../images/imageutils.h"
@@ -21,6 +22,9 @@
 #include <QHoverEvent>
 #include <QImage>
 #include <QInputMethodEvent>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonValue>
 #include <QKeyEvent>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -31,12 +35,14 @@
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <sys/stat.h>
 
 namespace {
 constexpr int TabWidth = 4;
 constexpr qreal TableCellPadding = 10.0;
 constexpr qsizetype DataUriCollapseThreshold = 512;
+const QString TableCellsMime = QStringLiteral("application/x-mnemora-table-cells");
 
 struct DataUriDisplaySpan {
     qint64 sourceStart = 0;
@@ -201,6 +207,133 @@ qint64 displayToSourceColumn(const DisplayLineInfo &info, const QString &line,
     }
     return line.size();
 }
+
+QByteArray encodeTableGrid(const QVector<QStringList> &rows)
+{
+    QJsonArray array;
+    for (const QStringList &row : rows) {
+        QJsonArray rowArray;
+        for (const QString &cell : row)
+            rowArray.append(cell);
+        array.append(rowArray);
+    }
+    return QJsonDocument(array).toJson(QJsonDocument::Compact);
+}
+
+QVector<QStringList> decodeTableGrid(const QByteArray &data)
+{
+    QVector<QStringList> rows;
+    constexpr int MaxClipboardGridBytes = 8 * 1024 * 1024;
+    if (data.isEmpty() || data.size() > MaxClipboardGridBytes)
+        return rows;
+    const QJsonDocument document = QJsonDocument::fromJson(data);
+    if (!document.isArray())
+        return rows;
+    const QJsonArray array = document.array();
+    for (const QJsonValue &rowValue : array) {
+        if (!rowValue.isArray())
+            continue;
+        QStringList row;
+        const QJsonArray rowArray = rowValue.toArray();
+        for (const QJsonValue &cell : rowArray)
+            row.append(cell.isString() ? cell.toString() : cell.toVariant().toString());
+        rows.append(row);
+    }
+    return rows;
+}
+
+QStringList gridRowsFromText(const QString &text)
+{
+    QString normalized = text;
+    normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    QStringList rows = normalized.split(QLatin1Char('\n'));
+    while (rows.size() > 1 && rows.last().isEmpty())
+        rows.removeLast();
+    return rows;
+}
+
+bool tableGridHasText(const QVector<QStringList> &grid)
+{
+    for (const QStringList &row : grid) {
+        for (const QString &cell : row) {
+            if (!cell.trimmed().isEmpty())
+                return true;
+        }
+    }
+    return false;
+}
+
+QStringList formattedTableLinesFromGrid(const QVector<QStringList> &grid)
+{
+    if (grid.isEmpty())
+        return {};
+    int columns = 1;
+    for (const QStringList &row : grid)
+        columns = qMax(columns, static_cast<int>(row.size()));
+    MarkdownTable table;
+    for (int c = 0; c < columns; ++c) {
+        const QString value = c < grid.first().size() ? grid.first().at(c) : QString();
+        table.header.cells.append(MarkdownTableCell{value});
+        table.separator.cells.append(MarkdownTableCell{QStringLiteral(":---:")});
+    }
+    for (int r = 1; r < grid.size(); ++r) {
+        MarkdownTableRow row;
+        for (int c = 0; c < columns; ++c) {
+            const QString value = c < grid.at(r).size() ? grid.at(r).at(c) : QString();
+            row.cells.append(MarkdownTableCell{value});
+        }
+        table.rows.append(row);
+    }
+    return table.formattedLines();
+}
+
+QVector<QStringList> tableGridFromText(const QString &text)
+{
+    QVector<QStringList> grid;
+    const QStringList rows = gridRowsFromText(text);
+    for (const QString &row : rows)
+        grid.append(row.split(QLatin1Char('\t')));
+    return grid;
+}
+
+void setTableClipboard(QClipboard *clipboard, const QString &text,
+                       const QVector<QStringList> &grid)
+{
+    if (!clipboard)
+        return;
+    QMimeData *mime = new QMimeData();
+    mime->setText(text);
+    if (!grid.isEmpty())
+        mime->setData(TableCellsMime, encodeTableGrid(grid));
+    clipboard->setMimeData(mime);
+}
+
+void fillTableGrid(MarkdownTable *table, const QVector<QStringList> &grid,
+                   int startRow, int startCol)
+{
+    if (!table || grid.isEmpty())
+        return;
+    const int rowCount = 1 + table->rows.size();
+    const int columns = table->columns();
+    for (int r = 0; r < grid.size() && startRow + r < rowCount; ++r) {
+        const int logicalRow = startRow + r;
+        MarkdownTableRow *row = nullptr;
+        if (logicalRow == 0)
+            row = &table->header;
+        else if (logicalRow - 1 < table->rows.size())
+            row = &table->rows[logicalRow - 1];
+        if (!row)
+            continue;
+        const QStringList &values = grid.at(r);
+        for (int c = 0; c < values.size() && startCol + c < columns; ++c) {
+            const int col = startCol + c;
+            while (row->cells.size() <= col)
+                row->cells.append(MarkdownTableCell{QStringLiteral("  ")});
+            row->cells[col].raw = QStringLiteral(" ") + values.at(c) + QStringLiteral(" ");
+        }
+    }
+}
 }
 
 EditorItem::EditorItem(QQuickItem *parent)
@@ -251,6 +384,7 @@ void EditorItem::setDocument(TextDocument *document)
     m_document = document;
     m_contextImage = ContextImage();
     m_resize = ResizeState();
+    m_tableDragActive = false;
     m_hoverImageLine = -1;
     m_hoverImageSourceStart = -1;
     if (m_imageCache)
@@ -581,6 +715,7 @@ void EditorItem::invalidateLineLayout() const
     m_activeBlocksValid = false;
     m_paintRowCache.clear();
     m_rawRowCache.clear();
+    m_tableWidthCache.clear();
 }
 
 void EditorItem::invalidateLineLayoutHeightsOnly() const
@@ -597,6 +732,7 @@ void EditorItem::invalidateLineLayoutFromLine(int firstLine) const
         m_lineLayoutDirtyFrom = qMax(0, firstLine);
     m_lineLayoutDirty = true;
     m_activeBlocksValid = false;
+    m_tableWidthCache.clear();
     if (firstLine <= 0) {
         m_paintRowCache.clear();
         m_rawRowCache.clear();
@@ -765,6 +901,9 @@ QVector<qreal> EditorItem::markdownTableColumnWidths(const MarkdownBlock &block)
 {
     if (!m_markdownPreview)
         return {};
+    const auto cachedWidths = m_tableWidthCache.constFind(block.startLine);
+    if (cachedWidths != m_tableWidthCache.constEnd())
+        return cachedWidths.value();
     int cols = qMax(block.tableWidths.size(), 1);
     const int start = qMax(0, block.startLine);
     const int end = qMin(block.endLine, m_markdownPreview->lineCount() - 1);
@@ -821,7 +960,115 @@ QVector<qreal> EditorItem::markdownTableColumnWidths(const MarkdownBlock &block)
         if (slack > 0.01)
             widths[cols - 1] += slack;
     }
+    m_tableWidthCache.insert(block.startLine, widths);
     return widths;
+}
+
+QPointF EditorItem::markdownTableCursorPoint(int lineIndex, const MarkdownBlock &block,
+                                             const MarkdownLine &line, int sourceColumn) const
+{
+    if (!m_document || !m_markdownPreview)
+        return QPointF(textLeft() - m_xOffset, lineY(lineIndex));
+    if (line.tableSeparator)
+        return QPointF(textLeft() - m_xOffset, lineY(lineIndex));
+
+    const QString rawLine = m_document->lineText(lineIndex);
+    QVector<qreal> widths = markdownTableColumnWidths(block);
+    const int cols = qMax(widths.size(), line.tableCells.size());
+    if (cols <= 0)
+        return QPointF(textLeft() - m_xOffset, lineY(lineIndex));
+    while (widths.size() < cols)
+        widths.append(qMax<qreal>(56.0, m_fontPixelSize * 4.5));
+    int column = markdownTableCellColumnAt(rawLine, sourceColumn);
+    column = qBound(0, column, cols - 1);
+
+    qreal colX = textLeft() - m_xOffset;
+    for (int c = 0; c < column; ++c)
+        colX += widths.at(c);
+    const qreal colWidth = widths.at(column);
+    const qreal inner = qMax<qreal>(20.0, colWidth - 2.0 * TableCellPadding);
+    const QVector<MarkdownRun> cellRuns = line.tableCells.value(column);
+    MarkdownLine cellLine;
+    cellLine.runs = cellRuns;
+    cellLine.align = block.tableAligns.value(column, 0);
+    const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(
+            cellLine, lineIndex, colX + TableCellPadding, inner, line.tableHeader, false);
+
+    int maxRows = 1;
+    for (int c = 0; c < cols; ++c) {
+        const QVector<MarkdownRun> runs = line.tableCells.value(c);
+        if (runs.isEmpty())
+            continue;
+        MarkdownLine probe;
+        probe.runs = runs;
+        probe.align = block.tableAligns.value(c, 0);
+        const qreal probeInner = qMax<qreal>(20.0, widths.at(c) - 2.0 * TableCellPadding);
+        const QVector<MarkdownRowLayout> probeRows = layoutMarkdownRows(
+                probe, lineIndex, 0.0, probeInner, line.tableHeader, false);
+        maxRows = qMax(maxRows, probeRows.size());
+    }
+    const qreal rowHeight = lineHeightAt(lineIndex);
+    const qreal topPad = qMax<qreal>(0.0, (rowHeight - maxRows * m_lineHeight) / 2.0);
+
+    int rowIndex = 0;
+    qreal x = colX + TableCellPadding;
+    if (!rows.isEmpty() && !cellRuns.isEmpty()) {
+        bool found = false;
+        int bestDistance = std::numeric_limits<int>::max();
+        qreal bestX = x;
+        int bestRow = 0;
+        for (int r = 0; r < rows.size(); ++r) {
+            for (const MarkdownRunLayout &layout : rows.at(r).layouts) {
+                if (layout.embed || layout.image)
+                    continue;
+                if (layout.sourceStart < 0)
+                    continue;
+                const int start = layout.sourceStart;
+                const int end = qMax(start, layout.sourceEnd);
+                const int target = qBound(start, sourceColumn, end);
+                const int local = qBound(0, target - start, static_cast<int>(layout.text.size()));
+                const qreal candidateX = layout.x
+                        + QFontMetricsF(layout.font).horizontalAdvance(layout.text.left(local));
+                if (sourceColumn >= start && sourceColumn <= end) {
+                    x = candidateX;
+                    rowIndex = r;
+                    found = true;
+                    break;
+                }
+                const int distance = qAbs(sourceColumn - target);
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    bestX = candidateX;
+                    bestRow = r;
+                }
+            }
+            if (found)
+                break;
+        }
+        if (!found && bestDistance != std::numeric_limits<int>::max()) {
+            x = bestX;
+            rowIndex = bestRow;
+            found = true;
+        }
+        if (!found) {
+            const int alignment = block.tableAligns.value(column, 0);
+            if (alignment == 1)
+                x = colX + colWidth / 2.0;
+            else if (alignment == 2)
+                x = colX + colWidth - TableCellPadding;
+            else
+                x = colX + TableCellPadding;
+        }
+    } else {
+        const int alignment = block.tableAligns.value(column, 0);
+        if (alignment == 1)
+            x = colX + colWidth / 2.0;
+        else if (alignment == 2)
+            x = colX + colWidth - TableCellPadding;
+        else
+            x = colX + TableCellPadding;
+    }
+    return QPointF(x, lineY(lineIndex) + topPad + rowIndex * m_lineHeight);
 }
 
 qreal EditorItem::markdownTableRowHeightForLine(int lineIndex, const MarkdownLine &line,
@@ -1032,6 +1279,9 @@ void EditorItem::onDocumentReset()
 {
     m_contextImage = ContextImage();
     m_resize = ResizeState();
+    m_tableDragActive = false;
+    m_tableSelectionActive = false;
+    m_tableSelectionActive = false;
     if (m_imageCache)
         m_imageCache->invalidateDataUris();
     resetView();
@@ -1048,6 +1298,7 @@ void EditorItem::onContentChanged()
 {
     if (!m_document)
         return;
+    m_tableSelectionActive = false;
     const qint64 length = m_document->length();
     m_cursor = qBound<qint64>(0, m_cursor, length);
     m_anchor = qBound<qint64>(0, m_anchor, length);
@@ -1121,14 +1372,22 @@ QRectF EditorItem::caretRect() const
 
 bool EditorItem::caretVisible() const
 {
-    if (!m_document || !hasActiveFocus() || !m_caretVisible)
+    if (!m_document || !hasActiveFocus() || !m_caretVisible || m_tableSelectionActive)
         return false;
     const bool preview = previewActive() && m_markdownPreview && m_markdownPreview->hasData()
                          && m_markdownPreview->lineCount() == m_document->lineCount();
     if (!preview)
         return true;
     const int caretLine = m_document->lineForOffset(m_cursor);
-    return !lineRenderedNow(caretLine, activeMarkdownBlocks());
+    if (!lineRenderedNow(caretLine, activeMarkdownBlocks()))
+        return true;
+    const MarkdownLine &line = m_markdownPreview->line(caretLine);
+    if (line.blockIndex >= 0
+        && m_markdownPreview->block(line.blockIndex).kind == MarkdownBlockKind::Table
+        && tableEditingAvailable()) {
+        return true;
+    }
+    return false;
 }
 
 int EditorItem::selectionLength() const
@@ -1415,6 +1674,18 @@ QPointF EditorItem::cursorPoint() const
         return QPointF(leftPadding(), topPadding());
     const int line = m_document->lineForOffset(m_cursor);
     const qint64 lineStart = m_document->lineStart(line);
+    if (previewActive() && m_markdownPreview) {
+        if (markdownUsable() && lineRenderedNow(line, activeMarkdownBlocks())) {
+            const MarkdownLine &ml = m_markdownPreview->line(line);
+            if (ml.blockIndex >= 0) {
+                const MarkdownBlock &block = m_markdownPreview->block(ml.blockIndex);
+                if (block.kind == MarkdownBlockKind::Table && tableEditingAvailable()) {
+                    return markdownTableCursorPoint(
+                            line, block, ml, static_cast<int>(m_cursor - lineStart));
+                }
+            }
+        }
+    }
     const QString lineText = m_document->lineText(line);
     if (rawLineWraps()) {
         const QString display = displayLine(lineText);
@@ -1703,6 +1974,18 @@ void EditorItem::pasteClipboard()
         return;
     const QMimeData *mime = clipboard->mimeData();
     const QString clipboardText = clipboard->text();
+    if (mime && mime->hasFormat(TableCellsMime)
+        && tableEditingAvailable()) {
+        const QVector<QStringList> grid = decodeTableGrid(
+                mime->data(TableCellsMime));
+        if (tableGridHasText(grid)) {
+            const QStringList rawLines = gridRowsFromText(clipboardText);
+            const QStringList tableLines = !findMarkdownTables(rawLines).isEmpty()
+                    ? rawLines : formattedTableLinesFromGrid(grid);
+            if (insertTableBlock(tableLines))
+                return;
+        }
+    }
     if (mime && mime->hasUrls()) {
         QStringList imagePaths;
         QStringList notePaths;
@@ -1806,6 +2089,27 @@ void EditorItem::keyPressEvent(QKeyEvent *event)
     const qint64 lineStart = m_document->lineStart(line);
     const qint64 lineEnd = m_document->lineEnd(line);
 
+    if (m_tableSelectionActive) {
+        const int key = event->key();
+        const bool modifierOnly = key == Qt::Key_Control || key == Qt::Key_Shift
+                || key == Qt::Key_Alt || key == Qt::Key_Meta || key == Qt::Key_AltGr;
+        const bool keepForClipboard = ctrl
+                && (key == Qt::Key_C || key == Qt::Key_X || key == Qt::Key_V);
+        const bool keepForDelete = key == Qt::Key_Backspace || key == Qt::Key_Delete;
+        if (!modifierOnly && !keepForClipboard && !keepForDelete)
+            clearTableSelection();
+    }
+
+    if (!ctrl && !alt && !meta
+        && (event->key() == Qt::Key_Tab || event->key() == Qt::Key_Backtab
+            || event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter
+            || event->key() == Qt::Key_Up || event->key() == Qt::Key_Down)) {
+        if (handleTableNavigation(event->key(), shift)) {
+            event->accept();
+            return;
+        }
+    }
+
     if (m_completionActive) {
         if (event->key() == Qt::Key_Escape) {
             m_completionActive = false;
@@ -1876,21 +2180,24 @@ void EditorItem::keyPressEvent(QKeyEvent *event)
         break;
     case Qt::Key_C:
         if (ctrl) {
-            copySelection();
+            if (!copyTableSelection())
+                copySelection();
             event->accept();
             return;
         }
         break;
     case Qt::Key_X:
         if (ctrl) {
-            cutSelection();
+            if (!cutTableSelection())
+                cutSelection();
             event->accept();
             return;
         }
         break;
     case Qt::Key_V:
         if (ctrl) {
-            pasteClipboard();
+            if (!pasteTableSelection())
+                pasteClipboard();
             event->accept();
             return;
         }
@@ -1942,8 +2249,15 @@ void EditorItem::keyPressEvent(QKeyEvent *event)
         event->accept();
         return;
     case Qt::Key_Backspace:
+        if (m_tableSelectionActive) {
+            deleteTableSelection();
+            event->accept();
+            return;
+        }
         if (selectionStart() != selectionEnd()) {
             deleteSelection();
+        } else if (tableDeletionAction(true) == 0) {
+            // Editing stays inside the active cell; table syntax is protected.
         } else if (m_cursor > 0) {
             const qint64 previous = previousCharacter(m_cursor);
             m_completionSuppressed = false;
@@ -1960,8 +2274,15 @@ void EditorItem::keyPressEvent(QKeyEvent *event)
         event->accept();
         return;
     case Qt::Key_Delete:
+        if (m_tableSelectionActive) {
+            deleteTableSelection();
+            event->accept();
+            return;
+        }
         if (selectionStart() != selectionEnd()) {
             deleteSelection();
+        } else if (tableDeletionAction(false) == 0) {
+            // Editing stays inside the active cell; table syntax is protected.
         } else if (m_cursor < length) {
             const qint64 next = nextCharacter(m_cursor);
             m_completionSuppressed = false;
@@ -2009,6 +2330,9 @@ void EditorItem::mousePressEvent(QMouseEvent *event)
         return;
     }
     forceActiveFocus(Qt::MouseFocusReason);
+    m_tableDragActive = false;
+    if (event->button() == Qt::LeftButton)
+        clearTableSelection();
     bool previewRendered = false;
     int clickLine = 0;
     if (previewActive() && m_markdownPreview) {
@@ -2020,7 +2344,12 @@ void EditorItem::mousePressEvent(QMouseEvent *event)
         }
     }
     if (event->button() == Qt::RightButton) {
-        event->ignore();
+        if (tableEditingAvailable()) {
+            emit contextMenuRequested(event->position().x(), event->position().y());
+            event->accept();
+        } else {
+            event->ignore();
+        }
         return;
     }
     if (previewRendered) {
@@ -2071,6 +2400,25 @@ void EditorItem::mousePressEvent(QMouseEvent *event)
         event->accept();
         return;
     }
+    if (previewRendered && tableEditingAvailable() && m_markdownPreview
+        && clickLine >= 0 && clickLine < m_markdownPreview->lineCount()) {
+        const MarkdownLine &ml = m_markdownPreview->line(clickLine);
+        if (ml.blockIndex >= 0) {
+            const MarkdownBlock &block = m_markdownPreview->block(ml.blockIndex);
+            if (block.kind == MarkdownBlockKind::Table) {
+                int cellRow = 0;
+                int cellCol = 0;
+                if (tableCellAtPoint(event->position(), block.startLine, &cellRow, &cellCol)) {
+                    m_tableDragActive = true;
+                    m_tableDragStartLine = block.startLine;
+                    m_tableDragEndLine = block.endLine;
+                    m_tableDragAnchorRow = cellRow;
+                    m_tableDragAnchorCol = cellCol;
+                    m_tableDragStartPoint = event->position();
+                }
+            }
+        }
+    }
     const qint64 pos = positionAt(event->position());
     if (event->modifiers().testFlag(Qt::ShiftModifier)) {
         setCaret(pos, true);
@@ -2096,6 +2444,37 @@ void EditorItem::mousePressEvent(QMouseEvent *event)
 
 void EditorItem::mouseMoveEvent(QMouseEvent *event)
 {
+    if (m_tableDragActive && (event->buttons() & Qt::LeftButton) && m_document) {
+        if ((event->position() - m_tableDragStartPoint).manhattanLength() >= 5.0
+            && m_tableDragStartLine >= 0) {
+            int row = 0;
+            int col = 0;
+            if (tableCellAtPoint(event->position(), m_tableDragStartLine, &row, &col)) {
+                const bool changed = !m_tableSelectionActive
+                        || m_tableSelectionStartLine != m_tableDragStartLine
+                        || m_tableSelectionEndLine != m_tableDragEndLine
+                        || m_tableSelectionAnchorRow != m_tableDragAnchorRow
+                        || m_tableSelectionAnchorCol != m_tableDragAnchorCol
+                        || m_tableSelectionFocusRow != row
+                        || m_tableSelectionFocusCol != col;
+                if (changed) {
+                    m_tableSelectionActive = true;
+                    m_tableSelectionStartLine = m_tableDragStartLine;
+                    m_tableSelectionEndLine = m_tableDragEndLine;
+                    m_tableSelectionAnchorRow = m_tableDragAnchorRow;
+                    m_tableSelectionAnchorCol = m_tableDragAnchorCol;
+                    m_tableSelectionFocusRow = row;
+                    m_tableSelectionFocusCol = col;
+                    m_preedit.clear();
+                    updateCursorMetrics();
+                    restartBlink();
+                    update();
+                }
+            }
+        }
+        event->accept();
+        return;
+    }
     if (m_resize.active && (event->buttons() & Qt::LeftButton)) {
         const qreal delta = event->position().x() - m_resize.startMouseX;
         const int newWidth = qBound(24, qRound(m_resize.startWidth + delta),
@@ -2130,6 +2509,7 @@ void EditorItem::mouseReleaseEvent(QMouseEvent *event)
             event->accept();
             return;
         }
+        m_tableDragActive = false;
         m_dragging = false;
         event->accept();
         return;
@@ -2534,8 +2914,12 @@ bool EditorItem::lineRenderedNow(int line, const QSet<int> &activeBlocks) const
     if (bi < 0)
         return false;
     const MarkdownBlock &block = m_markdownPreview->block(bi);
-    if (block.alwaysRaw || activeBlocks.contains(bi))
+    if (block.alwaysRaw)
         return false;
+    if (activeBlocks.contains(bi)
+        && !(block.kind == MarkdownBlockKind::Table && tableEditingAvailable())) {
+        return false;
+    }
     return true;
 }
 
@@ -3234,12 +3618,7 @@ void EditorItem::drawMarkdownTable(QPainter *painter, int lineIndex, const Markd
     for (qreal width : widths)
         totalWidth += width;
 
-    int rowOrdinal = 0;
-    for (int row = qMax(0, block.startLine); row < lineIndex; ++row) {
-        const MarkdownLine &other = m_markdownPreview->line(row);
-        if (!other.tableSeparator && other.blockIndex == line.blockIndex)
-            ++rowOrdinal;
-    }
+    const int rowOrdinal = qMax(0, lineIndex - block.startLine - 1);
 
     QVector<QVector<MarkdownRun>> preparedRuns(cols);
     QVector<QVector<MarkdownRowLayout>> cellRows(cols);
@@ -3279,6 +3658,39 @@ void EditorItem::drawMarkdownTable(QPainter *painter, int lineIndex, const Markd
         fillAlpha(QRectF(startX, y, totalWidth, rowHeight), 0.085);
     else if (rowOrdinal % 2 == 0)
         fillAlpha(QRectF(startX, y, totalWidth, rowHeight), 0.025);
+
+    const qint64 selStart = selectionStart();
+    const qint64 selEnd = selectionEnd();
+    if (m_document && selEnd > selStart) {
+        const qint64 rowStart = m_document->lineStart(lineIndex);
+        const qint64 rowEnd = rowStart + m_document->lineText(lineIndex).size();
+        if (selStart <= rowEnd && selEnd >= rowStart) {
+            QColor color = m_selectionColor;
+            if (color.alpha() == 255)
+                color.setAlphaF(0.35);
+            painter->fillRect(QRectF(startX, y, totalWidth, rowHeight), color);
+        }
+    }
+
+    if (m_tableSelectionActive && m_tableSelectionStartLine == block.startLine
+        && m_tableSelectionEndLine == block.endLine) {
+        const int minRow = qMin(m_tableSelectionAnchorRow, m_tableSelectionFocusRow);
+        const int maxRow = qMax(m_tableSelectionAnchorRow, m_tableSelectionFocusRow);
+        const int minCol = qMin(m_tableSelectionAnchorCol, m_tableSelectionFocusCol);
+        const int maxCol = qMax(m_tableSelectionAnchorCol, m_tableSelectionFocusCol);
+        const int logicalRow = line.tableHeader ? 0 : (lineIndex - block.startLine - 1);
+        if (logicalRow >= minRow && logicalRow <= maxRow) {
+            QColor color = m_selectionColor;
+            if (color.alpha() == 255)
+                color.setAlphaF(0.35);
+            qreal cellX = startX;
+            for (int c = 0; c < cols; ++c) {
+                if (c >= minCol && c <= maxCol)
+                    painter->fillRect(QRectF(cellX, y, widths.at(c), rowHeight), color);
+                cellX += widths.at(c);
+            }
+        }
+    }
 
     fillAlpha(QRectF(startX, y, totalWidth, 1.0), line.tableHeader ? 0.2 : 0.085);
     fillAlpha(QRectF(startX, y + rowHeight - 1.0, totalWidth, 1.0),
@@ -3527,20 +3939,21 @@ qint64 EditorItem::renderedPositionAt(int lineIndex, const QPointF &point) const
         return lineStart + col;
     }
     if (block.kind == MarkdownBlockKind::Table) {
+        int tableCol = 0;
         const QVector<qreal> widths = markdownTableColumnWidths(block);
         if (!widths.isEmpty()) {
-            int col = 0;
             qreal colX = textLeft() - m_xOffset;
-            while (col + 1 < widths.size() && point.x() > colX + widths.at(col)) {
-                colX += widths.at(col);
-                ++col;
+            while (tableCol + 1 < widths.size() && point.x() > colX + widths.at(tableCol)) {
+                colX += widths.at(tableCol);
+                ++tableCol;
             }
-            const QVector<MarkdownRun> cellRuns = line.tableCells.value(col);
+            tableCol = qBound(0, tableCol, widths.size() - 1);
+            const QVector<MarkdownRun> cellRuns = line.tableCells.value(tableCol);
             if (!cellRuns.isEmpty()) {
                 MarkdownLine cellLine;
                 cellLine.runs = cellRuns;
-                cellLine.align = block.tableAligns.value(col, 0);
-                const qreal inner = qMax<qreal>(20.0, widths.value(col) - 2.0 * TableCellPadding);
+                cellLine.align = block.tableAligns.value(tableCol, 0);
+                const qreal inner = qMax<qreal>(20.0, widths.value(tableCol) - 2.0 * TableCellPadding);
                 const QVector<MarkdownRowLayout> rows = layoutMarkdownRows(
                         cellLine, lineIndex, colX + TableCellPadding, inner, line.tableHeader, true);
                 if (!rows.isEmpty()) {
@@ -3575,9 +3988,8 @@ qint64 EditorItem::renderedPositionAt(int lineIndex, const QPointF &point) const
                 }
             }
         }
-        const int col = qBound(0, static_cast<int>(std::lround((point.x() - (textLeft() - m_xOffset)) / charW)),
-                               rawLine.size());
-        return lineStart + col;
+        const int caret = markdownTableCellCaretOffset(rawLine, tableCol);
+        return lineStart + qBound(0, caret, rawLine.size());
     }
     if (line.runs.isEmpty())
         return lineStart;
@@ -3836,6 +4248,905 @@ void EditorItem::replaceDocumentRange(int line, int column, int length, const QS
     m_cursor = qBound<qint64>(0, m_cursor, m_document->length());
     m_anchor = qBound<qint64>(0, m_anchor, m_document->length());
     update();
+}
+
+bool EditorItem::tableEditingAvailable() const
+{
+    return m_document && m_languageId == LanguageId::Markdown
+           && !m_document->isLargeFileMode();
+}
+
+QStringList EditorItem::documentLines() const
+{
+    QStringList lines;
+    if (!m_document)
+        return lines;
+    lines.reserve(m_document->lineCount());
+    for (int i = 0; i < m_document->lineCount(); ++i)
+        lines.append(m_document->lineText(i));
+    return lines;
+}
+
+bool EditorItem::findTableAtLineFast(int line, MarkdownTable *table, int *logicalRow,
+                                     bool *isSeparator) const
+{
+    if (!m_document || line < 0 || line >= m_document->lineCount())
+        return false;
+
+    if (previewActive() && m_markdownPreview && m_markdownPreview->hasData()
+        && m_markdownPreview->lineCount() == m_document->lineCount()) {
+        const int bi = m_markdownPreview->blockForLine(line);
+        if (bi < 0)
+            return false;
+        const MarkdownBlock &block = m_markdownPreview->block(bi);
+        if (block.kind != MarkdownBlockKind::Table)
+            return false;
+        QStringList local;
+        local.reserve(block.endLine - block.startLine + 1);
+        for (int l = block.startLine; l <= block.endLine; ++l)
+            local.append(m_document->lineText(l));
+        const QVector<MarkdownTable> parsed = findMarkdownTables(local);
+        if (parsed.isEmpty())
+            return false;
+        MarkdownTable found = parsed.first();
+        found.startLine += block.startLine;
+        found.endLine += block.startLine;
+        if (table)
+            *table = found;
+        if (isSeparator)
+            *isSeparator = line == found.startLine + 1;
+        if (logicalRow) {
+            if (line <= found.startLine + 1)
+                *logicalRow = 0;
+            else
+                *logicalRow = line - found.startLine - 1;
+        }
+        return true;
+    }
+
+    const QString raw = m_document->lineText(line);
+    bool hasPipe = false;
+    for (int i = 0; i < raw.size(); ++i) {
+        if (raw.at(i) != QLatin1Char('|'))
+            continue;
+        int backslashes = 0;
+        for (int k = i - 1; k >= 0 && raw.at(k) == QLatin1Char('\\'); --k)
+            ++backslashes;
+        if (backslashes % 2 == 0) {
+            hasPipe = true;
+            break;
+        }
+    }
+    if (!hasPipe)
+        return false;
+    return findMarkdownTableAtLine(documentLines(), line, table, logicalRow, isSeparator);
+}
+
+bool EditorItem::fillTableContext(int line, int column, QVariantMap *out) const
+{
+    if (!out || !tableEditingAvailable())
+        return false;
+    MarkdownTable table;
+    int logicalRow = 0;
+    bool isSeparator = false;
+    if (!findTableAtLineFast(line, &table, &logicalRow, &isSeparator))
+        return false;
+    const int cols = table.columns();
+    const int clampedColumn = qBound(0, column, qMax(0, cols - 1));
+    const bool isHeader = line == table.startLine;
+    (*out)[QStringLiteral("available")] = true;
+    (*out)[QStringLiteral("inTable")] = true;
+    (*out)[QStringLiteral("line")] = line;
+    (*out)[QStringLiteral("column")] = clampedColumn;
+    (*out)[QStringLiteral("isHeader")] = isHeader;
+    (*out)[QStringLiteral("isSeparator")] = isSeparator;
+    (*out)[QStringLiteral("canInsertRowAbove")] = !isHeader && !isSeparator;
+    (*out)[QStringLiteral("canDeleteRow")] = !isHeader && !isSeparator && !table.rows.isEmpty();
+    (*out)[QStringLiteral("canDeleteColumn")] = cols > 1;
+    return true;
+}
+
+QVariantMap EditorItem::tableContextAt(qreal x, qreal y)
+{
+    QVariantMap result;
+    result.insert(QStringLiteral("available"), tableEditingAvailable());
+    result.insert(QStringLiteral("inTable"), false);
+    result.insert(QStringLiteral("line"), -1);
+    result.insert(QStringLiteral("column"), -1);
+    result.insert(QStringLiteral("isHeader"), false);
+    result.insert(QStringLiteral("isSeparator"), false);
+    result.insert(QStringLiteral("canInsertRowAbove"), false);
+    result.insert(QStringLiteral("canDeleteRow"), false);
+    result.insert(QStringLiteral("canDeleteColumn"), false);
+    if (!tableEditingAvailable())
+        return result;
+
+    const QPointF point(x, y);
+    int line = -1;
+    int column = -1;
+    bool hasTarget = false;
+    if (previewActive() && m_markdownPreview) {
+        m_markdownPreview->ensureParsed();
+        if (markdownUsable()) {
+            const qreal contentY = point.y() - topPadding() + m_scrollY;
+            const int lineIndex = lineAtContentY(contentY);
+            if (lineRenderedNow(lineIndex, activeMarkdownBlocks())) {
+                const MarkdownLine &ml = m_markdownPreview->line(lineIndex);
+                if (ml.blockIndex >= 0) {
+                    const MarkdownBlock &block = m_markdownPreview->block(ml.blockIndex);
+                    if (block.kind == MarkdownBlockKind::Table) {
+                        const QVector<qreal> widths = markdownTableColumnWidths(block);
+                        int col = 0;
+                        qreal colX = textLeft() - m_xOffset;
+                        while (col + 1 < widths.size() && point.x() > colX + widths.at(col)) {
+                            colX += widths.at(col);
+                            ++col;
+                        }
+                        line = lineIndex;
+                        column = qMax(0, col);
+                        hasTarget = true;
+                    }
+                }
+            }
+        }
+    }
+    if (!hasTarget) {
+        const qint64 offset = positionAt(point);
+        line = m_document->lineForOffset(offset);
+        const qint64 lineStart = m_document->lineStart(line);
+        const int sourceColumn = static_cast<int>(qBound<qint64>(0, offset - lineStart,
+                                                                 m_document->lineText(line).size()));
+        const int parsedColumn = markdownTableCellColumnAt(m_document->lineText(line), sourceColumn);
+        if (!fillTableContext(line, parsedColumn, &result))
+            return result;
+        return result;
+    }
+    if (!fillTableContext(line, column, &result))
+        return result;
+    return result;
+}
+
+bool EditorItem::resolveTableCommand(int line, int column, MarkdownTable *table, int *logicalRow,
+                                     bool *isSeparator, int *clampedColumn) const
+{
+    if (!tableEditingAvailable())
+        return false;
+    int row = 0;
+    bool separator = false;
+    if (!findTableAtLineFast(line, table, &row, &separator))
+        return false;
+    const int cols = table->columns();
+    if (cols <= 0)
+        return false;
+    if (logicalRow)
+        *logicalRow = row;
+    if (isSeparator)
+        *isSeparator = separator;
+    if (clampedColumn)
+        *clampedColumn = qBound(0, column, cols - 1);
+    return true;
+}
+
+bool EditorItem::applyTableLinesEdit(int startLine, int endLine, const QStringList &newLines,
+                                     int targetLineOffset, int targetColumn)
+{
+    if (!m_document || newLines.isEmpty() || m_document->lineCount() <= 0)
+        return false;
+    startLine = qBound(0, startLine, m_document->lineCount() - 1);
+    endLine = qBound(startLine, endLine, m_document->lineCount() - 1);
+    const qint64 startOffset = m_document->lineStart(startLine);
+    const qint64 endOffset = m_document->lineStart(endLine) + m_document->lineText(endLine).size();
+    const int targetIndex = qBound(0, targetLineOffset, newLines.size() - 1);
+    qint64 targetRel = 0;
+    for (int i = 0; i < targetIndex; ++i)
+        targetRel += newLines.at(i).size() + 1;
+    targetRel += markdownTableCellCaretOffset(newLines.at(targetIndex), targetColumn);
+    const QString replacement = newLines.join(QLatin1Char('\n'));
+
+    m_suppressAutoEnsure = true;
+    m_document->edit(startOffset, endOffset - startOffset, replacement);
+    m_suppressAutoEnsure = false;
+    m_cursor = qBound<qint64>(0, startOffset + targetRel, m_document->length());
+    m_anchor = m_cursor;
+    m_preedit.clear();
+    m_completionSuppressed = false;
+    invalidateLineLayout();
+    ensureCursorVisible();
+    updateCursorMetrics();
+    restartBlink();
+    update();
+    return true;
+}
+
+bool EditorItem::createTable(int columns, int rows)
+{
+    if (!tableEditingAvailable() || columns < 1 || columns > 10 || rows < 0 || rows > 20)
+        return false;
+    return insertTableBlock(MarkdownTable::formattedEmpty(columns, rows));
+}
+
+bool EditorItem::insertTableBlock(const QStringList &tableLines)
+{
+    if (!tableEditingAvailable() || tableLines.isEmpty())
+        return false;
+    const QString tableBlock = tableLines.join(QLatin1Char('\n'));
+    const QStringList lines = documentLines();
+    const qint64 selStart = selectionStart();
+    const qint64 selEnd = selectionEnd();
+
+    qint64 editPos = 0;
+    qint64 removeLength = 0;
+    QString inserted;
+    int blockOffset = 0;
+    if (selStart != selEnd) {
+        editPos = selStart;
+        removeLength = selEnd - selStart;
+        inserted = tableBlock;
+    } else {
+        const int line = qBound(0, m_document->lineForOffset(m_cursor),
+                                qMax(0, m_document->lineCount() - 1));
+        const QString current = lines.value(line);
+        if (current.trimmed().isEmpty()) {
+            editPos = m_document->lineStart(line);
+            removeLength = current.size();
+            QString prefix;
+            QString suffix;
+            if (line > 0 && !lines.value(line - 1).trimmed().isEmpty())
+                prefix = QStringLiteral("\n");
+            if (line + 1 < lines.size()) {
+                if (!lines.value(line + 1).trimmed().isEmpty())
+                    suffix = QStringLiteral("\n");
+            } else if (line > 0 && m_document->length() > 0
+                       && m_document->slice(m_document->length() - 1, 1) == QStringLiteral("\n")) {
+                suffix = QStringLiteral("\n");
+            }
+            inserted = prefix + tableBlock + suffix;
+            blockOffset = prefix.size();
+        } else {
+            editPos = m_document->lineStart(line);
+            QString prefix;
+            if (line > 0 && !lines.value(line - 1).trimmed().isEmpty())
+                prefix = QStringLiteral("\n");
+            inserted = prefix + tableBlock + QStringLiteral("\n\n");
+            blockOffset = prefix.size();
+        }
+    }
+
+    const qint64 cursorInBlock = blockOffset
+                                 + markdownTableCellCaretOffset(tableLines.first(), 0);
+    m_suppressAutoEnsure = true;
+    m_document->edit(editPos, removeLength, inserted);
+    m_suppressAutoEnsure = false;
+    m_cursor = qBound<qint64>(0, editPos + cursorInBlock, m_document->length());
+    m_anchor = m_cursor;
+    m_preedit.clear();
+    m_completionSuppressed = false;
+    invalidateLineLayout();
+    ensureCursorVisible();
+    updateCursorMetrics();
+    restartBlink();
+    update();
+    return true;
+}
+
+bool EditorItem::insertTableRowAbove(int line, int column)
+{
+    MarkdownTable table;
+    int logicalRow = 0;
+    bool isSeparator = false;
+    int targetColumn = 0;
+    if (!resolveTableCommand(line, column, &table, &logicalRow, &isSeparator, &targetColumn))
+        return false;
+    if (isSeparator || logicalRow <= 0)
+        return false;
+    const int columns = table.columns();
+    MarkdownTableRow newRow;
+    newRow.prefix = table.header.prefix;
+    newRow.suffix = table.header.suffix;
+    newRow.leadingPipe = table.header.leadingPipe;
+    newRow.trailingPipe = table.header.trailingPipe;
+    newRow.hasPipe = true;
+    for (int c = 0; c < columns; ++c)
+        newRow.cells.append(MarkdownTableCell{QStringLiteral("  ")});
+    const int dataIndex = logicalRow - 1;
+    table.rows.insert(dataIndex, newRow);
+    const QStringList newLines = table.serializeLines();
+    return applyTableLinesEdit(table.startLine, table.endLine, newLines, 2 + dataIndex,
+                               targetColumn);
+}
+
+bool EditorItem::insertTableRowBelow(int line, int column)
+{
+    MarkdownTable table;
+    int logicalRow = 0;
+    bool isSeparator = false;
+    int targetColumn = 0;
+    if (!resolveTableCommand(line, column, &table, &logicalRow, &isSeparator, &targetColumn))
+        return false;
+    const int columns = table.columns();
+    MarkdownTableRow newRow;
+    newRow.prefix = table.header.prefix;
+    newRow.suffix = table.header.suffix;
+    newRow.leadingPipe = table.header.leadingPipe;
+    newRow.trailingPipe = table.header.trailingPipe;
+    newRow.hasPipe = true;
+    for (int c = 0; c < columns; ++c)
+        newRow.cells.append(MarkdownTableCell{QStringLiteral("  ")});
+    const int dataIndex = (isSeparator || logicalRow <= 0) ? 0 : logicalRow;
+    table.rows.insert(dataIndex, newRow);
+    const QStringList newLines = table.serializeLines();
+    return applyTableLinesEdit(table.startLine, table.endLine, newLines, 2 + dataIndex,
+                               targetColumn);
+}
+
+bool EditorItem::deleteTableRow(int line, int column)
+{
+    MarkdownTable table;
+    int logicalRow = 0;
+    bool isSeparator = false;
+    int targetColumn = 0;
+    if (!resolveTableCommand(line, column, &table, &logicalRow, &isSeparator, &targetColumn))
+        return false;
+    if (isSeparator || logicalRow <= 0)
+        return false;
+    const int dataIndex = logicalRow - 1;
+    if (dataIndex < 0 || dataIndex >= table.rows.size())
+        return false;
+    table.rows.removeAt(dataIndex);
+    int targetLineOffset = 0;
+    if (!table.rows.isEmpty())
+        targetLineOffset = 2 + qMin(dataIndex, table.rows.size() - 1);
+    const QStringList newLines = table.serializeLines();
+    return applyTableLinesEdit(table.startLine, table.endLine, newLines, targetLineOffset,
+                               targetColumn);
+}
+
+bool EditorItem::insertTableColumnLeft(int line, int column)
+{
+    MarkdownTable table;
+    int logicalRow = 0;
+    bool isSeparator = false;
+    int targetColumn = 0;
+    if (!resolveTableCommand(line, column, &table, &logicalRow, &isSeparator, &targetColumn))
+        return false;
+    const int insertAt = targetColumn;
+    auto insertRowCell = [&](MarkdownTableRow *row) {
+        if (!row)
+            return;
+        if (insertAt > row->cells.size()) {
+            while (row->cells.size() < insertAt)
+                row->cells.append(MarkdownTableCell{QStringLiteral("  ")});
+        }
+        row->cells.insert(insertAt, MarkdownTableCell{QStringLiteral("  ")});
+    };
+    insertRowCell(&table.header);
+    if (insertAt <= table.separator.cells.size()) {
+        table.separator.cells.insert(insertAt, MarkdownTableCell{QStringLiteral(":---:")});
+    } else {
+        while (table.separator.cells.size() < insertAt)
+            table.separator.cells.append(MarkdownTableCell{QStringLiteral("  ")});
+        table.separator.cells.insert(insertAt, MarkdownTableCell{QStringLiteral(":---:")});
+    }
+    for (MarkdownTableRow &row : table.rows)
+        insertRowCell(&row);
+    const int targetLineOffset = isSeparator ? 0 : (logicalRow == 0 ? 0 : logicalRow + 1);
+    const QStringList newLines = table.serializeLines();
+    return applyTableLinesEdit(table.startLine, table.endLine, newLines, targetLineOffset,
+                               insertAt);
+}
+
+bool EditorItem::insertTableColumnRight(int line, int column)
+{
+    MarkdownTable table;
+    int logicalRow = 0;
+    bool isSeparator = false;
+    int targetColumn = 0;
+    if (!resolveTableCommand(line, column, &table, &logicalRow, &isSeparator, &targetColumn))
+        return false;
+    const int insertAt = targetColumn + 1;
+    auto insertRowCell = [&](MarkdownTableRow *row) {
+        if (!row)
+            return;
+        if (insertAt > row->cells.size()) {
+            while (row->cells.size() < insertAt)
+                row->cells.append(MarkdownTableCell{QStringLiteral("  ")});
+        }
+        row->cells.insert(insertAt, MarkdownTableCell{QStringLiteral("  ")});
+    };
+    insertRowCell(&table.header);
+    if (insertAt <= table.separator.cells.size()) {
+        table.separator.cells.insert(insertAt, MarkdownTableCell{QStringLiteral(":---:")});
+    } else {
+        while (table.separator.cells.size() < insertAt)
+            table.separator.cells.append(MarkdownTableCell{QStringLiteral("  ")});
+        table.separator.cells.insert(insertAt, MarkdownTableCell{QStringLiteral(":---:")});
+    }
+    for (MarkdownTableRow &row : table.rows)
+        insertRowCell(&row);
+    const int targetLineOffset = isSeparator ? 0 : (logicalRow == 0 ? 0 : logicalRow + 1);
+    const QStringList newLines = table.serializeLines();
+    return applyTableLinesEdit(table.startLine, table.endLine, newLines, targetLineOffset,
+                               insertAt);
+}
+
+bool EditorItem::deleteTableColumn(int line, int column)
+{
+    MarkdownTable table;
+    int logicalRow = 0;
+    bool isSeparator = false;
+    int targetColumn = 0;
+    if (!resolveTableCommand(line, column, &table, &logicalRow, &isSeparator, &targetColumn))
+        return false;
+    if (table.columns() <= 1)
+        return false;
+    const int removeAt = targetColumn;
+    auto removeFromRow = [&](MarkdownTableRow *row) {
+        if (row && removeAt >= 0 && removeAt < row->cells.size())
+            row->cells.removeAt(removeAt);
+    };
+    removeFromRow(&table.header);
+    removeFromRow(&table.separator);
+    for (MarkdownTableRow &row : table.rows)
+        removeFromRow(&row);
+    const int newColumns = table.columns();
+    const int newColumn = qBound(0, removeAt < newColumns ? removeAt : removeAt - 1,
+                                 qMax(0, newColumns - 1));
+    const int targetLineOffset = isSeparator ? 0 : (logicalRow == 0 ? 0 : logicalRow + 1);
+    const QStringList newLines = table.serializeLines();
+    return applyTableLinesEdit(table.startLine, table.endLine, newLines, targetLineOffset,
+                               newColumn);
+}
+
+bool EditorItem::formatTable(int line, int column)
+{
+    MarkdownTable table;
+    int logicalRow = 0;
+    bool isSeparator = false;
+    int targetColumn = 0;
+    if (!resolveTableCommand(line, column, &table, &logicalRow, &isSeparator, &targetColumn))
+        return false;
+    const QStringList newLines = table.formattedLines();
+    if (newLines.isEmpty())
+        return false;
+    const int targetLineOffset = isSeparator ? 0 : (logicalRow == 0 ? 0 : logicalRow + 1);
+    return applyTableLinesEdit(table.startLine, table.endLine, newLines, targetLineOffset,
+                               targetColumn);
+}
+
+bool EditorItem::deleteTable(int line, int column)
+{
+    MarkdownTable table;
+    int logicalRow = 0;
+    bool isSeparator = false;
+    int targetColumn = 0;
+    if (!resolveTableCommand(line, column, &table, &logicalRow, &isSeparator, &targetColumn))
+        return false;
+    const int startLine = table.startLine;
+    const int endLine = table.endLine;
+    const qint64 startOffset = m_document->lineStart(startLine);
+    qint64 endOffset = m_document->lineStart(endLine) + m_document->lineText(endLine).size();
+    if (endLine + 1 < m_document->lineCount())
+        endOffset = m_document->lineStart(endLine + 1);
+
+    m_suppressAutoEnsure = true;
+    m_document->edit(startOffset, endOffset - startOffset, QString());
+    m_suppressAutoEnsure = false;
+    m_cursor = qBound<qint64>(0, startOffset, m_document->length());
+    m_anchor = m_cursor;
+    m_preedit.clear();
+    m_completionSuppressed = false;
+    invalidateLineLayout();
+    ensureCursorVisible();
+    updateCursorMetrics();
+    restartBlink();
+    update();
+    return true;
+}
+
+int EditorItem::tableDeletionAction(bool backward) const
+{
+    if (!tableEditingAvailable() || !m_document)
+        return -1;
+    const int sourceLine = m_document->lineForOffset(m_cursor);
+    MarkdownTable table;
+    int logicalRow = 0;
+    bool isSeparator = false;
+    if (!findTableAtLineFast(sourceLine, &table, &logicalRow, &isSeparator))
+        return -1;
+    if (isSeparator)
+        return 0;
+    const QString rawLine = m_document->lineText(sourceLine);
+    const int sourceColumn = static_cast<int>(m_cursor - m_document->lineStart(sourceLine));
+    const QVector<QPair<int, int>> ranges = tableCellContentRanges(rawLine);
+    if (ranges.isEmpty())
+        return 0;
+    int column = markdownTableCellColumnAt(rawLine, sourceColumn);
+    column = qBound(0, column, ranges.size() - 1);
+    const QPair<int, int> range = ranges.at(column);
+    if (range.first >= range.second)
+        return 0;
+    if (backward)
+        return (sourceColumn > range.first && sourceColumn <= range.second) ? 1 : 0;
+    return (sourceColumn >= range.first && sourceColumn < range.second) ? 1 : 0;
+}
+
+bool EditorItem::tableCellAtPoint(const QPointF &point, int tableStartLine, int *row,
+                                  int *column) const
+{
+    if (!m_document || !m_markdownPreview || !m_markdownPreview->hasData())
+        return false;
+    if (tableStartLine < 0 || tableStartLine >= m_markdownPreview->lineCount())
+        return false;
+    const MarkdownLine &header = m_markdownPreview->line(tableStartLine);
+    if (header.blockIndex < 0)
+        return false;
+    const MarkdownBlock &block = m_markdownPreview->block(header.blockIndex);
+    if (block.kind != MarkdownBlockKind::Table)
+        return false;
+    const QVector<qreal> widths = markdownTableColumnWidths(block);
+    if (widths.isEmpty())
+        return false;
+
+    const qreal contentY = point.y() - topPadding() + m_scrollY;
+    int lineIndex = lineAtContentY(contentY);
+    lineIndex = qBound(block.startLine, lineIndex, block.endLine);
+    int logicalRow = 0;
+    if (lineIndex > block.startLine + 1)
+        logicalRow = lineIndex - block.startLine - 1;
+    const int maxRow = block.endLine > block.startLine + 1
+            ? block.endLine - block.startLine - 1 : 0;
+    logicalRow = qBound(0, logicalRow, maxRow);
+
+    int col = 0;
+    qreal colX = textLeft() - m_xOffset;
+    while (col + 1 < widths.size() && point.x() > colX + widths.at(col)) {
+        colX += widths.at(col);
+        ++col;
+    }
+    col = qBound(0, col, widths.size() - 1);
+    if (row)
+        *row = logicalRow;
+    if (column)
+        *column = col;
+    return true;
+}
+
+bool EditorItem::resolveTableSelection(MarkdownTable *table, int *minRow, int *maxRow,
+                                       int *minCol, int *maxCol, bool *wholeTable) const
+{
+    if (!m_tableSelectionActive || !m_document)
+        return false;
+    const QStringList lines = documentLines();
+    MarkdownTable found;
+    if (!findMarkdownTableAtLine(lines, m_tableSelectionStartLine, &found))
+        return false;
+    if (found.startLine != m_tableSelectionStartLine
+        || found.endLine != m_tableSelectionEndLine) {
+        return false;
+    }
+    const int cols = found.columns();
+    if (cols <= 0)
+        return false;
+    const int rowCount = 1 + found.rows.size();
+    const int row1 = qBound(0, m_tableSelectionAnchorRow, rowCount - 1);
+    const int row2 = qBound(0, m_tableSelectionFocusRow, rowCount - 1);
+    const int col1 = qBound(0, m_tableSelectionAnchorCol, cols - 1);
+    const int col2 = qBound(0, m_tableSelectionFocusCol, cols - 1);
+    const int loRow = qMin(row1, row2);
+    const int hiRow = qMax(row1, row2);
+    const int loCol = qMin(col1, col2);
+    const int hiCol = qMax(col1, col2);
+    if (table)
+        *table = found;
+    if (minRow)
+        *minRow = loRow;
+    if (maxRow)
+        *maxRow = hiRow;
+    if (minCol)
+        *minCol = loCol;
+    if (maxCol)
+        *maxCol = hiCol;
+    if (wholeTable) {
+        *wholeTable = loRow == 0 && hiRow == rowCount - 1
+                      && loCol == 0 && hiCol == cols - 1;
+    }
+    return true;
+}
+
+void EditorItem::clearTableSelection()
+{
+    if (!m_tableSelectionActive)
+        return;
+    m_tableSelectionActive = false;
+    updateCursorMetrics();
+    restartBlink();
+    update();
+}
+
+bool EditorItem::copyTableSelection() const
+{
+    MarkdownTable table;
+    int minRow = 0;
+    int maxRow = 0;
+    int minCol = 0;
+    int maxCol = 0;
+    bool wholeTable = false;
+    if (!resolveTableSelection(&table, &minRow, &maxRow, &minCol, &maxCol, &wholeTable))
+        return false;
+    QClipboard *clipboard = QGuiApplication::clipboard();
+    if (!clipboard)
+        return true;
+
+    const int copyMinRow = wholeTable ? 0 : minRow;
+    const int copyMaxRow = wholeTable ? static_cast<int>(table.rows.size()) : maxRow;
+    const int copyMinCol = wholeTable ? 0 : minCol;
+    const int copyMaxCol = wholeTable ? table.columns() - 1 : maxCol;
+    QVector<QStringList> grid;
+    QStringList gridTextRows;
+    for (int rowIndex = copyMinRow; rowIndex <= copyMaxRow; ++rowIndex) {
+        const MarkdownTableRow *row = nullptr;
+        if (rowIndex == 0)
+            row = &table.header;
+        else if (rowIndex - 1 < table.rows.size())
+            row = &table.rows.at(rowIndex - 1);
+        QStringList values;
+        for (int col = copyMinCol; col <= copyMaxCol; ++col) {
+            const QString value = (row && col < row->cells.size())
+                    ? row->cells.at(col).text() : QString();
+            values.append(value);
+        }
+        grid.append(values);
+        gridTextRows.append(values.join(QLatin1Char('\t')));
+    }
+
+    QString text;
+    if (wholeTable) {
+        QStringList lines;
+        for (int line = table.startLine; line <= table.endLine; ++line)
+            lines.append(m_document->lineText(line));
+        text = lines.join(QLatin1Char('\n'));
+    } else {
+        text = gridTextRows.join(QLatin1Char('\n'));
+    }
+    setTableClipboard(clipboard, text, grid);
+    return true;
+}
+
+bool EditorItem::deleteTableSelection()
+{
+    MarkdownTable table;
+    int minRow = 0;
+    int maxRow = 0;
+    int minCol = 0;
+    int maxCol = 0;
+    bool wholeTable = false;
+    if (!resolveTableSelection(&table, &minRow, &maxRow, &minCol, &maxCol, &wholeTable)) {
+        clearTableSelection();
+        return false;
+    }
+    if (wholeTable) {
+        const qint64 start = m_document->lineStart(table.startLine);
+        const qint64 end = m_document->lineStart(table.endLine)
+                           + m_document->lineText(table.endLine).size();
+        m_tableSelectionActive = false;
+        m_suppressAutoEnsure = true;
+        m_document->edit(start, end - start, QString());
+        m_suppressAutoEnsure = false;
+        m_cursor = qBound<qint64>(0, start, m_document->length());
+        m_anchor = m_cursor;
+        m_preedit.clear();
+        invalidateLineLayout();
+        ensureCursorVisible();
+        updateCursorMetrics();
+        restartBlink();
+        update();
+        return true;
+    }
+
+    for (int rowIndex = minRow; rowIndex <= maxRow; ++rowIndex) {
+        MarkdownTableRow *row = nullptr;
+        if (rowIndex == 0)
+            row = &table.header;
+        else if (rowIndex - 1 < table.rows.size())
+            row = &table.rows[rowIndex - 1];
+        if (!row)
+            continue;
+        for (int col = minCol; col <= maxCol && col < row->cells.size(); ++col) {
+            MarkdownTableCell &cell = row->cells[col];
+            if (cell.raw.isEmpty())
+                cell.raw = QStringLiteral(" ");
+            else
+                cell.raw = QString(cell.raw.size(), QLatin1Char(' '));
+        }
+    }
+    const int anchorRow = qBound(minRow, maxRow, m_tableSelectionAnchorRow);
+    const int anchorCol = qBound(minCol, maxCol, m_tableSelectionAnchorCol);
+    const int targetLineOffset = anchorRow == 0 ? 0 : anchorRow + 1;
+    m_tableSelectionActive = false;
+    return applyTableLinesEdit(table.startLine, table.endLine, table.serializeLines(),
+                               targetLineOffset, anchorCol);
+}
+
+bool EditorItem::cutTableSelection()
+{
+    if (!m_tableSelectionActive)
+        return false;
+    if (!copyTableSelection()) {
+        clearTableSelection();
+        return false;
+    }
+    return deleteTableSelection();
+}
+
+bool EditorItem::pasteTableSelection()
+{
+    QClipboard *clipboard = QGuiApplication::clipboard();
+    if (!clipboard)
+        return m_tableSelectionActive;
+    const QMimeData *mime = clipboard->mimeData();
+    const bool hasGridMarker = mime
+            && mime->hasFormat(TableCellsMime);
+    QVector<QStringList> grid;
+    if (hasGridMarker)
+        grid = decodeTableGrid(mime->data(TableCellsMime));
+
+    MarkdownTable table;
+    int minRow = 0;
+    int maxRow = 0;
+    int minCol = 0;
+    int maxCol = 0;
+    bool wholeTable = false;
+    bool haveSelection = resolveTableSelection(&table, &minRow, &maxRow, &minCol, &maxCol,
+                                               &wholeTable);
+    int startRow = 0;
+    int startCol = 0;
+    if (!haveSelection) {
+        if (!hasGridMarker || !tableEditingAvailable() || !m_document)
+            return false;
+        const int sourceLine = m_document->lineForOffset(m_cursor);
+        const QStringList lines = documentLines();
+        int logicalRow = 0;
+        bool isSeparator = false;
+        if (!findMarkdownTableAtLine(lines, sourceLine, &table, &logicalRow, &isSeparator))
+            return false;
+        if (table.columns() <= 0)
+            return false;
+        const QString rawLine = m_document->lineText(sourceLine);
+        const int sourceColumn = static_cast<int>(m_cursor - m_document->lineStart(sourceLine));
+        int column = markdownTableCellColumnAt(rawLine, sourceColumn);
+        column = qBound(0, column, table.columns() - 1);
+        startRow = isSeparator ? 0 : logicalRow;
+        startCol = column;
+    } else {
+        startRow = wholeTable ? 0 : minRow;
+        startCol = wholeTable ? 0 : minCol;
+    }
+
+    QString text = clipboard->text();
+    text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    text.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+
+    if (!hasGridMarker) {
+        if (!haveSelection)
+            return false;
+        if (text.isEmpty())
+            return true;
+        if (wholeTable) {
+            const QStringList clipboardLines = text.split(QLatin1Char('\n'));
+            if (!findMarkdownTables(clipboardLines).isEmpty()) {
+                const qint64 start = m_document->lineStart(table.startLine);
+                const qint64 end = m_document->lineStart(table.endLine)
+                                   + m_document->lineText(table.endLine).size();
+                m_tableSelectionActive = false;
+                m_suppressAutoEnsure = true;
+                m_document->edit(start, end - start, text);
+                m_suppressAutoEnsure = false;
+                m_cursor = qBound<qint64>(0, start + text.size(), m_document->length());
+                m_anchor = m_cursor;
+                m_preedit.clear();
+                invalidateLineLayout();
+                ensureCursorVisible();
+                updateCursorMetrics();
+                restartBlink();
+                update();
+                return true;
+            }
+        }
+        grid = tableGridFromText(text);
+    }
+    if (grid.isEmpty())
+        return true;
+    fillTableGrid(&table, grid, startRow, startCol);
+    const int targetLineOffset = startRow == 0 ? 0 : startRow + 1;
+    m_tableSelectionActive = false;
+    return applyTableLinesEdit(table.startLine, table.endLine, table.serializeLines(),
+                               targetLineOffset, startCol);
+}
+
+bool EditorItem::handleTableNavigation(int key, bool shift)
+{
+    if (!tableEditingAvailable() || !m_document)
+        return false;
+    if (key == Qt::Key_Backtab) {
+        key = Qt::Key_Tab;
+        shift = true;
+    }
+    const int sourceLine = m_document->lineForOffset(m_cursor);
+    const qint64 lineStart = m_document->lineStart(sourceLine);
+    const int sourceColumn = static_cast<int>(m_cursor - lineStart);
+    MarkdownTable table;
+    int logicalRow = 0;
+    bool isSeparator = false;
+    if (!findTableAtLineFast(sourceLine, &table, &logicalRow, &isSeparator))
+        return false;
+    const int columns = table.columns();
+    if (columns <= 0)
+        return false;
+    int column = markdownTableCellColumnAt(m_document->lineText(sourceLine), sourceColumn);
+    column = qBound(0, column, columns - 1);
+    int row = isSeparator ? 0 : logicalRow;
+    const int rowCount = 1 + table.rows.size();
+
+    const auto moveToCell = [&](int targetRow, int targetColumn) {
+        const int line = targetRow == 0 ? table.startLine : table.startLine + 1 + targetRow;
+        if (!m_document || line < 0 || line >= m_document->lineCount())
+            return;
+        const QString raw = m_document->lineText(line);
+        const int offset = markdownTableCellCaretOffset(raw, targetColumn);
+        setCaret(m_document->lineStart(line) + offset, false);
+    };
+
+    if (key == Qt::Key_Tab) {
+        if (shift) {
+            if (column > 0)
+                moveToCell(row, column - 1);
+            else if (row > 0)
+                moveToCell(row - 1, columns - 1);
+            return true;
+        }
+        if (column + 1 < columns) {
+            moveToCell(row, column + 1);
+        } else if (row + 1 < rowCount) {
+            moveToCell(row + 1, 0);
+        }
+        return true;
+    }
+
+    if (key == Qt::Key_Up || key == Qt::Key_Down) {
+        if (key == Qt::Key_Up) {
+            if (row > 0)
+                moveToCell(row - 1, column);
+        } else if (row + 1 < rowCount) {
+            moveToCell(row + 1, column);
+        }
+        return true;
+    }
+
+    if (key == Qt::Key_Return || key == Qt::Key_Enter) {
+        if (shift) {
+            if (row > 0)
+                moveToCell(row - 1, column);
+            return true;
+        }
+        if (row + 1 < rowCount) {
+            moveToCell(row + 1, column);
+            return true;
+        }
+        MarkdownTableRow newRow;
+        newRow.prefix = table.header.prefix;
+        newRow.suffix = table.header.suffix;
+        newRow.leadingPipe = table.header.leadingPipe;
+        newRow.trailingPipe = table.header.trailingPipe;
+        newRow.hasPipe = true;
+        for (int c = 0; c < columns; ++c)
+            newRow.cells.append(MarkdownTableCell{QStringLiteral("  ")});
+        const int dataIndex = table.rows.size();
+        table.rows.append(newRow);
+        const QStringList newLines = table.serializeLines();
+        return applyTableLinesEdit(table.startLine, table.endLine, newLines, 2 + dataIndex,
+                                   column);
+    }
+    return false;
 }
 
 void EditorItem::finishImageResize()

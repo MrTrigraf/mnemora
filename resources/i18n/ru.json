@@ -359,5 +359,21 @@
   "image.pending_save_title": "Куда сохранить изображение",
   "image.pending_save_confirm": "Сохранить",
   "image.pending_save_message": "Файл слишком большой для data-URI. Выберите папку внутри vault.",
-  "help.insert_image": "Вставить ссылку на изображение"
+  "help.insert_image": "Вставить ссылку на изображение",
+  "help.insert_table": "Создать таблицу (Markdown)",
+  "table.create": "Создать таблицу…",
+  "table.dialog.title": "Создать таблицу",
+  "table.dialog.message": "Укажите число столбцов (1–10) и строк данных (0–20). Заголовок создаётся автоматически; строки и столбцы можно добавить позже.",
+  "table.dialog.columns": "Столбцы",
+  "table.dialog.rows": "Строки данных",
+  "table.dialog.invalid": "Столбцы: от 1 до 10. Строки данных: от 0 до 20.",
+  "table.dialog.create": "Создать",
+  "table.insert_row_above": "Вставить строку выше",
+  "table.insert_row_below": "Вставить строку ниже",
+  "table.delete_row": "Удалить строку",
+  "table.insert_column_left": "Вставить столбец слева",
+  "table.insert_column_right": "Вставить столбец справа",
+  "table.delete_column": "Удалить столбец",
+  "table.format": "Форматировать таблицу",
+  "table.delete_table": "Удалить таблицу"
 }

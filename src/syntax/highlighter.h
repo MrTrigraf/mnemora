@@ -4,6 +4,7 @@
 #include "lexer.h"
 #include "textdocument.h"
 
+#include <QHash>
 #include <QObject>
 #include <QPointer>
 #include <QTimer>
@@ -47,6 +48,7 @@ private:
     QPointer<TextDocument> m_document;
     LanguageId m_language = LanguageId::Plain;
     QVector<LexerState> m_states;
+    mutable QHash<int, QVector<Token>> m_tokenCache;
     int m_targetLine = -1;
     bool m_allowImmediate = true;
     bool m_largeFileOverride = false;

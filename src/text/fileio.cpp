@@ -37,14 +37,6 @@ bool statPath(const QString &path, struct stat *out)
     return ::stat(QFile::encodeName(path).constData(), out) == 0;
 }
 
-bool pathHasXattrs(const QString &path)
-{
-    const QByteArray encoded = QFile::encodeName(path);
-    errno = 0;
-    const ssize_t count = ::listxattr(encoded.constData(), nullptr, 0);
-    return count > 0;
-}
-
 bool fdHasXattrs(int fd)
 {
     errno = 0;
@@ -113,7 +105,7 @@ bool readRegularBytes(const QString &path, qint64 maxBytes, QByteArray *out, QSt
 {
     out->clear();
     const int fd = ::open(QFile::encodeName(path).constData(),
-                          O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+                          O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) {
         if (error)
             *error = errnoString();
@@ -231,11 +223,12 @@ SaveResult saveFileInVault(const QString &requested, const FileIdentity &expecte
                            const QByteArray &bytes, const SaveOptions &options)
 {
     SaveResult result;
-    const QFileInfo rootInfo(options.vaultRoot);
-    const QString rootCanonical = rootInfo.canonicalFilePath();
-    if (rootCanonical.isEmpty() || !rootInfo.isDir()) {
+    QString rootError;
+    const QString rootCanonical = VaultUtils::canonicalRootPath(options.vaultRoot, &rootError);
+    if (rootCanonical.isEmpty()) {
         result.status = SaveStatus::IoError;
-        result.error = QStringLiteral("Vault root is not a directory.");
+        result.error = rootError.isEmpty() ? QStringLiteral("Vault root is not a directory.")
+                                           : rootError;
         return result;
     }
     QString vaultError;
@@ -350,9 +343,15 @@ SaveResult saveFileInVault(const QString &requested, const FileIdentity &expecte
         const bool specialBits = (existingStat.st_mode & (S_ISUID | S_ISGID | S_ISVTX)) != 0;
         bool xattrs = false;
         FdGuard attrFd(::openat(parentFd.fd, encodedName.constData(),
-                                O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-        if (attrFd.fd >= 0)
-            xattrs = fdHasXattrs(attrFd.fd);
+                                O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
+        if (attrFd.fd >= 0) {
+            struct stat attrStat{};
+            if (::fstat(attrFd.fd, &attrStat) == 0 && S_ISREG(attrStat.st_mode)
+                && attrStat.st_dev == existingStat.st_dev
+                && attrStat.st_ino == existingStat.st_ino) {
+                xattrs = fdHasXattrs(attrFd.fd);
+            }
+        }
         needsInPlace = hardlinks || otherOwner || otherGroup || specialBits || xattrs;
     }
 
@@ -365,7 +364,7 @@ SaveResult saveFileInVault(const QString &requested, const FileIdentity &expecte
     QString writeError;
     if (needsInPlace) {
         FdGuard fd(::openat(parentFd.fd, encodedName.constData(),
-                            O_WRONLY | O_CLOEXEC | O_NOFOLLOW));
+                            O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
         if (fd.fd < 0) {
             result.status = SaveStatus::IoError;
             result.error = errnoString();
@@ -384,14 +383,31 @@ SaveResult saveFileInVault(const QString &requested, const FileIdentity &expecte
             result.error = QStringLiteral("File was replaced outside Mnemora.");
             return result;
         }
-        if (::ftruncate(fd.fd, 0) != 0) {
+        QByteArray currentBytes;
+        QString readError;
+        if (!readAllFd(fd.fd, MaxFileBytes, &currentBytes, &readError)) {
+            result.status = SaveStatus::Conflict;
+            result.error = QStringLiteral("File changed outside Mnemora.");
+            return result;
+        }
+        if (expected.exists && sha256(currentBytes) != expected.sha256) {
+            result.status = SaveStatus::Conflict;
+            result.error = QStringLiteral("File changed outside Mnemora.");
+            return result;
+        }
+        if (::lseek(fd.fd, 0, SEEK_SET) < 0 || ::ftruncate(fd.fd, 0) != 0) {
             result.status = SaveStatus::IoError;
             result.error = errnoString();
             return result;
         }
         if (!writeAll(fd.fd, bytes) || !fsyncFd(fd.fd)) {
+            const int savedErr = errno;
+            ::ftruncate(fd.fd, 0);
+            ::lseek(fd.fd, 0, SEEK_SET);
+            writeAll(fd.fd, currentBytes);
+            fsyncFd(fd.fd);
             result.status = SaveStatus::IoError;
-            result.error = errnoString();
+            result.error = errnoString(savedErr);
             return result;
         }
     } else {
@@ -423,26 +439,27 @@ SaveResult saveFileInVault(const QString &requested, const FileIdentity &expecte
             result.error = QStringLiteral("Cannot create temporary file.");
             return result;
         }
+        auto cleanupTemp = [&] { ::unlinkat(parentFd.fd, tempName.constData(), 0); };
         if (::fchmod(tempFd.fd, mode) != 0) {
             result.status = SaveStatus::IoError;
             result.error = errnoString();
+            cleanupTemp();
             return result;
         }
         if (!writeAll(tempFd.fd, bytes) || !fsyncFd(tempFd.fd)) {
             result.status = SaveStatus::IoError;
             result.error = errnoString();
+            cleanupTemp();
             return result;
         }
         if (::close(tempFd.fd) != 0) {
             result.status = SaveStatus::IoError;
             result.error = errnoString();
             tempFd.fd = -1;
-            ::unlinkat(parentFd.fd, tempName.constData(), 0);
+            cleanupTemp();
             return result;
         }
         tempFd.fd = -1;
-
-        auto cleanupTemp = [&] { ::unlinkat(parentFd.fd, tempName.constData(), 0); };
 
         if (expected.exists && !options.forceOverwrite) {
             FdGuard verifyFd(::openat(parentFd.fd, encodedName.constData(),
@@ -539,10 +556,12 @@ ReadResult readFile(const QString &path, qint64 maxBytes, const QString &vaultRo
     result.identity.requestedPath = info.absoluteFilePath();
 
     if (!vaultRoot.isEmpty()) {
-        const QString rootCanonical = QFileInfo(vaultRoot).canonicalFilePath();
-        if (rootCanonical.isEmpty() || !QFileInfo(vaultRoot).isDir()) {
+        QString rootError;
+        const QString rootCanonical = VaultUtils::canonicalRootPath(vaultRoot, &rootError);
+        if (rootCanonical.isEmpty()) {
             result.status = ReadStatus::IoError;
-            result.error = QStringLiteral("Vault root is not a directory.");
+            result.error = rootError.isEmpty() ? QStringLiteral("Vault root is not a directory.")
+                                               : rootError;
             return result;
         }
         const QString requested = cleanAbsolute(path);
@@ -657,7 +676,7 @@ ReadResult readFile(const QString &path, qint64 maxBytes, const QString &vaultRo
 ExternalState checkExternal(const FileIdentity &snapshot)
 {
     if (!snapshot.vaultRoot.isEmpty()) {
-        const QString rootCanonical = QFileInfo(snapshot.vaultRoot).canonicalFilePath();
+        const QString rootCanonical = VaultUtils::canonicalRootPath(snapshot.vaultRoot);
         if (rootCanonical.isEmpty())
             return ExternalState::Deleted;
         const QString requested = cleanAbsolute(snapshot.requestedPath);
@@ -728,11 +747,24 @@ SaveResult saveFile(const QString &path, const FileIdentity &expected,
     struct stat requestedLstat{};
     const bool requestedIsLink = VaultUtils::lstatPath(requested, &requestedLstat)
                                  && S_ISLNK(requestedLstat.st_mode);
-    if (requestedInfo.exists()) {
+    if (requestedIsLink && !expected.exists) {
+        result.status = SaveStatus::Conflict;
+        result.error = QStringLiteral("A symlink appeared at the target path.");
+        return result;
+    }
+    if (!expected.exists) {
+        targetPath = requested;
+    } else if (requestedInfo.exists()) {
         targetPath = requestedInfo.canonicalFilePath();
         if (targetPath.isEmpty()) {
             result.status = SaveStatus::IoError;
             result.error = QStringLiteral("Cannot resolve symlink target for: %1").arg(requested);
+            return result;
+        }
+        if (requestedIsLink
+            && QDir::cleanPath(targetPath) != QDir::cleanPath(expected.resolvedPath)) {
+            result.status = SaveStatus::Conflict;
+            result.error = QStringLiteral("File was replaced outside Mnemora.");
             return result;
         }
     } else {
@@ -771,7 +803,18 @@ SaveResult saveFile(const QString &path, const FileIdentity &expected,
         const bool otherOwner = existingStat.st_uid != ::geteuid();
         const bool otherGroup = existingStat.st_gid != ::getegid();
         const bool specialBits = (existingStat.st_mode & (S_ISUID | S_ISGID | S_ISVTX)) != 0;
-        const bool xattrs = pathHasXattrs(targetPath);
+        bool xattrs = false;
+        const QByteArray attrEncoded = QFile::encodeName(targetPath);
+        FdGuard attrFd(::open(attrEncoded.constData(),
+                               O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
+        if (attrFd.fd >= 0) {
+            struct stat attrStat{};
+            if (::fstat(attrFd.fd, &attrStat) == 0 && S_ISREG(attrStat.st_mode)
+                && attrStat.st_dev == existingStat.st_dev
+                && attrStat.st_ino == existingStat.st_ino) {
+                xattrs = fdHasXattrs(attrFd.fd);
+            }
+        }
         needsInPlace = hardlinks || otherOwner || otherGroup || specialBits || xattrs;
     }
 
@@ -784,7 +827,8 @@ SaveResult saveFile(const QString &path, const FileIdentity &expected,
     QString writeError;
     if (needsInPlace) {
         const QByteArray encoded = QFile::encodeName(targetPath);
-        const int fd = ::open(encoded.constData(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+        const int fd = ::open(encoded.constData(),
+                              O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
         if (fd < 0) {
             result.status = SaveStatus::IoError;
             result.error = errnoString();
@@ -806,7 +850,21 @@ SaveResult saveFile(const QString &path, const FileIdentity &expected,
             result.error = QStringLiteral("File was replaced outside Mnemora.");
             return result;
         }
-        if (::ftruncate(fd, 0) != 0) {
+        QByteArray currentBytes;
+        QString readError;
+        if (!readAllFd(fd, MaxFileBytes, &currentBytes, &readError)) {
+            ::close(fd);
+            result.status = SaveStatus::Conflict;
+            result.error = QStringLiteral("File changed outside Mnemora.");
+            return result;
+        }
+        if (expected.exists && sha256(currentBytes) != expected.sha256) {
+            ::close(fd);
+            result.status = SaveStatus::Conflict;
+            result.error = QStringLiteral("File changed outside Mnemora.");
+            return result;
+        }
+        if (::lseek(fd, 0, SEEK_SET) < 0 || ::ftruncate(fd, 0) != 0) {
             writeError = errnoString();
             ::close(fd);
             result.status = SaveStatus::IoError;
@@ -815,6 +873,10 @@ SaveResult saveFile(const QString &path, const FileIdentity &expected,
         }
         if (!writeAll(fd, bytes) || ::fsync(fd) != 0) {
             writeError = errnoString();
+            ::ftruncate(fd, 0);
+            ::lseek(fd, 0, SEEK_SET);
+            writeAll(fd, currentBytes);
+            ::fsync(fd);
             ::close(fd);
             result.status = SaveStatus::IoError;
             result.error = writeError;

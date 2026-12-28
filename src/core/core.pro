@@ -36,6 +36,7 @@ HEADERS += \
     ../vault/vaulttreemodel.h \
     ../vault/vaultutils.h \
     ../markdown/markdownpreview.h \
+    ../markdown/markdowntable.h \
     ../notes/noteindex.h \
     ../images/imageutils.h \
     ../images/imagecache.h \
@@ -67,6 +68,7 @@ SOURCES += \
     ../vault/vaultcontroller.cpp \
     ../vault/vaulttreemodel.cpp \
     ../markdown/markdownpreview.cpp \
+    ../markdown/markdowntable.cpp \
     ../notes/noteindex.cpp \
     ../images/imageutils.cpp \
     ../images/imagecache.cpp \

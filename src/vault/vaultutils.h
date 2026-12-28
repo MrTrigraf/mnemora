@@ -31,6 +31,8 @@ bool trashEntry(const QString &path, QString *error = nullptr);
 QString cleanRelPath(const QString &rel, bool *ok = nullptr);
 bool pathInside(const QString &path, const QString &root);
 
+QString canonicalRootPath(const QString &root, QString *error = nullptr);
+bool rememberRootIdentity(const QString &root, QString *error = nullptr);
 QString resolveInsideRoot(const QString &root, const QString &rel, bool allowMissing,
                           QString *error = nullptr);
 QString resolveAbsoluteInsideRoot(const QString &root, const QString &absPath, bool allowMissing,

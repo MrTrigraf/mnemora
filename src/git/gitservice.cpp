@@ -126,6 +126,9 @@ void GitService::setVaultRoot(const QString &rootPath)
         const QString canonical = rootInfo.canonicalFilePath();
         if (!canonical.isEmpty() && rootInfo.isDir())
             clean = canonical;
+        QString rootError;
+        if (!VaultUtils::rememberRootIdentity(clean, &rootError))
+            clean.clear();
     }
     if (clean == m_vaultRoot) {
         if (!clean.isEmpty())
@@ -491,6 +494,16 @@ void GitService::completeProcess(int exitCode, bool normalExit, const QString &e
 
 void GitService::runDetection(std::function<void()> done)
 {
+    const QString validatedRoot = VaultUtils::canonicalRootPath(m_vaultRoot);
+    if (validatedRoot.isEmpty()) {
+        const bool had = m_repository;
+        clearRepositoryState();
+        if (had)
+            emit repositoryChanged();
+        emit statusChanged();
+        done();
+        return;
+    }
     runProcess({QStringLiteral("rev-parse"), QStringLiteral("--show-toplevel"),
                 QStringLiteral("--absolute-git-dir")},
                65536,
@@ -524,7 +537,7 @@ void GitService::runDetection(std::function<void()> done)
                    const QString gitDirCanonical = QFileInfo(gitDir).canonicalFilePath();
                    if (!gitDirCanonical.isEmpty())
                        gitDir = gitDirCanonical;
-                   const QString vaultRoot = QFileInfo(m_vaultRoot).canonicalFilePath();
+                   const QString vaultRoot = VaultUtils::canonicalRootPath(m_vaultRoot);
                    if (repo.isEmpty() || !QFileInfo(repo).isDir() || gitDir.isEmpty()
                        || !QFileInfo(gitDir).isDir() || vaultRoot.isEmpty()) {
                        clear();
@@ -550,7 +563,7 @@ void GitService::runDetection(std::function<void()> done)
                        runStatusCommand(done);
                    });
                },
-               m_vaultRoot);
+               validatedRoot);
 }
 
 void GitService::runStatusQuery(std::function<void(const StatusInfo &)> callback)
@@ -714,12 +727,9 @@ QString GitService::unsafeAttributeContent(const QByteArray &bytes,
 {
     const QStringList lines = QString::fromUtf8(bytes).split(QLatin1Char('\n'));
     for (const QString &rawLine : lines) {
-        QString line = rawLine.trimmed();
+        const QString line = rawLine.trimmed();
         if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
             continue;
-        const int hash = line.indexOf(QLatin1Char('#'));
-        if (hash >= 0)
-            line = line.left(hash).trimmed();
         const QStringList tokens = line.split(QRegularExpression(QStringLiteral("\\s+")),
                                               Qt::SkipEmptyParts);
         if (tokens.size() < 2)
@@ -755,9 +765,7 @@ void GitService::runAttributesCheck(std::function<void(bool, const QString &)> c
     const QString repoRoot = QFileInfo(m_repoRoot).canonicalFilePath().isEmpty()
                                  ? m_repoRoot
                                  : QFileInfo(m_repoRoot).canonicalFilePath();
-    const QString vaultRoot = QFileInfo(m_vaultRoot).canonicalFilePath().isEmpty()
-                                  ? m_vaultRoot
-                                  : QFileInfo(m_vaultRoot).canonicalFilePath();
+    const QString vaultRoot = VaultUtils::canonicalRootPath(m_vaultRoot);
     const QString gitDir = QFileInfo(m_gitDir).canonicalFilePath().isEmpty()
                                ? m_gitDir
                                : QFileInfo(m_gitDir).canonicalFilePath();
@@ -973,9 +981,7 @@ void GitService::runSafetyCheck(std::function<void(bool, const QString &)> callb
     const QString gitDir = QFileInfo(m_gitDir).canonicalFilePath().isEmpty()
                                ? m_gitDir
                                : QFileInfo(m_gitDir).canonicalFilePath();
-    const QString vaultRoot = QFileInfo(m_vaultRoot).canonicalFilePath().isEmpty()
-                                  ? m_vaultRoot
-                                  : QFileInfo(m_vaultRoot).canonicalFilePath();
+    const QString vaultRoot = VaultUtils::canonicalRootPath(m_vaultRoot);
     if (repoRoot.isEmpty() || gitDir.isEmpty() || vaultRoot.isEmpty()
         || gitDir == repoRoot || !VaultUtils::pathInside(gitDir, repoRoot)
         || !VaultUtils::pathInside(vaultRoot, repoRoot)) {
@@ -1560,7 +1566,7 @@ void GitService::commit(const QString &message)
                             runProcess({QStringLiteral("commit"), QStringLiteral("--no-gpg-sign"),
                                         QStringLiteral("--no-verify"),
                                         QStringLiteral("-m"), commitMessage},
-                                       0,
+                                       64 * 1024,
                                        [this](const ProcessResult &result) {
                                            runStatusCommand([this, result] {
                                                if (result.failedToStart || result.exitCode != 0) {
@@ -1603,7 +1609,7 @@ void GitService::commit(const QString &message)
                                    runProcess({QStringLiteral("commit"), QStringLiteral("--no-gpg-sign"),
                                                QStringLiteral("--no-verify"),
                                                QStringLiteral("-m"), commitMessage},
-                                              0,
+                                              64 * 1024,
                                               [this](const ProcessResult &result) {
                                                   runStatusCommand([this, result] {
                                                       if (result.failedToStart
@@ -1687,7 +1693,7 @@ void GitService::pull()
                                        QStringLiteral("--no-edit"), QStringLiteral("--no-gpg-sign"),
                                        QStringLiteral("--no-recurse-submodules"),
                                        QStringLiteral("--quiet")},
-                                      0,
+                                      64 * 1024,
                                       [this](const ProcessResult &result) {
                                           runStatusCommand([this, result] {
                                               const bool conflicted = m_conflictedCount > 0
@@ -1719,7 +1725,7 @@ void GitService::runPushCommand(const QString &branch, bool setUpstream, std::fu
     args << QStringLiteral("push") << QStringLiteral("--quiet");
     if (setUpstream)
         args << QStringLiteral("-u") << QStringLiteral("origin") << branch;
-    runProcess(args, 0, [this, done](const ProcessResult &result) {
+    runProcess(args, 64 * 1024, [this, done](const ProcessResult &result) {
         runStatusCommand([this, done, result] {
             if (result.failedToStart || result.exitCode != 0) {
                 reportProcessError(QStringLiteral("error.git.push_failed"), result);
@@ -1802,7 +1808,8 @@ void GitService::pushUpstream(const QString &branch)
         return;
     }
     const QString clean = branch.trimmed();
-    if (clean.isEmpty() || clean.startsWith(QLatin1Char('-'))) {
+    if (clean.isEmpty() || clean.startsWith(QLatin1Char('-'))
+        || clean.startsWith(QLatin1Char('+'))) {
         emit errorOccurred(QStringLiteral("error.git.no_branch"));
         return;
     }

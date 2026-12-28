@@ -359,5 +359,21 @@
   "image.pending_save_title": "Where to save the image",
   "image.pending_save_confirm": "Save",
   "image.pending_save_message": "The file is too large for a data URI. Choose a folder inside the vault.",
-  "help.insert_image": "Insert image link"
+  "help.insert_image": "Insert image link",
+  "help.insert_table": "Create table (Markdown)",
+  "table.create": "Create table…",
+  "table.dialog.title": "Create table",
+  "table.dialog.message": "Enter the number of columns (1–10) and data rows (0–20). The header is created automatically; more rows and columns can be added later.",
+  "table.dialog.columns": "Columns",
+  "table.dialog.rows": "Data rows",
+  "table.dialog.invalid": "Columns: 1 to 10. Data rows: 0 to 20.",
+  "table.dialog.create": "Create",
+  "table.insert_row_above": "Insert row above",
+  "table.insert_row_below": "Insert row below",
+  "table.delete_row": "Delete row",
+  "table.insert_column_left": "Insert column left",
+  "table.insert_column_right": "Insert column right",
+  "table.delete_column": "Delete column",
+  "table.format": "Format table",
+  "table.delete_table": "Delete table"
 }

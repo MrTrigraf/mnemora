@@ -11,6 +11,7 @@
 #include "lexer.h"
 #include "literalsearch.h"
 #include "markdownpreview.h"
+#include "markdowntable.h"
 #include "noteindex.h"
 #include "piecetable.h"
 #include "searchcontroller.h"
@@ -446,6 +447,9 @@ private slots:
     void markdownPreviewSafetyAndFrontmatter();
     void markdownPreviewEditorAndModes();
     void markdownPreviewPaintAndAsync();
+    void markdownTableModelAndFormatting();
+    void editorTableOperationsAndUndo();
+    void editorTableNavigationAndContext();
     void noteIndexWikiLinksBacklinksTags();
     void noteIndexSearchQuickSwitchIconsTemplates();
     void noteIndexLinkRewrites();
@@ -1000,6 +1004,13 @@ void TestMnemora::encodingErrorsAndDetection()
     const DecodeResult invalidUtf8 = detect(QByteArray::fromHex("C328"));
     QVERIFY(invalidUtf8.ambiguous);
     QVERIFY(!invalidUtf8.binary);
+
+    const DecodeResult bomNul = decode(QByteArray::fromHex("EFBBBF00"), Encoding::Utf8);
+    QVERIFY(bomNul.binary);
+    QVERIFY(!bomNul.ok);
+    const DecodeResult detectedBomNul = detect(QByteArray::fromHex("EFBBBF00"));
+    QVERIFY(detectedBomNul.binary);
+    QVERIFY(!detectedBomNul.ok);
 }
 
 void TestMnemora::documentPreservesBytesEncodingAndEol()
@@ -3055,6 +3066,461 @@ void TestMnemora::markdownPreviewPaintAndAsync()
     QTRY_VERIFY_WITH_TIMEOUT(preview.line(0).runs.value(0).text.startsWith(QStringLiteral("X")), 5000);
 }
 
+void TestMnemora::markdownTableModelAndFormatting()
+{
+    QCOMPARE(MarkdownTable::formattedEmpty(2, 1),
+             QStringList({QStringLiteral("|     |     |"),
+                          QStringLiteral("|:---:|:---:|"),
+                          QStringLiteral("|     |     |")}));
+
+    const QStringList lines{
+        QStringLiteral("---"),
+        QStringLiteral("title: Test"),
+        QStringLiteral("---"),
+        QStringLiteral(""),
+        QStringLiteral("| A | B |"),
+        QStringLiteral("| :--- | ---: |"),
+        QStringLiteral("| x | y |"),
+        QStringLiteral(""),
+        QStringLiteral("```md"),
+        QStringLiteral("| C | D |"),
+        QStringLiteral("| --- | --- |"),
+        QStringLiteral("```"),
+        QStringLiteral("| a \\| b | c |"),
+        QStringLiteral("| --- | --- |")
+    };
+    const QVector<MarkdownTable> tables = findMarkdownTables(lines);
+    QCOMPARE(tables.size(), 2);
+    QCOMPARE(tables.at(0).startLine, 4);
+    QCOMPARE(tables.at(0).endLine, 6);
+    QCOMPARE(tables.at(0).columns(), 2);
+    QCOMPARE(tables.at(0).serializeLines(),
+             QStringList({QStringLiteral("| A | B |"),
+                          QStringLiteral("| :--- | ---: |"),
+                          QStringLiteral("| x | y |")}));
+    QCOMPARE(tables.at(0).formattedLines(),
+             QStringList({QStringLiteral("|  A  |  B  |"),
+                          QStringLiteral("|:---:|:---:|"),
+                          QStringLiteral("|  x  |  y  |")}));
+    QCOMPARE(tables.at(1).startLine, 12);
+    QCOMPARE(tables.at(1).header.cells.size(), 2);
+    QCOMPARE(tables.at(1).header.cells.at(0).text(), QStringLiteral("a \\| b"));
+    QCOMPARE(tables.at(1).header.cells.at(1).text(), QStringLiteral("c"));
+    QCOMPARE(tables.at(1).header.serialize(), QStringLiteral("| a \\| b | c |"));
+    QVERIFY(looksLikeTableSeparator(QStringLiteral("| :---: | ---: |")));
+    QVERIFY(!looksLikeTableSeparator(QStringLiteral("| text | --- |")));
+
+    QCOMPARE(tableCellContentRanges(QStringLiteral("| A | B |")).size(), 2);
+    QCOMPARE(markdownTableCellColumnAt(QStringLiteral("| A | B |"), 2), 0);
+    QCOMPARE(markdownTableCellColumnAt(QStringLiteral("| A | B |"), 6), 1);
+    QCOMPARE(markdownTableCellCaretOffset(QStringLiteral("| A | B |"), 0), 3);
+    QCOMPARE(markdownTableCellCaretOffset(QStringLiteral("|  | B |"), 0), 2);
+}
+
+void TestMnemora::editorTableOperationsAndUndo()
+{
+    TextDocument document;
+    QVERIFY(document.loadSynthetic(QString()));
+    EditorItem editor;
+    editor.setDocument(&document);
+    editor.setSize(QSizeF(560, 300));
+    editor.setFontPixelSize(12);
+    editor.setLanguageId(QStringLiteral("markdown"));
+    editor.setPreviewEnabled(false);
+
+    QVERIFY(editor.createTable(2, 1));
+    const QString created = QStringLiteral("|     |     |\n|:---:|:---:|\n|     |     |");
+    QCOMPARE(document.text(), created);
+    QCOMPARE(editor.cursorLine(), 1);
+    QVERIFY(editor.cursorColumn() > 1);
+    QVERIFY(!editor.createTable(0, 1));
+    QVERIFY(!editor.createTable(11, 1));
+    QVERIFY(!editor.createTable(2, 21));
+    QCOMPARE(document.text(), created);
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), QString());
+    QVERIFY(document.redo());
+    QCOMPARE(document.text(), created);
+
+    const QString original = QStringLiteral("| A | B |\n| :--- | ---: |\n| x | y |\n");
+    const auto resetOriginal = [&]() {
+        QVERIFY(document.loadSynthetic(original));
+        QVERIFY(!document.canUndo());
+    };
+
+    resetOriginal();
+    QVERIFY(editor.insertTableRowAbove(2, 0));
+    const QString insertedAbove = QStringLiteral(
+        "| A | B |\n| :--- | ---: |\n|  |  |\n| x | y |\n");
+    QCOMPARE(document.text(), insertedAbove);
+    QCOMPARE(editor.cursorLine(), 3);
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), original);
+    QVERIFY(document.redo());
+    QCOMPARE(document.text(), insertedAbove);
+
+    resetOriginal();
+    QVERIFY(editor.insertTableRowBelow(2, 1));
+    const QString insertedBelow = QStringLiteral(
+        "| A | B |\n| :--- | ---: |\n| x | y |\n|  |  |\n");
+    QCOMPARE(document.text(), insertedBelow);
+    QCOMPARE(editor.cursorLine(), 4);
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), original);
+
+    resetOriginal();
+    QVERIFY(!editor.insertTableRowAbove(0, 0));
+    QVERIFY(!editor.insertTableRowAbove(1, 0));
+    QVERIFY(!editor.deleteTableRow(0, 0));
+    QVERIFY(!editor.deleteTableRow(1, 0));
+    QCOMPARE(document.text(), original);
+
+    QVERIFY(editor.deleteTableRow(2, 1));
+    QCOMPARE(document.text(), QStringLiteral("| A | B |\n| :--- | ---: |\n"));
+    QCOMPARE(editor.cursorLine(), 1);
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), original);
+
+    QVERIFY(document.loadSynthetic(QStringLiteral(
+        "| A | B |\n|:---:|:---:|\n| x | y |\n| z | w |\n")));
+    QVERIFY(editor.deleteTableRow(2, 0));
+    QVERIFY(editor.deleteTableRow(2, 0));
+    QCOMPARE(document.text(), QStringLiteral("| A | B |\n|:---:|:---:|\n"));
+
+    resetOriginal();
+    QVERIFY(editor.insertTableColumnLeft(0, 0));
+    QCOMPARE(document.text(), QStringLiteral(
+        "|  | A | B |\n|:---:| :--- | ---: |\n|  | x | y |\n"));
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), original);
+
+    resetOriginal();
+    QVERIFY(editor.insertTableColumnRight(2, 1));
+    QCOMPARE(document.text(), QStringLiteral(
+        "| A | B |  |\n| :--- | ---: |:---:|\n| x | y |  |\n"));
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), original);
+
+    resetOriginal();
+    QVERIFY(editor.deleteTableColumn(0, 0));
+    QCOMPARE(document.text(), QStringLiteral("| B |\n| ---: |\n| y |\n"));
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), original);
+
+    QVERIFY(document.loadSynthetic(QStringLiteral("| A |\n| --- |\n| x |\n")));
+    QVERIFY(!editor.deleteTableColumn(0, 0));
+    QCOMPARE(document.text(), QStringLiteral("| A |\n| --- |\n| x |\n"));
+
+    resetOriginal();
+    QVERIFY(editor.formatTable(2, 0));
+    QCOMPARE(document.text(), QStringLiteral(
+        "|  A  |  B  |\n|:---:|:---:|\n|  x  |  y  |\n"));
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), original);
+
+    resetOriginal();
+    QVERIFY(editor.deleteTable(2, 0));
+    QCOMPARE(document.text(), QString());
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), original);
+
+    QVERIFY(document.loadSynthetic(QStringLiteral(
+        "before\n| A |\n| --- |\n| x |\nafter\n")));
+    QVERIFY(editor.deleteTable(1, 0));
+    QCOMPARE(document.text(), QStringLiteral("before\nafter\n"));
+
+    QVERIFY(document.loadSynthetic(QStringLiteral("text\n")));
+    editor.revealRange(0, 0, false);
+    QVERIFY(editor.createTable(1, 0));
+    QCOMPARE(document.text(), QStringLiteral("|     |\n|:---:|\n\ntext\n"));
+    QCOMPARE(editor.cursorLine(), 1);
+
+    QVERIFY(document.loadSynthetic(original));
+    editor.setLanguageId(QStringLiteral("plain"));
+    QVERIFY(!editor.createTable(1, 0));
+    QVERIFY(!editor.formatTable(0, 0));
+    QVERIFY(!editor.createTable(1, 0));
+    editor.setLanguageId(QStringLiteral("markdown"));
+
+    TextDocument largeDocument;
+    QVERIFY(largeDocument.loadSynthetic(
+        QString(static_cast<qsizetype>(TextDocument::LargeFileThresholdBytes) + 1,
+                QLatin1Char('a'))));
+    QVERIFY(largeDocument.isLargeFileMode());
+    EditorItem largeEditor;
+    largeEditor.setDocument(&largeDocument);
+    largeEditor.setLanguageId(QStringLiteral("markdown"));
+    QVERIFY(!largeEditor.createTable(1, 0));
+    const QVariantMap largeContext = largeEditor.tableContextAt(10, 10);
+    QCOMPARE(largeContext.value(QStringLiteral("available")).toBool(), false);
+}
+
+void TestMnemora::editorTableNavigationAndContext()
+{
+    TextDocument document;
+    const QString original = QStringLiteral(
+        "| A | B |\n"
+        "|:---:|:---:|\n"
+        "| x | y |\n"
+        "| z | w |\n");
+    QVERIFY(document.loadSynthetic(original));
+    EditorItem editor;
+    editor.setDocument(&document);
+    editor.setSize(QSizeF(600, 300));
+    editor.setFontPixelSize(12);
+    editor.setLanguageId(QStringLiteral("markdown"));
+    editor.setPreviewEnabled(false);
+    editor.setLineNumbersVisible(false);
+
+    const auto expectedColumn = [&](int line, int column) {
+        return markdownTableCellCaretOffset(document.lineText(line), column) + 1;
+    };
+    const auto moveTo = [&](int line, int column) {
+        const qint64 offset = document.lineStart(line)
+                              + markdownTableCellCaretOffset(document.lineText(line), column);
+        editor.revealRange(offset, 0, false);
+    };
+    const auto sendKey = [&](int key, Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+        QKeyEvent event(QEvent::KeyPress, key, modifiers);
+        QCoreApplication::sendEvent(&editor, &event);
+    };
+
+    moveTo(0, 0);
+    sendKey(Qt::Key_Tab);
+    QCOMPARE(editor.cursorLine(), 1);
+    QCOMPARE(editor.cursorColumn(), expectedColumn(0, 1));
+    sendKey(Qt::Key_Tab);
+    QCOMPARE(editor.cursorLine(), 3);
+    QCOMPARE(editor.cursorColumn(), expectedColumn(2, 0));
+    sendKey(Qt::Key_Tab);
+    QCOMPARE(editor.cursorLine(), 3);
+    QCOMPARE(editor.cursorColumn(), expectedColumn(2, 1));
+    sendKey(Qt::Key_Tab);
+    QCOMPARE(editor.cursorLine(), 4);
+    QCOMPARE(editor.cursorColumn(), expectedColumn(3, 0));
+    sendKey(Qt::Key_Tab);
+    QCOMPARE(editor.cursorLine(), 4);
+    QCOMPARE(editor.cursorColumn(), expectedColumn(3, 1));
+    sendKey(Qt::Key_Tab);
+    QCOMPARE(editor.cursorLine(), 4);
+    QCOMPARE(editor.cursorColumn(), expectedColumn(3, 1));
+    QCOMPARE(document.text(), original);
+    QCOMPARE(document.lineCount(), 5);
+
+    sendKey(Qt::Key_Tab, Qt::ShiftModifier);
+    QCOMPARE(editor.cursorLine(), 4);
+    QCOMPARE(editor.cursorColumn(), expectedColumn(3, 0));
+    sendKey(Qt::Key_Tab, Qt::ShiftModifier);
+    sendKey(Qt::Key_Tab, Qt::ShiftModifier);
+    QCOMPARE(editor.cursorLine(), 3);
+    QCOMPARE(editor.cursorColumn(), expectedColumn(2, 0));
+
+    moveTo(2, 1);
+    sendKey(Qt::Key_Backtab, Qt::ShiftModifier);
+    QCOMPARE(editor.cursorLine(), 3);
+    QCOMPARE(editor.cursorColumn(), expectedColumn(2, 0));
+
+    moveTo(0, 1);
+    sendKey(Qt::Key_Return);
+    QCOMPARE(editor.cursorLine(), 3);
+    QCOMPARE(editor.cursorColumn(), expectedColumn(2, 1));
+
+    moveTo(3, 1);
+    sendKey(Qt::Key_Return);
+    const QString withNewRow = original + QStringLiteral("|  |  |\n");
+    QCOMPARE(document.text(), withNewRow);
+    QCOMPARE(editor.cursorLine(), 5);
+    QVERIFY(editor.cursorColumn() > 1);
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), original);
+    QVERIFY(document.redo());
+    QCOMPARE(document.text(), withNewRow);
+
+    sendKey(Qt::Key_Tab);
+    QCOMPARE(document.text(), withNewRow);
+    QCOMPARE(document.lineCount(), 6);
+
+    QVERIFY(document.loadSynthetic(QStringLiteral("|     |     |\n|:---:|:---:|")));
+    moveTo(0, 1);
+    sendKey(Qt::Key_Return);
+    QCOMPARE(document.text(), QStringLiteral(
+        "|     |     |\n|:---:|:---:|\n|  |  |"));
+    QCOMPARE(editor.cursorLine(), 3);
+
+    QVERIFY(document.loadSynthetic(original));
+    editor.setPreviewEnabled(false);
+    editor.setScrollY(0.0);
+    QFont fixedFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    fixedFont.setStyleHint(QFont::Monospace);
+    fixedFont.setPixelSize(12);
+    const QFontMetricsF fixedMetrics(fixedFont);
+    const qreal lineHeight = std::ceil(fixedMetrics.height() * 1.25);
+    const qreal charWidth = fixedMetrics.averageCharWidth();
+    const qreal textLeft = qMax<qreal>(20.0, 12.0 * 1.75);
+    const QPointF point(textLeft + 7.0 * charWidth, 16.0 + 2.0 * lineHeight + lineHeight / 2.0);
+    const QVariantMap context = editor.tableContextAt(point.x(), point.y());
+    QVERIFY(context.value(QStringLiteral("available")).toBool());
+    QVERIFY(context.value(QStringLiteral("inTable")).toBool());
+    QCOMPARE(context.value(QStringLiteral("line")).toInt(), 2);
+    QCOMPARE(context.value(QStringLiteral("column")).toInt(), 1);
+    QVERIFY(context.value(QStringLiteral("canDeleteRow")).toBool());
+    QVERIFY(context.value(QStringLiteral("canDeleteColumn")).toBool());
+
+    const QVariantMap headerContext = editor.tableContextAt(
+        textLeft + charWidth, 16.0 + lineHeight / 2.0);
+    QVERIFY(headerContext.value(QStringLiteral("inTable")).toBool());
+    QCOMPARE(headerContext.value(QStringLiteral("line")).toInt(), 0);
+    QVERIFY(headerContext.value(QStringLiteral("isHeader")).toBool());
+    QVERIFY(!headerContext.value(QStringLiteral("canDeleteRow")).toBool());
+    QVERIFY(!headerContext.value(QStringLiteral("canInsertRowAbove")).toBool());
+
+    QVERIFY(document.loadSynthetic(QStringLiteral(
+        "| A | B |\n|:---:|:---:|\n|  |  |\n")));
+    editor.setPreviewEnabled(true);
+    moveTo(2, 0);
+    QKeyEvent typeText(QEvent::KeyPress, Qt::Key_Q, Qt::NoModifier, QStringLiteral("Q"));
+    QCoreApplication::sendEvent(&editor, &typeText);
+    QCOMPARE(document.lineText(2), QStringLiteral("| Q |  |"));
+    QVERIFY(!editor.caretRect().isEmpty());
+
+    QVERIFY(document.loadSynthetic(QStringLiteral("| A |\n| --- |\n| x |\n")));
+    editor.setPreviewEnabled(true);
+    moveTo(2, 0);
+    for (int i = 0; i < 20; ++i)
+        sendKey(Qt::Key_Backspace);
+    QCOMPARE(document.text(), QStringLiteral("| A |\n| --- |\n|  |\n"));
+
+    QVERIFY(document.loadSynthetic(QStringLiteral("| A |\n| --- |\n| x |\n")));
+    editor.revealRange(document.lineStart(2) + 2, 0, false);
+    for (int i = 0; i < 20; ++i)
+        sendKey(Qt::Key_Delete);
+    QCOMPARE(document.text(), QStringLiteral("| A |\n| --- |\n|  |\n"));
+
+    const QString selectable = QStringLiteral(
+        "Intro\n\n| A | B |\n|:---:|:---:|\n| x | y |\n\nOutro\n");
+    QVERIFY(document.loadSynthetic(selectable));
+    editor.setPreviewEnabled(true);
+    editor.setLineNumbersVisible(false);
+    editor.setScrollY(0.0);
+    const qreal tableTop = 16.0 + 2.0 * lineHeight;
+    const qreal tableRow = qMax<qreal>(lineHeight + 10.0, 26.0);
+    const qreal selectTextLeft = qMax<qreal>(20.0, 12.0 * 1.75);
+    const QPointF headerCell0(selectTextLeft + 11.0, tableTop + tableRow / 2.0);
+    const QPointF headerCell1(selectTextLeft + 70.0, tableTop + tableRow / 2.0);
+    const QPointF dataCell0(selectTextLeft + 11.0, tableTop + tableRow + tableRow / 2.0);
+    const QPointF dataCell1(selectTextLeft + 70.0, tableTop + tableRow + tableRow / 2.0);
+    const QString tableSource = QStringLiteral(
+        "| A | B |\n|:---:|:---:|\n| x | y |");
+    const auto drag = [&](const QPointF &from, const QPointF &to) {
+        QMouseEvent press(QEvent::MouseButtonPress, from, from, from, Qt::LeftButton,
+                          Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&editor, &press);
+        QMouseEvent move(QEvent::MouseMove, to, to, to, Qt::NoButton, Qt::LeftButton,
+                         Qt::NoModifier);
+        QCoreApplication::sendEvent(&editor, &move);
+        QMouseEvent release(QEvent::MouseButtonRelease, to, to, to, Qt::LeftButton,
+                            Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&editor, &release);
+    };
+    const auto pressControl = [&](int key) {
+        QKeyEvent event(QEvent::KeyPress, key, Qt::ControlModifier);
+        QCoreApplication::sendEvent(&editor, &event);
+    };
+    const auto pressKey = [&](int key) {
+        QKeyEvent event(QEvent::KeyPress, key, Qt::NoModifier);
+        QCoreApplication::sendEvent(&editor, &event);
+    };
+    QClipboard *clipboard = QGuiApplication::clipboard();
+
+    drag(headerCell0, headerCell0 + QPointF(8.0, 0.0));
+    QKeyEvent ctrlPress(QEvent::KeyPress, Qt::Key_Control, Qt::ControlModifier);
+    QCoreApplication::sendEvent(&editor, &ctrlPress);
+    QKeyEvent ctrlRelease(QEvent::KeyRelease, Qt::Key_Control, Qt::NoModifier);
+    QCoreApplication::sendEvent(&editor, &ctrlRelease);
+    if (clipboard) {
+        pressControl(Qt::Key_C);
+        QCOMPARE(clipboard->text(), QStringLiteral("A"));
+        clipboard->setText(QStringLiteral("Q"));
+        pressControl(Qt::Key_V);
+        QVERIFY(document.text().contains(QStringLiteral("| Q | B |")));
+        QVERIFY(document.undo());
+        QCOMPARE(document.text(), selectable);
+    }
+
+    QVERIFY(document.loadSynthetic(selectable));
+    drag(headerCell0, headerCell1);
+    if (clipboard) {
+        pressControl(Qt::Key_C);
+        QCOMPARE(clipboard->text(), QStringLiteral("A\tB"));
+    }
+    pressKey(Qt::Key_Delete);
+    QVERIFY(document.text().contains(QStringLiteral("|   |   |")));
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), selectable);
+
+    QVERIFY(document.loadSynthetic(selectable));
+    drag(headerCell0, dataCell0);
+    if (clipboard) {
+        pressControl(Qt::Key_C);
+        QCOMPARE(clipboard->text(), QStringLiteral("A\nx"));
+    }
+    pressKey(Qt::Key_Delete);
+    QVERIFY(document.text().contains(QStringLiteral("|   | B |")));
+    QVERIFY(document.text().contains(QStringLiteral("|   | y |")));
+    QVERIFY(document.undo());
+    QCOMPARE(document.text(), selectable);
+
+    QVERIFY(document.loadSynthetic(selectable));
+    drag(headerCell0, dataCell1);
+    if (clipboard) {
+        pressControl(Qt::Key_C);
+        QCOMPARE(clipboard->text(), tableSource);
+        pressControl(Qt::Key_X);
+        QVERIFY(!document.text().contains(tableSource));
+        pressControl(Qt::Key_V);
+        QCOMPARE(document.text(), selectable);
+    } else {
+        pressKey(Qt::Key_Delete);
+        QVERIFY(!document.text().contains(tableSource));
+    }
+
+    if (clipboard) {
+        QVERIFY(document.loadSynthetic(selectable));
+        drag(headerCell0, headerCell0 + QPointF(8.0, 0.0));
+        pressControl(Qt::Key_C);
+        QCOMPARE(clipboard->text(), QStringLiteral("A"));
+        QVERIFY(document.loadSynthetic(QString()));
+        pressControl(Qt::Key_V);
+        QCOMPARE(document.text(), QStringLiteral("|  A  |\n|:---:|"));
+
+        QVERIFY(document.loadSynthetic(selectable));
+        drag(headerCell0, headerCell1);
+        pressControl(Qt::Key_C);
+        QCOMPARE(clipboard->text(), QStringLiteral("A\tB"));
+        QVERIFY(document.loadSynthetic(QString()));
+        pressControl(Qt::Key_V);
+        QCOMPARE(document.text(), QStringLiteral("|  A  |  B  |\n|:---:|:---:|"));
+
+        QVERIFY(document.loadSynthetic(selectable));
+        drag(headerCell0, dataCell0);
+        pressControl(Qt::Key_C);
+        QCOMPARE(clipboard->text(), QStringLiteral("A\nx"));
+        QVERIFY(document.loadSynthetic(QString()));
+        pressControl(Qt::Key_V);
+        QCOMPARE(document.text(), QStringLiteral("|  A  |\n|:---:|\n|  x  |"));
+
+        QVERIFY(document.loadSynthetic(selectable));
+        drag(headerCell0, headerCell1);
+        pressControl(Qt::Key_C);
+        QVERIFY(document.loadSynthetic(selectable));
+        editor.revealRange(document.lineStart(4)
+                           + markdownTableCellCaretOffset(document.lineText(4), 0),
+                           0, false);
+        pressControl(Qt::Key_V);
+        QCOMPARE(document.lineText(4), QStringLiteral("| A | B |"));
+    }
+}
+
 void TestMnemora::noteIndexWikiLinksBacklinksTags()
 {
     QTemporaryDir dir;
@@ -4032,6 +4498,12 @@ void TestMnemora::gitScopeAndPathValidation()
     QTRY_VERIFY_WITH_TIMEOUT(errorSpy.count() > beforeBranch, 5000);
     QCOMPARE(errorSpy.last().at(0).toString(), QStringLiteral("error.git.no_branch"));
     QTRY_VERIFY_WITH_TIMEOUT(!git.busy(), 5000);
+
+    const int beforeForceRefspec = errorSpy.count();
+    git.pushUpstream(QStringLiteral("+main"));
+    QTRY_VERIFY_WITH_TIMEOUT(errorSpy.count() > beforeForceRefspec, 5000);
+    QCOMPARE(errorSpy.last().at(0).toString(), QStringLiteral("error.git.no_branch"));
+    QTRY_VERIFY_WITH_TIMEOUT(!git.busy(), 5000);
 }
 
 void TestMnemora::gitWorktreeConfigSigningAndProxyHardening()
@@ -4254,6 +4726,21 @@ void TestMnemora::gitAttributesIndexAndLimits()
         QTRY_VERIFY_WITH_TIMEOUT(errorSpy.count() > 0, 5000);
         QCOMPARE(errorSpy.last().at(0).toString(), QStringLiteral("error.git.unsafe_config"));
     }
+
+    {
+        const QString repo = temp.path() + QStringLiteral("/escaped-comment-attrs");
+        QVERIFY(initGitRepo(repo));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/.gitattributes"),
+                              QByteArray("\\#evil filter=evil\n")));
+        QVERIFY(writeTextFile(repo + QStringLiteral("/#evil"), "one\n"));
+        QVERIFY(commitGitAll(repo, QStringLiteral("base")));
+        GitService git;
+        QSignalSpy errorSpy(&git, &GitService::errorOccurred);
+        git.setVaultRoot(repo);
+        QTRY_VERIFY_WITH_TIMEOUT(git.repository(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(errorSpy.count() > 0, 5000);
+        QCOMPARE(errorSpy.last().at(0).toString(), QStringLiteral("error.git.unsafe_config"));
+    }
 }
 
 void TestMnemora::vaultSymlinkComponentsNoFollow()
@@ -4432,6 +4919,26 @@ void TestMnemora::vaultSymlinkEscapesBlocked()
     controller.selectFolder(repo);
     QCOMPARE(controller.openVaultFile(QStringLiteral("link.md")), 2);
     QCOMPARE(controller.errorKey(), QStringLiteral("error.vault.outside_root"));
+
+    const QString swapRoot = dir.filePath(QStringLiteral("swap-root"));
+    const QString movedRoot = dir.filePath(QStringLiteral("swap-root-moved"));
+    const QString swapOutside = dir.filePath(QStringLiteral("swap-outside"));
+    QVERIFY(QDir().mkpath(swapRoot));
+    QVERIFY(QDir().mkpath(swapOutside));
+    QVERIFY(writeTextFile(swapRoot + QStringLiteral("/note.md"), "inside\n"));
+    QVERIFY(writeTextFile(swapOutside + QStringLiteral("/secret.md"), "outside\n"));
+    VaultController swapped;
+    QVERIFY(swapped.open(swapRoot));
+    NoteIndex swappedIndex;
+    swappedIndex.setVaultRoot(swapRoot);
+    QVERIFY(QDir().rename(swapRoot, movedRoot));
+    QVERIFY(QFile::link(swapOutside, swapRoot));
+    QVERIFY(swapped.absolutePath(QStringLiteral("secret.md")).isEmpty());
+    QCOMPARE(swapped.createFile(QString(), QStringLiteral("evil.md")), 2);
+    QVERIFY(!QFileInfo::exists(swapOutside + QStringLiteral("/evil.md")));
+    QVERIFY(swappedIndex.quickSwitchFiles(QStringLiteral("secret")).isEmpty());
+    QVERIFY(FileIO::readFile(swapRoot + QStringLiteral("/secret.md"),
+                             FileIO::MaxFileBytes, swapRoot).status != FileIO::ReadStatus::Ok);
 }
 
 void TestMnemora::fileIoFifoSymlinkAndLimits()
@@ -4466,6 +4973,21 @@ void TestMnemora::fileIoFifoSymlinkAndLimits()
                                                      read.identity, "changed\n", options);
     QCOMPARE(save.status, FileIO::SaveStatus::IoError);
     QCOMPARE(readBytes(outside), QByteArray("outside\n"));
+
+    const mode_t oldMask = ::umask(0077);
+    QString atomicError;
+    const bool atomicWritten = VaultUtils::writeNewFileAtomicNoFollow(
+        vault, QStringLiteral("private.bin"), QByteArray("data"), &atomicError);
+    ::umask(oldMask);
+    QVERIFY2(atomicWritten, qPrintable(atomicError));
+    const QFile::Permissions privatePermissions = QFile::permissions(
+        vault + QStringLiteral("/private.bin"));
+    QVERIFY(privatePermissions.testFlag(QFileDevice::ReadOwner));
+    QVERIFY(privatePermissions.testFlag(QFileDevice::WriteOwner));
+    QVERIFY(!privatePermissions.testFlag(QFileDevice::ReadGroup));
+    QVERIFY(!privatePermissions.testFlag(QFileDevice::WriteGroup));
+    QVERIFY(!privatePermissions.testFlag(QFileDevice::ReadOther));
+    QVERIFY(!privatePermissions.testFlag(QFileDevice::WriteOther));
 }
 
 void TestMnemora::markdownHtmlNestingLimit()
@@ -4484,6 +5006,19 @@ void TestMnemora::markdownHtmlNestingLimit()
     preview.setActive(true);
     QVERIFY(preview.hasData());
     QVERIFY(hasRunStyle(preview.line(0).runs, QStringLiteral("deep-text"), MdStyleBold));
+
+    QString deepQuotes(5000, QLatin1Char('>'));
+    deepQuotes += QStringLiteral("text\n");
+    QVERIFY(document.loadSynthetic(deepQuotes));
+    preview.parse();
+    QCOMPARE(preview.blockCount(), 0);
+    QCOMPARE(preview.line(0).blockIndex, -1);
+
+    QVERIFY(document.loadSynthetic(QStringLiteral("&amp;amp;\n")));
+    preview.parse();
+    const MarkdownRun *entityRun = findRun(preview.line(0).runs, QStringLiteral("&"));
+    QVERIFY(entityRun);
+    QCOMPARE(entityRun->text, QStringLiteral("&amp;"));
 }
 
 void TestMnemora::qmlPlainTextAndNoNetwork()

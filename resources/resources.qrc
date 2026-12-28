@@ -8,6 +8,7 @@
         <file>qml/VaultTree.qml</file>
         <file>qml/SearchBar.qml</file>
         <file>qml/TextInputDialog.qml</file>
+        <file>qml/TableDialog.qml</file>
         <file>qml/FolderPicker.qml</file>
         <file>qml/QuickSwitcher.qml</file>
         <file>qml/VaultSearch.qml</file>

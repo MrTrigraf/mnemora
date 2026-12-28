@@ -61,6 +61,7 @@ void Highlighter::reset()
 {
     m_timer.stop();
     m_states.clear();
+    m_tokenCache.clear();
     m_targetLine = -1;
     m_allowImmediate = true;
     if (m_document)
@@ -93,6 +94,14 @@ void Highlighter::invalidateFromLine(int line)
     line = qMax(0, line);
     if (m_states.size() > line + 1)
         m_states.resize(line + 1);
+    if (!m_tokenCache.isEmpty()) {
+        for (auto it = m_tokenCache.begin(); it != m_tokenCache.end();) {
+            if (it.key() >= line)
+                it = m_tokenCache.erase(it);
+            else
+                ++it;
+        }
+    }
     m_allowImmediate = true;
 }
 
@@ -142,11 +151,17 @@ QVector<Token> Highlighter::tokensForLine(int line) const
         return {};
     if (line < 0 || line >= m_document->lineCount() || line >= m_states.size())
         return {};
+    const auto cached = m_tokenCache.constFind(line);
+    if (cached != m_tokenCache.constEnd())
+        return cached.value();
     const QString text = m_document->lineText(line);
     if (text.size() > MaxHighlightLineLength)
         return {};
     QVector<Token> tokens;
     lexLine(m_language, text, m_states.at(line), &tokens);
+    if (m_tokenCache.size() >= 4096)
+        m_tokenCache.clear();
+    m_tokenCache.insert(line, tokens);
     return tokens;
 }
 
